@@ -129,7 +129,7 @@ func renderGantt(resp wire.ProjectResponse, names []string) string {
 		}
 		b.WriteString("\n")
 	}
-	if len(resp.MachineImpacts)+len(resp.TaskOverlaps)+len(resp.TaskHits) != 0 || resp.LimitExceeded || resp.OverlappedTaskCount != 0 {
+	if len(resp.MachineImpacts)+len(resp.TaskOverlaps)+len(resp.TaskHits) != 0 || resp.LimitExceeded {
 		b.WriteString("unexpected downtime tables\n")
 	}
 	return b.String()

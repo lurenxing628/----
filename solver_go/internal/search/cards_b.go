@@ -27,7 +27,7 @@ func (s *solver) cardB(r *chassisRun, a cardRun, fills []uint32) (b cardRun, sta
 		b = r.run(wire.SolveCardRushMinimalShift, t.dc)
 	}
 	b.out.cut = cutStatus(ok, fromA, len(r.del.rush) > 0, len(t.st.unmet) > 0, relaxed)
-	b.out.relaxed, b.out.rush = relaxed, t.st.unmet
+	b.out.rush = t.st.unmet
 	return b, t.st
 }
 

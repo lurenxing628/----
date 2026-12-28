@@ -89,8 +89,8 @@ func TestHardZeroRescueBoundaries(t *testing.T) {
 		if steps[0].op != 3 || !steps[0].key.hardZero {
 			t.Fatalf("应由 op3 触发 hardZero 先派，实际首步 %+v", steps[0])
 		}
-		if out.Metrics.CompletedBatches != 1 || out.Results[0].OpIdx != 3 {
-			t.Fatalf("批 1 应完整排出，实际 metrics=%+v results=%+v", out.Metrics, out.Results)
+		if len(out.Scope.CompleteBatches) != 1 || out.Results[0].OpIdx != 3 {
+			t.Fatalf("批 1 应完整排出，实际 scope=%+v results=%+v", out.Scope, out.Results)
 		}
 		// 显式核 op0 在 09:00..11:00（endUs > lf）时 hardZero=false。
 		d := newDecoder(&card)

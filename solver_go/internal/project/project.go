@@ -1,7 +1,7 @@
 // Package project 计算 aps-solver 的投影，全部用整数微秒、半开区间 [StartUs, EndUs)，按输出位分派：
 //
 // 停机重叠（BitDowntimeOverlap）：模式 0（报表）按机台汇总统计窗口内的停机时长、与计划任务的重叠时长和相交对数；
-// 模式 1（值班台）逐条任务数出与同机停机严格相交的条数，明细模式再给出并集重叠时长与命中明细。
+// 模式 1（值班台）逐条任务数出与同机停机严格相交的条数，并给出并集重叠时长与命中明细。
 //
 // 甘特关键链（BitGanttGraph，模式 2）：从结束最晚的任务沿工艺、设备、人员前驱逆序回溯出控制链，见 gantt.go。
 //
@@ -51,7 +51,7 @@ func unclaimedInputsEmpty(req *wire.ProjectRequest) bool {
 	m := req.OutputMask
 	claimed := func(bits uint16) bool { return m&bits != 0 }
 	return (claimed(wire.BitDowntimeOverlap|wire.BitGanttGraph) || req.Mode == 0) &&
-		(claimed(wire.BitDowntimeOverlap) || (!req.NeedHitDetails && req.MaxIntersections == 0 &&
+		(claimed(wire.BitDowntimeOverlap) || (req.MaxIntersections == 0 &&
 			req.WindowStartUs == 0 && req.WindowEndExclUs == 0 && len(req.Tasks) == 0)) &&
 		(claimed(wire.BitDowntimeOverlap|calendarBits) || len(req.Downtimes) == 0) &&
 		(claimed(wire.BitDowntimeOverlap|wire.BitGanttGraph|calendarBits|wire.BitChangeovers) || req.MachineCount == 0) &&

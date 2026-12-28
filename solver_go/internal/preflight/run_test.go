@@ -1,6 +1,8 @@
 package preflight
 
 import (
+	"reflect"
+	"slices"
 	"testing"
 
 	"aps/solver_go/internal/num"
@@ -95,4 +97,44 @@ func refMul(x, y num.U128) u256 {
 		limbs[k] &= 0xffff_ffff
 	}
 	return u256{limbs[0] | limbs[1]<<32, limbs[2] | limbs[3]<<32, limbs[4] | limbs[5]<<32, limbs[6] | limbs[7]<<32}
+}
+
+// TestEvaluateSkipsChainWithoutFixedSuccessorAndKeepsPausedSuccessor：
+// 1. 不算产能概览且无固定后道时，空日历帧直接跳过 runChain，与完整日历帧结果完全一致；
+// 2. 不算产能概览但存在带首开的暂停后道（PfLedgerPaused + HasFirstStart=true）时，仍触发 runChain 报出 PausedWarnings。
+func TestEvaluateSkipsChainWithoutFixedSuccessorAndKeepsPausedSuccessor(t *testing.T) {
+	full := newWorld(wire.PreflightModeEvaluate, 1, 1)
+	r0 := full.op()
+	r1 := full.op(r0)
+	full.internal(r0, hourUs, 0, 0)
+	full.internal(r1, hourUs, 0, 0)
+	want := run(t, full)
+
+	emptyCal := newWorld(wire.PreflightModeEvaluate, 1, 1)
+	r0 = emptyCal.op()
+	r1 = emptyCal.op(r0)
+	emptyCal.internal(r0, hourUs, 0, 0)
+	emptyCal.internal(r1, hourUs, 0, 0)
+	emptyCal.req.CalFirstDay, emptyCal.req.CalLastDay = 0, 0
+	emptyCal.req.CalPeriodSets, emptyCal.req.CalPeriods = []wire.CalPeriodSetRow{{Count: 0}}, nil
+	got := run(t, emptyCal)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("无固定后道时跳过链路推进与带日历结果不一致:\ngot =%+v\nwant=%+v", got, want)
+	}
+
+	// 带首开的暂停后道：即使 EvaluateCapacity=false，fixed.successor 仍非空，必须推进链路并产出 PausedWarnings。
+	paused := newWorld(wire.PreflightModeEvaluate, 1, 1)
+	p0 := paused.op()
+	p1 := paused.op(p0)
+	paused.internal(p0, 2*hourUs, 0, 0)
+	paused.internal(p1, hourUs, -1, -1)
+	paused.pause(p1, at(monday, 9))
+	resp := run(t, paused)
+	wantWarn := []wire.PfPausedWarningRow{{
+		RowIdx: uint32(p0), LowerUs: at(monday, 0), SuccRowIdx: uint32(p1), SuccStartUs: at(monday, 9),
+	}}
+	if !slices.Equal(resp.PausedWarnings, wantWarn) || len(resp.WindowBlocks) != 0 {
+		t.Fatalf("暂停后道在 EvaluateCapacity=false 下应触发链路推进产出暂停告警，got warn=%+v blocks=%+v",
+			resp.PausedWarnings, resp.WindowBlocks)
+	}
 }

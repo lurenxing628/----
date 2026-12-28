@@ -258,14 +258,13 @@ func (g *preflightGen) downtimes() {
 	}
 }
 
-// op 追加一道工序，直接前道是之前 0–2 道随机的行；after 给定时前道就是它（合并外协组成员串成一条链）。全批有齐套日时链路行带上它，
+// op 追加一道线性工艺工序，每道继承上一道（行 0 无前道，合并外协组成员继续串联）。全批有齐套日时链路行带上它，
 // 自身放行抬到它的零点。
-func (g *preflightGen) op(after ...int) int {
+func (g *preflightGen) op() int {
 	row := len(g.w.req.PfOps)
-	preds := after
-	if len(after) == 0 && row > 0 {
-		preds = g.rng.Perm(row)[:g.rng.IntN(min(row, 2)+1)]
-		slices.Sort(preds)
+	var preds []int
+	if row > 0 {
+		preds = []int{row - 1}
 	}
 	g.preds = append(g.preds, preds)
 	g.w.op(preds...)
@@ -338,7 +337,7 @@ func (g *preflightGen) mergedExternal(size int) {
 	g.groups++
 	first := g.op()
 	for j := 1; j < size; j++ {
-		g.op(first + j - 1)
+		g.op()
 	}
 	for r := first; r < first+size; r++ {
 		w.external(r, cycle)

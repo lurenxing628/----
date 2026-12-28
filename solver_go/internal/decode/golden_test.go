@@ -6,7 +6,7 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// 黄金表：每个场景写明输入与逐行期望；期望按 render 的格式（隔离/排/败/冲突固定/指标/范围）。
+// 黄金表：每个场景写明输入与逐行期望；期望按 render 的格式（隔离/排/败/指标/范围）。
 
 // TestGoldenBatchOrderFixed：批次序派工、双固定。Priority 策略下 critical 批次 1 先排；工序 10 在机台 0 上避让工序 30 到 14:00，
 // 跨夜推到周二 10:00；批次 0 交期周一，完工周二 12:00 超期 12h；机台 0 上工种 0→1 换型一次。
@@ -26,7 +26,7 @@ func TestGoldenBatchOrderFixed(t *testing.T) {
 排 40 周一 14:00..周二 14:00
 排 10 机0 人0 周一 14:00..周二 10:00
 排 20 机1 人1 周二 10:00..周二 12:00
-指标 完整 完工批2 未排批0 失败0 超期1 拖期12h 加权12h 跨度30h 换型1
+指标 完整 失败0 超期1 拖期12h 加权12h 跨度30h 换型1
 范围 工序[10 20 30 40] 批[0 1] 已知=true 完整=true
 `)
 }
@@ -42,7 +42,7 @@ func TestGoldenSgsAutoAssignDemand(t *testing.T) {
 	expectRender(t, req, nil, configured(&req), `
 排 10 机1 人1 周一 08:00..周一 10:00
 排 20 机0 人0 周一 08:00..周一 10:00
-指标 完整 完工批2 未排批0 失败0 超期0 拖期0h 加权0h 跨度2h 换型0
+指标 完整 失败0 超期0 拖期0h 加权0h 跨度2h 换型0
 范围 工序[10 20] 批[0 1] 已知=true 完整=true
 `)
 }
@@ -64,7 +64,7 @@ func TestGoldenPins(t *testing.T) {
 	expectRender(t, req, nil, dec, `
 排 10 机0 人0 周一 08:00..周一 10:00
 排 20 机1 人1 周一 08:00..周一 10:00
-指标 完整 完工批2 未排批0 失败0 超期0 拖期0h 加权0h 跨度2h 换型0
+指标 完整 失败0 超期0 拖期0h 加权0h 跨度2h 换型0
 范围 工序[10 20] 批[0 1] 已知=true 完整=true
 `)
 }
@@ -95,7 +95,7 @@ func TestGoldenExternalGroups(t *testing.T) {
 排 20 周二 08:00..周四 08:00
 排 30 周二 08:00..周四 08:00
 排 40 机0 人0 周四 08:00..周四 09:00
-指标 完整 完工批2 未排批0 失败0 超期1 拖期11h 加权22h 跨度73h 换型0
+指标 完整 失败0 超期1 拖期11h 加权22h 跨度73h 换型0
 范围 工序[10 20 30 40 50 60 70] 批[0 1] 已知=true 完整=true
 `)
 }
@@ -118,7 +118,7 @@ func TestGoldenSeedBusyDuration(t *testing.T) {
 	req.SolveSeeds = []wire.SolveSeedRow{s0, s1}
 	expectRender(t, req, nil, configured(&req), `
 排 30 机1 人1 周一 15:00..周一 16:00
-指标 完整 完工批1 未排批0 失败0 超期0 拖期0h 加权0h 跨度8h 换型0
+指标 完整 失败0 超期0 拖期0h 加权0h 跨度8h 换型0
 范围 工序[10 20 30] 批[0] 已知=true 完整=true
 `)
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,5 +26,41 @@ func TestRunResolvesRelativeGoPath(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"-go", rel}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "[gatecheck] 通过") {
 		t.Fatalf("-go %s 应在干净夹具上通过，退出码 %d\nstdout:\n%s\nstderr:\n%s", rel, code, stdout.String(), stderr.String())
+	}
+}
+
+func TestRunCheckPEFlag(t *testing.T) {
+	exe := buildWindowsExe(t)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-check-pe", exe}, &stdout, &stderr); code != 0 ||
+		!strings.Contains(stdout.String(), "ABI：") || !strings.Contains(stdout.String(), "[gatecheck] 通过") {
+		t.Fatalf("-check-pe 合法 Win7 exe 应返回 0，得到 %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	bad, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := int(binary.LittleEndian.Uint32(bad[0x3c:])) + 24
+	binary.LittleEndian.PutUint16(bad[opt+40:], 10)
+	binary.LittleEndian.PutUint16(bad[opt+42:], 0)
+	badExe := filepath.Join(t.TempDir(), "bad.exe")
+	if err := os.WriteFile(badExe, bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-check-pe", badExe}, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "[ABI]") {
+		t.Fatalf("-check-pe 坏 OS 版本应返回 1 并报 [ABI]，得到 %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, args := range [][]string{
+		{"-check-pe", exe, "-go", "go"},
+		{"-check-pe", exe, "-mutate"},
+		{"-check-pe", filepath.Join(t.TempDir(), "missing.exe")},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 2 || stderr.Len() == 0 {
+			t.Fatalf("%v 应返回 2 并输出 stderr，得到 %d\nstderr:\n%s", args, code, stderr.String())
+		}
 	}
 }

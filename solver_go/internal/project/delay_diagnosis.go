@@ -401,16 +401,17 @@ func projectDelayDiagnosis(req *wire.ProjectRequest, in delayInput, cal calendar
 	if len(req.DelayTargets) == 0 {
 		return
 	}
-	idx := buildDelayResIndex(req, in, cal)
 	calCache := newDelayCalCache(req, cal)
 
-	// 第一趟：选出需全量计划诊断的目标、代表超节点链与需投影的日历主体范围，合并后一次性建缓存。
+	// 第一趟：选出需全量计划诊断的目标、代表超节点链与需投影的日历主体范围，合并后一次性建缓存与按需资源索引。
 	type plannedPrep struct {
 		active    bool
 		repSupers []int
 		tied      uint32
 	}
 	preps := make([]plannedPrep, len(req.DelayTargets))
+	neededSources := make([]bool, len(req.DelaySources))
+	anyActive := false
 	for ti, t := range req.DelayTargets {
 		v := resp.DlvVerdicts[t.DlvBatchIdx]
 		if v.Completion != wire.DlvCompletionComplete || !v.HasFinish || v.Risk != wire.DlvRiskOverdue || v.Source != wire.DlvSourcePlanned {
@@ -421,6 +422,8 @@ func projectDelayDiagnosis(req *wire.ProjectRequest, in delayInput, cal calendar
 		g := in.targets[ti]
 		rep, tied := buildRepChain(g)
 		preps[ti] = plannedPrep{active: true, repSupers: rep, tied: tied}
+		neededSources[t.SourceIdx] = true
+		anyActive = true
 		if finish > anchor && t.Missing&wire.DelayMissingCalendar == 0 && !cal.Unread() {
 			base := in.targetNodeOff[ti]
 			for _, sIdx := range rep {
@@ -441,6 +444,11 @@ func projectDelayDiagnosis(req *wire.ProjectRequest, in delayInput, cal calendar
 				}
 			}
 		}
+	}
+
+	var idx delayResIndex
+	if anyActive {
+		idx = buildDelayResIndex(req, in, cal, neededSources)
 	}
 
 	for ti, t := range req.DelayTargets {

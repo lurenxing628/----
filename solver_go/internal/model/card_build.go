@@ -1,7 +1,6 @@
 package model
 
 import (
-	"cmp"
 	"slices"
 
 	"aps/solver_go/internal/num"
@@ -111,8 +110,8 @@ func (c *CardEnv) buildPending() {
 	}
 }
 
-// buildDemandChains 建本卡资源需求链：有资源声明的待排工序（自制、工时非 0）按（批次，分件）成链，链内按 (Seq, OpIdx) 升序，同批的
-// 链按首成员 (Seq, OpIdx) 升序。批内次序直接取 PendingOps。
+// buildDemandChains 建本卡资源需求链：有资源声明的待排工序（自制、工时非 0）每批至多一条链，链内按 (Seq, OpIdx) 升序。
+// 批内次序直接取 PendingOps。
 func (c *CardEnv) buildDemandChains() {
 	ops := c.req.SolveOps
 	nb := len(c.req.SolveBatches)
@@ -125,36 +124,11 @@ func (c *CardEnv) buildDemandChains() {
 				claims = append(claims, i)
 			}
 		}
-		// 稳定按分件分组：组内保持 (Seq, OpIdx) 升序。
-		slices.SortStableFunc(claims, func(x, y uint32) int {
-			return cmp.Or(compareBool(ops[x].HasPiece, ops[y].HasPiece), cmp.Compare(ops[x].PieceIdx, ops[y].PieceIdx))
-		})
-		first := len(c.chains)
-		for lo := 0; lo < len(claims); {
-			x := &ops[claims[lo]]
-			hi := lo + 1
-			for hi < len(claims) && ops[claims[hi]].HasPiece == x.HasPiece && ops[claims[hi]].PieceIdx == x.PieceIdx {
-				hi++
-			}
-			c.chains = append(c.chains, DemandChain{Members: claims[lo:hi]})
-			lo = hi
+		if len(claims) > 0 {
+			c.chains = append(c.chains, DemandChain{Members: claims})
 		}
-		slices.SortFunc(c.chains[first:], func(x, y DemandChain) int {
-			a, d := x.Members[0], y.Members[0]
-			return cmp.Or(cmp.Compare(ops[a].Seq, ops[d].Seq), cmp.Compare(a, d))
-		})
 		c.chainLo[b+1] = uint32(len(c.chains))
 	}
-}
-
-func compareBool(a, b bool) int {
-	switch {
-	case a == b:
-		return 0
-	case a:
-		return 1
-	}
-	return -1
 }
 
 // buildDispatchGraph 建本卡工艺图就绪派工图（口径见 DispatchPreds）：活动行是非待料、跳过且未被预隔离的行；
@@ -164,29 +138,16 @@ func (c *CardEnv) buildDispatchGraph() {
 	n := len(ops)
 	active := func(i uint32) bool { return ops[i].Role != wire.SolveOpInactive && !c.proof.excluded[i] }
 	rawPreds := make([][]uint32, n)
-	if c.pieceGraph {
-		for i := range n {
+	for b := range len(c.req.SolveBatches) {
+		prev := -1
+		for _, i := range c.topo[c.batchLo[b]:c.batchLo[b+1]] {
 			if !active(uint32(i)) {
 				continue
 			}
-			for _, p := range c.preds[i] {
-				if active(p) {
-					rawPreds[i] = append(rawPreds[i], p)
-				}
+			if prev >= 0 {
+				rawPreds[i] = []uint32{uint32(prev)}
 			}
-		}
-	} else {
-		for b := range len(c.req.SolveBatches) {
-			prev := -1
-			for _, i := range c.topo[c.batchLo[b]:c.batchLo[b+1]] {
-				if !active(uint32(i)) {
-					continue
-				}
-				if prev >= 0 {
-					rawPreds[i] = []uint32{uint32(prev)}
-				}
-				prev = i
-			}
+			prev = i
 		}
 	}
 	movableGroupOf := func(i uint32) (uint32, bool) {

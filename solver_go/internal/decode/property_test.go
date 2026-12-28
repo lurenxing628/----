@@ -48,9 +48,9 @@ var authRanks = [...]int32{0, 1, 2, 10, 11, 12}
 
 // randomRequest 按构造生成一帧宿主可达的合法请求：设备都能做全部工种、人员在全部设备上都有授权（秩随机），于是每道待排自制工序都有
 // 候选；随机的是派工模式与规则、批次策略、是否启用工艺图搜索、工序种类（自制双固定/部分预设/自动派工、外协单道/合并组、各依据的硬底
-// 种子、跳过）、分件、工时、物料到齐、执行放行与执行首次实开、前道（hostRoutePreds：按宿主共同工序、完整分件阶段与汇合前沿生成）、停机、范围外占用、换型背景与
+// 种子、跳过）、工时、物料到齐、执行放行与执行首次实开、前道（按批内严格增序的线性链生成）、停机、范围外占用、换型背景与
 // 底盘候选（在用底盘批次里的待排行）。跨表口径同宿主编帧：窗口止点与齐套下界是整日零点，批次进度起点是排产起点或更晚的齐套日零点；
-// 分件身份是 (批次, 分件)，批间不共用分件下标；同批各阶段工序号严格递增，每阶段为单道共同工序或完整两件分件工序；只有待排自制行有暂停放行；范围外占用只沿用自制
+// 同批各工序工序号严格递增；只有待排自制行有暂停放行；范围外占用只沿用自制
 // 工序的 OpID；钉死与不重排时段只出自在用底盘批次；合并外协组的实绩按组定型（extGroups）。
 func randomRequest(r *splitMix) wire.SolveRequest {
 	m, p, types := 1+r.below(3), 1+r.below(3), 1+r.below(3)
@@ -95,30 +95,15 @@ func randomRequest(r *splitMix) wire.SolveRequest {
 		req.SolveExtGroups = append(req.SolveExtGroups, wire.SolveExtGroupRow{TotalUs: gridUs * int64(1+r.below(48))})
 	}
 	groups := extGroups(make([]extGroup, nGroups))
-	pieceBatch := make([]bool, nb)
-	if r.chance(2) {
-		anyPiece := false
-		for b := range nb {
-			if r.chance(2) {
-				pieceBatch[b], anyPiece = true, true
-			}
-		}
-		if !anyPiece {
-			pieceBatch[0] = true
-		}
-	}
 	seqs := make([]int64, nb)
-	lastCommonGroup := make([]int, nb)
-	lastPieceGroup := make([][2]int, nb)
+	lastGroup := make([]int, nb)
 	for b := range nb {
-		lastCommonGroup[b] = -1
-		lastPieceGroup[b] = [2]int{-1, -1}
+		lastGroup[b] = -1
 	}
-	appendOp := func(b uint32, seq int64, hasPiece bool, pieceIdx uint32, prevGroup int) int {
+	appendOp := func(b uint32, seq int64, prevGroup int) int {
 		i := len(req.SolveOps)
 		op := wire.SolveOpRow{
 			BatchIdx: b, OpID: int64(10 * (i + 1)), Seq: seq, Role: wire.SolveOpPending,
-			HasPiece: hasPiece, PieceIdx: pieceIdx,
 		}
 		if r.chance(6) {
 			op.HasMaterialDay, op.MaterialDay = true, monday+int32(r.below(3))
@@ -156,15 +141,7 @@ func randomRequest(r *splitMix) wire.SolveRequest {
 	for range nStages {
 		b := uint32(r.below(nb))
 		seqs[b] += 1 + int64(r.below(2))
-		if pieceBatch[b] && r.chance(2) {
-			lastCommonGroup[b] = -1
-			for k := range uint32(2) {
-				lastPieceGroup[b][k] = appendOp(b, seqs[b], true, 2*b+k, lastPieceGroup[b][k])
-			}
-		} else {
-			lastPieceGroup[b] = [2]int{-1, -1}
-			lastCommonGroup[b] = appendOp(b, seqs[b], false, 0, lastCommonGroup[b])
-		}
+		lastGroup[b] = appendOp(b, seqs[b], lastGroup[b])
 	}
 	for i := range req.SolveOps {
 		op := &req.SolveOps[i]
@@ -175,8 +152,7 @@ func randomRequest(r *splitMix) wire.SolveRequest {
 			op.HasFirstStart, op.FirstStartUs = true, at(monday, 8)+gridUs*int64(r.below(96))
 		}
 	}
-	finalize(&req, nil)
-	finalize(&req, hostRoutePreds(&req))
+	finalize(&req, chain(&req))
 	for range r.below(3) {
 		start := at(monday, 8) + gridUs*int64(r.below(80))
 		req.Downtimes = append(req.Downtimes, wire.DowntimeInputRow{MachineIdx: uint32(r.below(m)), StartUs: start,
@@ -199,11 +175,11 @@ func randomRequest(r *splitMix) wire.SolveRequest {
 // extGroups 是随机请求的合并外协组（按组下标）。
 type extGroups []extGroup
 
-// extGroup 是一个合并外协组：组身份同宿主含批次与分件，并在同 (批次, 分件) 内连续成段；同时按组定下整组实绩形态与固定安排组块
+// extGroup 是一个合并外协组：在同批次内连续成段；同时按组定下整组实绩形态与固定安排组块
 // [startUs, endUs)：kind 为 0 时全组待排（可移动组）；非 0 时全组同窗固定（Completed 首个报工其余 GroupDerived；钉死或不重排整组保留）。
 type extGroup struct {
-	set, hasPiece  bool
-	batch, piece   uint32
+	set            bool
+	batch          uint32
 	kind           wire.SolveSeedKind
 	startUs, endUs int64
 	members        int
@@ -219,7 +195,7 @@ func (gs extGroups) member(r *splitMix, req *wire.SolveRequest, op wire.SolveOpR
 	}
 	e := &gs[g]
 	if !e.set {
-		*e = extGroup{set: true, hasPiece: op.HasPiece, batch: op.BatchIdx, piece: op.PieceIdx}
+		*e = extGroup{set: true, batch: op.BatchIdx}
 		e.startUs = at(monday, 8) + gridUs*int64(r.below(48))
 		e.endUs = e.startUs + gridUs*int64(1+r.below(8))
 		switch {
@@ -228,7 +204,7 @@ func (gs extGroups) member(r *splitMix, req *wire.SolveRequest, op wire.SolveOpR
 		case req.SolveBatches[op.BatchIdx].InChassis && r.chance(2):
 			e.kind = [...]wire.SolveSeedKind{wire.SolveSeedPinned, wire.SolveSeedHoldWindow}[r.below(2)]
 		}
-	} else if g != prevGroup || e.batch != op.BatchIdx || e.hasPiece != op.HasPiece || e.piece != op.PieceIdx {
+	} else if g != prevGroup || e.batch != op.BatchIdx {
 		op.WorkUs = gridUs * int64(1+r.below(48))
 		return op
 	}
@@ -246,62 +222,6 @@ func (gs extGroups) member(r *splitMix, req *wire.SolveRequest, op wire.SolveOpR
 	op.Role = wire.SolveOpHardSeed
 	req.SolveSeeds = append(req.SolveSeeds, wire.SolveSeedRow{OpIdx: uint32(i), Kind: kind, StartUs: e.startUs, EndUs: e.endUs})
 	return op
-}
-
-// hostRoutePreds 按宿主 piece_scope 口径由同批阶段前沿直接生成前道：每阶段为单道共同工序或完整分件阶段，
-// 共同工序汇合全部活跃分件前沿，分件工序各自衔接同件前沿或上一共同工序；天然满足同批严格增序与合并外协组收缩无环。
-func hostRoutePreds(req *wire.SolveRequest) map[uint32][]uint32 {
-	ops := req.SolveOps
-	byRank := make([]uint32, len(ops))
-	for i, op := range ops {
-		byRank[op.OrderRank] = uint32(i)
-	}
-	preds := map[uint32][]uint32{}
-	for lo := 0; lo < len(byRank); {
-		b := ops[byRank[lo]].BatchIdx
-		hi := lo + 1
-		for hi < len(byRank) && ops[byRank[hi]].BatchIdx == b {
-			hi++
-		}
-		joined := -1
-		var byPiece map[uint32]uint32
-		for sLo := lo; sLo < hi; {
-			seq := ops[byRank[sLo]].Seq
-			sHi := sLo + 1
-			for sHi < hi && ops[byRank[sHi]].Seq == seq {
-				sHi++
-			}
-			if !ops[byRank[sLo]].HasPiece {
-				i := byRank[sLo]
-				if len(byPiece) > 0 {
-					ps := make([]uint32, 0, len(byPiece))
-					for _, prev := range byPiece {
-						ps = append(ps, prev)
-					}
-					slices.Sort(ps)
-					preds[i] = ps
-				} else if joined >= 0 {
-					preds[i] = []uint32{uint32(joined)}
-				}
-				joined, byPiece = int(i), nil
-			} else {
-				nextPiece := make(map[uint32]uint32, sHi-sLo)
-				for _, i := range byRank[sLo:sHi] {
-					p := ops[i].PieceIdx
-					if prev, ok := byPiece[p]; ok {
-						preds[i] = []uint32{prev}
-					} else if joined >= 0 {
-						preds[i] = []uint32{uint32(joined)}
-					}
-					nextPiece[p] = i
-				}
-				joined, byPiece = -1, nextPiece
-			}
-			sLo = sHi
-		}
-		lo = hi
-	}
-	return preds
 }
 
 // seedRow 把第 i 行做成单道硬底种子（合并外协组成员的种子由 extGroups 按组定型）：自制种子带设备、人员，外协种子是正长区间；依据随机，
@@ -489,16 +409,12 @@ func randomCards(r *splitMix, frame *model.Frame) []cardCase {
 	return cases
 }
 
-// randomDecision 是卡 c 上的一次随机决策：按卡的有效派工模式规范化的配置构造（活动分件图强制 SGS；批次序取 SLACK、k 为 0、不带图
+// randomDecision 是卡 c 上的一次随机决策：按请求配置的派工模式规范化的配置构造（批次序取 SLACK、k 为 0、不带图
 // 优先秩），SGS + ATC 的 k 随机；可带显式批次序（本卡可移动批次的随机排列）；可按工艺图就绪派工的卡上 SGS 可带图优先秩；AutoAssign
 // 时可把没有双侧预设的待排自制工序钉在它的一条候选配对上。
 func randomDecision(r *splitMix, c *model.CardEnv) Decision {
 	req := c.Request()
-	mode := req.DispatchMode
-	if c.PieceGraph() {
-		mode = wire.SolveDispatchSgs
-	}
-	d := decisionFor(req, mode)
+	d := decisionFor(req, req.DispatchMode)
 	if d.Rule == wire.SolveRuleAtc {
 		d.AtcKNum, d.AtcKDen = uint32(1+r.below(5)), uint32(1+r.below(3))
 	}
@@ -536,7 +452,7 @@ func randomDecision(r *splitMix, c *model.CardEnv) Decision {
 // 双预设或候选之一，按所选人员的日历恰好推完工时，不早于放行下界；外协结果不占资源，单道外协与建组块的合并外协组首个成员（组里没有
 // 本卡固定安排、按派工顺序先到）不早于放行下界、恰好推完自身周期或组周期；全部结果不越窗口与固定后道闭截止；正长自制结果在设备与
 // 人员上互不重叠，也不碰固定安排占用、正长范围外占用与停机；图就绪派工时结果不早于全部派工前道完工，否则不早于批次进度（沿用组块的
-// 合并外协组成员只要求前道已排出）；顺序冲突明细都指向固定安排；指标与评分范围按明细独立重算一致。
+// 合并外协组成员只要求前道已排出）；指标与评分范围按明细独立重算一致。
 func checkOutcome(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, dec *Decision, out Outcome) {
 	t.Helper()
 	ops := req.SolveOps
@@ -545,7 +461,7 @@ func checkOutcome(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, dec *D
 		t.Helper()
 		t.Fatalf("请求 %+v\n决策 %+v\n结果 %+v\n%s", *req, *dec, out, fmt.Sprintf(format, args...))
 	}
-	graph := dec.Mode == wire.SolveDispatchSgs && (c.PieceGraph() || dec.GraphRanks != nil)
+	graph := dec.Mode == wire.SolveDispatchSgs && dec.GraphRanks != nil
 	pending := pendingRows(c)
 	pin := make([]int, n)
 	for i := range pin {
@@ -684,14 +600,13 @@ func checkOutcome(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, dec *D
 		addBusy(machine, operator, r.StartUs, r.EndUs, "结果")
 	}
 	evidence := make([]bool, nb)
-	failed, conflicts := uint32(len(c.PreExclusions())), uint32(0)
+	failed := uint32(len(c.PreExclusions()))
 	for _, p := range c.PreExclusions() {
 		evidence[ops[p.OpIdx].BatchIdx] = true
 	}
 	for _, f := range out.Failures {
 		evidence[ops[f.OpIdx].BatchIdx] = true
 		if f.Code == wire.SolveFailGraphFixedSuccessorOrderConflict {
-			conflicts += f.ConflictCount
 			continue
 		}
 		if !pending[f.OpIdx] {
@@ -700,18 +615,10 @@ func checkOutcome(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, dec *D
 		settled[f.OpIdx]++
 		failed++
 	}
-	for _, x := range out.Conflicts {
-		if !c.IsSeed(int(x.FixedOpIdx)) {
-			fail("顺序冲突明细 %+v 不是固定安排", x)
-		}
-	}
 	for i := range ops {
 		if pending[i] && settled[i] != 1 {
 			fail("待排工序 %d 的结果与失败共 %d 条", i, settled[i])
 		}
-	}
-	if conflicts != uint32(len(out.Conflicts)) {
-		fail("冲突计数 %d，明细 %d 条", conflicts, len(out.Conflicts))
 	}
 	checkMetrics(t, req, c, out, done, evidence, failed, fail)
 }
@@ -756,9 +663,6 @@ func checkMetrics(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, out Ou
 	var complete []uint32
 	explained := true
 	for b, batch := range req.SolveBatches {
-		if scheduled[b] == 0 {
-			want.UnscheduledBatches++
-		}
 		if expected[b] == 0 || evidence[b] {
 			explained = explained && evidence[b]
 			continue
@@ -771,7 +675,6 @@ func checkMetrics(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, out Ou
 			want.WeightedTardiness = want.WeightedTardiness.Add(num.U128{Lo: late * weight[batch.Priority]})
 		}
 	}
-	want.CompletedBatches = uint32(len(complete))
 	switch {
 	case len(complete) == nb:
 		want.CompletionKind = wire.SolveComplete
@@ -836,12 +739,12 @@ func changeoversFromDetails(c *model.CardEnv, results []wire.SolveResultRow, don
 
 // propertyCoverage 是性质测试的覆盖面计数。
 type propertyCoverage struct {
-	batchOrder, linearSgs, pieceGraph, rankedGraph, autoFilled, pinned, failures, graphBlocked, preExcluded int
-	segmentedSeeds, sharedGroups, fillCards, relaxedCards, internalResults, changeovers                     int
+	batchOrder, linearSgs, rankedGraph, autoFilled, pinned, failures, graphBlocked, preExcluded int
+	segmentedSeeds, sharedGroups, fillCards, relaxedCards, internalResults, changeovers         int
 }
 
-// TestDecodeProperties：固定种子的随机请求在每张卡上按几次随机决策逐趟核解码性质，并核同一 (卡, 决策) 两次解码完全相同、宿主前道
-// 顺序打乱后结果不变。覆盖面计数保证批次序、线性 SGS、分件图与带秩图四种派工路径、自动派工选槽与钉选直放（分开计）的合格结果、
+// TestDecodeProperties：固定种子的随机请求在每张卡上按几次随机决策逐趟核解码性质，并核同一 (卡, 决策) 两次解码完全相同。
+// 覆盖面计数保证批次序、线性 SGS 与带秩图三种派工路径、自动派工选槽与钉选直放（分开计）的合格结果、
 // 图阻塞、求解前隔离、种子分段、多成员同窗的合并外协组、保留底盘卡、松弛卡与非零换型都真正出现过。
 func TestDecodeProperties(t *testing.T) {
 	r := splitMix{state: 20261216}
@@ -852,8 +755,6 @@ func TestDecodeProperties(t *testing.T) {
 		if !ok {
 			t.Fatalf("随机请求被拒 %+v：%+v", rejection, req)
 		}
-		shuffledReq := reversedPreds(req)
-		shuffled, _, _ := model.AdmitFrame(&shuffledReq)
 		for _, s := range req.SolveSeeds {
 			if s.SegCount > 0 {
 				cov.segmentedSeeds++
@@ -878,16 +779,12 @@ func TestDecodeProperties(t *testing.T) {
 				if again := decodeOnce(&card, dec); !reflect.DeepEqual(out, again) {
 					t.Fatalf("同一 (卡, 决策) 两次解码不同：%+v\n决策 %+v", req, dec)
 				}
-				other := cc.build(&shuffled)
-				if got := decodeOnce(&other, dec); !reflect.DeepEqual(out, got) {
-					t.Fatalf("前道顺序改变了结果：%+v\n决策 %+v", req, dec)
-				}
 				cov.observe(&req, &card, &dec, out)
 			}
 		}
 	}
 	t.Logf("覆盖 %+v", cov)
-	if cov.batchOrder < 200 || cov.linearSgs < 200 || cov.pieceGraph < 100 || cov.rankedGraph < 50 || cov.autoFilled < 300 ||
+	if cov.batchOrder < 200 || cov.linearSgs < 200 || cov.rankedGraph < 50 || cov.autoFilled < 300 ||
 		cov.pinned < 100 || cov.failures < 200 || cov.graphBlocked < 10 || cov.preExcluded < 30 || cov.segmentedSeeds < 30 ||
 		cov.sharedGroups < 50 || cov.fillCards < 50 || cov.relaxedCards < 50 || cov.internalResults < 1000 || cov.changeovers < 300 {
 		t.Fatalf("覆盖不足：%+v", cov)
@@ -901,8 +798,6 @@ func (cov *propertyCoverage) observe(req *wire.SolveRequest, c *model.CardEnv, d
 		cov.batchOrder++
 	case dec.GraphRanks != nil:
 		cov.rankedGraph++
-	case c.PieceGraph():
-		cov.pieceGraph++
 	default:
 		cov.linearSgs++
 	}
@@ -929,17 +824,6 @@ func (cov *propertyCoverage) observe(req *wire.SolveRequest, c *model.CardEnv, d
 		}
 	}
 	cov.sharedGroups += sharedGroupWindows(req, c, out)
-}
-
-// reversedPreds 是把每道工序的宿主前道顺序倒过来的同一请求。
-func reversedPreds(req wire.SolveRequest) wire.SolveRequest {
-	req.SolvePreds = slices.Clone(req.SolvePreds)
-	lo := 0
-	for _, op := range req.SolveOps {
-		slices.Reverse(req.SolvePreds[lo : lo+int(op.PredCount)])
-		lo += int(op.PredCount)
-	}
-	return req
 }
 
 // sharedGroupWindows 核合并外协组排出的全部成员（本卡固定安排与本趟结果）同窗，覆盖计数只认至少两名成员新排出的可移动合并外协组。
@@ -1091,7 +975,7 @@ func TestPickCandidateIsGlobalMinimum(t *testing.T) {
 				t.Fatalf("请求 %+v\n选中 %+v，全局最优 %+v", req, got.key, best.key)
 			}
 			rounds++
-			if d.ranked {
+			if d.graph {
 				ranked++
 				if !got.key.penalty && got.key.graphRank > minRank {
 					fallbacks++

@@ -14,7 +14,7 @@ import (
 // 请求底座用 scenarioRequest（search_test.go），时刻写成距 09-09 00:00 的 小时:分钟。
 
 // renderChassis 把有底盘响应渲染成可读文本：推荐与过程标量、A 卡底盘可行性问题（S0 的保留原安排问题与 S1～S5 的底盘问题）、三张卡
-// 的卡头要点（复用来源、切点结论、松弛、保留底盘、未达标急单批次、拒绝行）与有效卡的安排、方向赢家。
+// 的卡头要点（复用来源、切点结论、共享方案下标、保留底盘、未达标急单批次、拒绝行）与有效卡的安排、方向赢家。
 func renderChassis(resp *wire.SolveResponse) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "selected=%t:%d budget=%d consumed=%d stop=%d\n", resp.HasSelectedCard, resp.SelectedCardIdx,
@@ -29,20 +29,30 @@ func renderChassis(resp *wire.SolveResponse) string {
 		fmt.Fprintf(&b, "issue fill=%d code=%d operator=%t resource=%d %s-%s\n", is.FillIdx, is.Code, is.IsOperator, is.ResourceIdx,
 			hours(is.AtUs), hours(is.UntilUs))
 	}
-	results, fills, rush, rejections := resp.SolveResults, resp.SolveCardFills, resp.SolveCardRushBatches, resp.SolveCardRejections
+	planFills := make([][]wire.SolveCardFillRow, len(resp.SolvePlans))
+	planResults := make([][]wire.SolveResultRow, len(resp.SolvePlans))
+	fills, results := resp.SolveCardFills, resp.SolveResults
+	for i, p := range resp.SolvePlans {
+		planFills[i], fills = fills[:p.FillCount], fills[p.FillCount:]
+		planResults[i], results = results[:p.ResultCount], results[p.ResultCount:]
+	}
+	rush, rejections := resp.SolveCardRushBatches, resp.SolveCardRejections
 	for _, c := range resp.SolveCards {
 		fmt.Fprintf(&b, "card %d pub=%d", c.Role, c.PubStatus)
 		if c.HasReusedFrom {
 			fmt.Fprintf(&b, " reused=%d", c.ReusedFrom)
 		}
-		fmt.Fprintf(&b, " cut=%d relaxed=%t seq=%d stage=%d sort=%d kind=%d failed=%d overdue=%d tardH=%d spanH=%d co=%d "+
-			"preExcl=%d fills=", c.CutStatus, c.Relaxed, c.FirstFoundSeq, c.OriginStage, c.SortStrategy, c.CompletionKind,
-			c.FailedOps, c.OverdueCount, c.TotalTardinessLo/uint64(hourUs), c.MakespanUs/hourUs, c.ChangeoverCount,
-			c.PreExcludedCount)
-		for _, f := range fills[:c.FillCount] {
-			fmt.Fprintf(&b, "%d,", f.FillIdx)
+		fmt.Fprintf(&b, " cut=%d", c.CutStatus)
+		if c.HasPlan {
+			p := &resp.SolvePlans[c.PlanIdx]
+			fmt.Fprintf(&b, " plan=%d seq=%d stage=%d sort=%d kind=%d failed=%d overdue=%d tardH=%d spanH=%d co=%d "+
+				"preExcl=%d fills=", c.PlanIdx, p.FirstFoundSeq, p.OriginStage, p.SortStrategy, p.CompletionKind,
+				p.FailedOps, p.OverdueCount, p.TotalTardinessLo/uint64(hourUs), p.MakespanUs/hourUs, p.ChangeoverCount,
+				p.PreExcludedCount)
+			for _, f := range planFills[c.PlanIdx] {
+				fmt.Fprintf(&b, "%d,", f.FillIdx)
+			}
 		}
-		fills = fills[c.FillCount:]
 		b.WriteString(" rush=")
 		for _, r := range rush[:c.RushCount] {
 			fmt.Fprintf(&b, "%d", r.BatchIdx)
@@ -53,13 +63,15 @@ func renderChassis(resp *wire.SolveResponse) string {
 		}
 		rush = rush[c.RushCount:]
 		b.WriteString("\n")
-		for _, r := range results[:c.ResultCount] {
-			fmt.Fprintf(&b, "  op %d m%d/o%d %s-%s\n", r.OpIdx, r.MachineIdx, r.OperatorIdx, hours(r.StartUs), hours(r.EndUs))
+		if c.HasPlan {
+			for _, r := range planResults[c.PlanIdx] {
+				fmt.Fprintf(&b, "  op %d m%d/o%d %s-%s\n", r.OpIdx, r.MachineIdx, r.OperatorIdx, hours(r.StartUs), hours(r.EndUs))
+			}
 		}
-		results = results[c.ResultCount:]
 		if c.HasRejection {
-			fmt.Fprintf(&b, "  rejection code=%d op=%d\n", rejections[0].Code, rejections[0].OpIdx)
+			rej := rejections[0]
 			rejections = rejections[1:]
+			fmt.Fprintf(&b, "  rejection code=%d op=%d failures=%d preExcl=%d\n", rej.Code, rej.OpIdx, rej.FailureCount, rej.PreExcludedCount)
 		}
 	}
 	for _, d := range resp.ProcDirections {
@@ -88,13 +100,13 @@ func chassisCases() []chassisCase {
 	// 不严格更优，复用 B。预算 = A 1 + B 1 + 松弛 1 + 贪心搜索 1；实耗 A 与 C 两次。
 	add("无急单复用", noRushRequest(), `
 selected=true:1 budget=4 consumed=2 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,2,3, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,2,3, rush=
   op 4 m0/o2 11:00-16:00
   op 5 m1/o0 16:00-34:00
-card 2 pub=0 reused=1 cut=2 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,2,3, rush=
+card 2 pub=0 reused=1 cut=2 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,2,3, rush=
   op 4 m0/o2 11:00-16:00
   op 5 m1/o0 16:00-34:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,2,3, rush=
+card 3 pub=0 reused=2 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,2,3, rush=
   op 4 m0/o2 11:00-16:00
   op 5 m1/o0 16:00-34:00
 dir obj=1 win=true:0:0
@@ -106,9 +118,9 @@ dir obj=4 win=true:0:0
 	// 第 2 次解码）。推荐仍是 B（B→C→A 第一张有效卡），三个方向的赢家都是 C。
 	add("无急单C独立", chassisRequest([]chassisBatch{{normal, 0, true, []chassisOp{{0, 2}}}}, chassisFill(0, 0, 0, 32, 34)), `
 selected=true:1 budget=4 consumed=2 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=10 spanH=2 co=0 preExcl=0 fills=0, rush=
-card 2 pub=0 reused=1 cut=2 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=10 spanH=2 co=0 preExcl=0 fills=0, rush=
-card 3 pub=0 cut=0 relaxed=false seq=2 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills= rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=10 spanH=2 co=0 preExcl=0 fills=0, rush=
+card 2 pub=0 reused=1 cut=2 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=10 spanH=2 co=0 preExcl=0 fills=0, rush=
+card 3 pub=0 cut=0 plan=1 seq=2 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills= rush=
   op 0 m0/o0 8:00-10:00
 dir obj=1 win=true:2:0
 dir obj=2 win=true:2:0
@@ -123,12 +135,12 @@ dir obj=4 win=true:2:0
 	}, chassisFill(0, 2, 2, 8, 10), chassisFill(2, 1, 1, 8, 10), chassisFill(1, 0, 0, 10, 12)), `
 selected=true:1 budget=4 consumed=2 stop=1
 held fill=0 code=3 gaps=1 related=0
-card 1 pub=1 cut=0 relaxed=false seq=0 stage=2 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-card 2 pub=0 cut=5 relaxed=false seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=4 co=1 preExcl=0 fills=1, rush=
+card 1 pub=1 cut=0 rush=
+card 2 pub=0 cut=5 plan=0 seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=4 co=1 preExcl=0 fills=1, rush=
   op 0 m0/o0 8:00-10:00
   op 1 m0/o2 10:00-12:00
   op 3 m1/o1 10:00-11:00
-card 3 pub=0 cut=0 relaxed=false seq=2 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=4 co=0 preExcl=0 fills= rush=
+card 3 pub=0 cut=0 plan=1 seq=2 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=4 co=0 preExcl=0 fills= rush=
   op 0 m0/o0 8:00-10:00
   op 1 m1/o1 10:00-12:00
   op 2 m2/o2 8:00-10:00
@@ -147,12 +159,12 @@ dir obj=4 win=true:2:0
 	add("底盘执行实占重叠", overlap, `
 selected=true:1 budget=4 consumed=2 stop=1
 issue fill=2 code=1 operator=false resource=1 9:00-10:00
-card 1 pub=1 cut=0 relaxed=false seq=0 stage=2 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-card 2 pub=0 cut=5 relaxed=false seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,3, rush=
+card 1 pub=1 cut=0 rush=
+card 2 pub=0 cut=5 plan=0 seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,3, rush=
   op 1 m0/o1 9:00-13:00
   op 4 m1/o2 11:00-16:00
   op 5 m0/o0 16:00-34:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,3, rush=
+card 3 pub=0 reused=2 cut=0 plan=0 seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=26 co=0 preExcl=0 fills=0,1,3, rush=
   op 1 m0/o1 9:00-13:00
   op 4 m1/o2 11:00-16:00
   op 5 m0/o0 16:00-34:00
@@ -170,13 +182,13 @@ dir obj=4 win=true:1:0
 selected=true:1 budget=4 consumed=2 stop=1
 held fill=0 code=3 gaps=1 related=0
 issue fill=2 code=1 operator=false resource=1 9:00-10:00
-card 1 pub=1 cut=0 relaxed=false seq=0 stage=2 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-card 2 pub=0 cut=5 relaxed=false seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills=1,3, rush=
+card 1 pub=1 cut=0 rush=
+card 2 pub=0 cut=5 plan=0 seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills=1,3, rush=
   op 0 m1/o1 8:00-9:00
   op 1 m1/o1 10:00-14:00
   op 4 m1/o0 14:00-34:00
   op 5 m1/o2 34:00-37:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills=1,3, rush=
+card 3 pub=0 reused=2 cut=0 plan=0 seq=1 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills=1,3, rush=
   op 0 m1/o1 8:00-9:00
   op 1 m1/o1 10:00-14:00
   op 4 m1/o0 14:00-34:00
@@ -191,11 +203,11 @@ dir obj=4 win=true:1:0
 		{critical, 3, true, []chassisOp{{0, 2}}}, {normal, 3, false, []chassisOp{{0, 1}}},
 	}, chassisFill(0, 0, 0, 8, 10)), `
 selected=true:1 budget=19 consumed=2 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills=0, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills=0, rush=
   op 1 m1/o1 8:00-9:00
-card 2 pub=0 reused=1 cut=3 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills=0, rush=
+card 2 pub=0 reused=1 cut=3 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills=0, rush=
   op 1 m1/o1 8:00-9:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills=0, rush=
+card 3 pub=0 reused=2 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills=0, rush=
   op 1 m1/o1 8:00-9:00
 dir obj=1 win=true:0:0
 dir obj=2 win=true:0:0
@@ -209,17 +221,17 @@ dir obj=4 win=true:0:0
 		{critical, 0, false, []chassisOp{{0, 3}, {0, 3}}},
 	}, chassisFill(0, 0, 0, 8, 12), chassisFill(2, 1, 1, 8, 12), chassisFill(1, 0, 0, 12, 16), chassisFill(3, 1, 1, 12, 16)), `
 selected=true:1 budget=19 consumed=4 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=13 spanH=29 co=0 preExcl=0 fills=0,1,2,3, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=13 spanH=29 co=0 preExcl=0 fills=0,1,2,3, rush=
   op 4 m0/o2 16:00-34:00
   op 5 m1/o1 34:00-37:00
-card 2 pub=0 cut=7 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills= rush=
+card 2 pub=0 cut=7 plan=1 seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills= rush=
   op 4 m0/o0 8:00-11:00
   op 5 m1/o1 11:00-14:00
   op 0 m0/o2 11:00-15:00
   op 2 m1/o1 14:00-33:00
   op 3 m0/o0 33:00-37:00
   op 1 m1/o2 33:00-37:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills= rush=
+card 3 pub=0 reused=2 cut=0 plan=1 seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills= rush=
   op 4 m0/o0 8:00-11:00
   op 5 m1/o1 11:00-14:00
   op 0 m0/o2 11:00-15:00
@@ -237,14 +249,14 @@ dir obj=4 win=true:1:0
 		{normal, 3, true, []chassisOp{{0, 4}, {0, 4}}}, {critical, 0, false, []chassisOp{{0, 6}, {0, 6}}},
 	}, chassisFill(0, 0, 0, 8, 12), chassisFill(1, 1, 1, 12, 16)), `
 selected=true:1 budget=19 consumed=4 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=15 spanH=31 co=0 preExcl=0 fills=0,1, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=15 spanH=31 co=0 preExcl=0 fills=0,1, rush=
   op 2 m0/o2 12:00-33:00
   op 3 m1/o1 33:00-39:00
-card 2 pub=0 cut=4 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=1,
+card 2 pub=0 cut=4 plan=1 seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=1,
   op 2 m1/o1 8:00-14:00
   op 3 m0/o2 14:00-35:00
   op 1 m1/o0 14:00-33:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
+card 3 pub=0 reused=2 cut=0 plan=1 seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
   op 2 m1/o1 8:00-14:00
   op 3 m0/o2 14:00-35:00
   op 1 m1/o0 14:00-33:00
@@ -263,13 +275,13 @@ dir obj=4 win=true:1:0
 	})
 	add("急单不争用", notCompeting, `
 selected=true:1 budget=19 consumed=3 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
   op 1 m1/o1 8:00-14:00
   op 2 m2/o2 14:00-35:00
-card 2 pub=0 reused=1 cut=4 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=1,
+card 2 pub=0 reused=1 cut=4 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=1,
   op 1 m1/o1 8:00-14:00
   op 2 m2/o2 14:00-35:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
+card 3 pub=0 reused=2 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
   op 1 m1/o1 8:00-14:00
   op 2 m2/o2 14:00-35:00
 dir obj=1 win=true:0:0
@@ -287,12 +299,12 @@ dir obj=4 win=true:0:0
 	})
 	add("切点保留早开工候选", cut, `
 selected=true:1 budget=19 consumed=4 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=12 spanH=28 co=0 preExcl=0 fills=0,1,2, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=12 spanH=28 co=0 preExcl=0 fills=0,1,2, rush=
   op 3 m0/o0 14:00-36:00
-card 2 pub=0 cut=7 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=25 co=0 preExcl=0 fills=0,2, rush=
+card 2 pub=0 cut=7 plan=1 seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=25 co=0 preExcl=0 fills=0,2, rush=
   op 3 m0/o0 8:00-15:00
   op 1 m1/o1 14:00-33:00
-card 3 pub=0 cut=0 relaxed=false seq=4 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
+card 3 pub=0 cut=0 plan=2 seq=4 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
   op 3 m0/o0 8:00-15:00
   op 1 m1/o1 8:00-12:00
   op 2 m1/o1 12:00-16:00
@@ -304,15 +316,15 @@ dir obj=4 win=true:2:0
 
 	// 受挤老批次松弛：底盘批次 0（交期 09-09、底盘版本 12:00 完工）与急单批次 1 都预设机台 0。A 卡急单逾期；全释放后急单按期但批次 0
 	// 被挤到 16:00 以后逾期，它在底盘版本里本来按期，是受挤批次；清掉它的预设再证得到机台 1 的新配对，按优先级排序解码后两批都按期、
-	// 老批次逾期减轻，取代 B 卡（松弛阶段、切点结论 6、Relaxed）；C 在硬底卡上（不松弛）不更优，复用 B。
+	// 老批次逾期减轻，取代 B 卡（松弛阶段、切点结论 6）；C 在硬底卡上（不松弛）不更优，复用 B。
 	add("松弛", squeezedRequest(true), `
 selected=true:1 budget=19 consumed=4 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
   op 1 m0/o1 12:00-35:00
-card 2 pub=0 cut=6 relaxed=true seq=3 stage=4 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
+card 2 pub=0 cut=6 plan=1 seq=3 stage=4 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
   op 1 m0/o0 8:00-16:00
   op 0 m1/o1 8:00-12:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=3 stage=4 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
+card 3 pub=0 reused=2 cut=0 plan=1 seq=3 stage=4 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
   op 1 m0/o0 8:00-16:00
   op 0 m1/o1 8:00-12:00
 dir obj=1 win=true:1:0
@@ -330,12 +342,12 @@ dir obj=4 win=true:1:0
 	noGain.SolveOps[1].HasMachine = true
 	add("松弛无新增配对", noGain, `
 selected=true:1 budget=19 consumed=3 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=1 preExcl=0 fills=0, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=1 preExcl=0 fills=0, rush=
   op 1 m0/o1 12:00-35:00
-card 2 pub=0 cut=7 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=1 preExcl=0 fills= rush=
+card 2 pub=0 cut=7 plan=1 seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=1 preExcl=0 fills= rush=
   op 1 m0/o0 8:00-16:00
   op 0 m0/o1 16:00-35:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=1 preExcl=0 fills= rush=
+card 3 pub=0 reused=2 cut=0 plan=1 seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=1 preExcl=0 fills= rush=
   op 1 m0/o0 8:00-16:00
   op 0 m0/o1 16:00-35:00
 dir obj=1 win=true:1:0
@@ -346,12 +358,12 @@ dir obj=4 win=true:1:0
 	// 同一样例不自动派工：不试松弛（预算少 1），B 卡停在全释放（切点结论 7），批次 0 逾期。
 	add("松弛不自动派工", squeezedRequest(false), `
 selected=true:1 budget=18 consumed=3 stop=1
-card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
+card 1 pub=0 cut=0 plan=0 seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills=0, rush=
   op 1 m0/o1 12:00-35:00
-card 2 pub=0 cut=7 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills= rush=
+card 2 pub=0 cut=7 plan=1 seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills= rush=
   op 1 m0/o1 8:00-16:00
   op 0 m0/o0 16:00-35:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills= rush=
+card 3 pub=0 reused=2 cut=0 plan=1 seq=2 stage=3 sort=1 kind=1 failed=0 overdue=1 tardH=11 spanH=27 co=0 preExcl=0 fills= rush=
   op 1 m0/o1 8:00-16:00
   op 0 m0/o0 16:00-35:00
 dir obj=1 win=true:1:0
@@ -366,11 +378,11 @@ dir obj=4 win=true:1:0
 		{normal, 3, true, []chassisOp{{0, 1}, {0, 1}}},
 	}, chassisFill(1, 0, 0, 8, 9)), `
 selected=true:2 budget=4 consumed=3 stop=1
-card 1 pub=1 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=2 failed=1 overdue=0 tardH=0 spanH=1 co=0 preExcl=1 fills= rush=
-  rejection code=3 op=0
-card 2 pub=1 cut=1 relaxed=false seq=2 stage=3 sort=1 kind=2 failed=1 overdue=0 tardH=0 spanH=1 co=0 preExcl=1 fills= rush=
-  rejection code=3 op=0
-card 3 pub=0 cut=0 relaxed=false seq=3 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills= rush=
+card 1 pub=1 cut=0 rush=
+  rejection code=3 op=0 failures=0 preExcl=1
+card 2 pub=1 cut=1 rush=
+  rejection code=3 op=0 failures=0 preExcl=1
+card 3 pub=0 cut=0 plan=0 seq=3 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=2 co=0 preExcl=0 fills= rush=
   op 0 m0/o0 8:00-9:00
   op 1 m1/o1 9:00-10:00
 dir obj=1 win=true:2:0
@@ -381,12 +393,12 @@ dir obj=4 win=true:2:0
 	// 三张卡都被拒：唯一一道自制工序工时为 0 却不是点事件候选，每次解码都被 PointDurationNonzero 拒绝；没有推荐卡，方向没有赢家。
 	add("全拒", chassisRequest([]chassisBatch{{normal, 3, true, []chassisOp{{0, 0}}}}), `
 selected=false:0 budget=4 consumed=3 stop=1
-card 1 pub=1 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-  rejection code=2 op=0
-card 2 pub=1 cut=1 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-  rejection code=2 op=0
-card 3 pub=1 cut=0 relaxed=false seq=3 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-  rejection code=2 op=0
+card 1 pub=1 cut=0 rush=
+  rejection code=2 op=0 failures=0 preExcl=0
+card 2 pub=1 cut=1 rush=
+  rejection code=2 op=0 failures=0 preExcl=0
+card 3 pub=1 cut=0 rush=
+  rejection code=2 op=0 failures=0 preExcl=0
 dir obj=1 win=false:0:1
 dir obj=2 win=false:0:1
 dir obj=4 win=false:0:1
@@ -398,10 +410,10 @@ dir obj=4 win=false:0:1
 	empty.SolveOps[0].Role = wire.SolveOpInactive
 	add("空方案", empty, `
 selected=false:0 budget=0 consumed=0 stop=1
-card 1 pub=1 cut=0 relaxed=false seq=0 stage=2 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-card 2 pub=1 cut=1 relaxed=false seq=0 stage=3 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-card 3 pub=1 cut=0 relaxed=false seq=0 stage=1 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-  rejection code=1 op=0
+card 1 pub=1 cut=0 rush=
+card 2 pub=1 cut=1 rush=
+card 3 pub=1 cut=0 rush=
+  rejection code=1 op=0 failures=0 preExcl=0
 dir obj=1 win=false:0:1
 dir obj=2 win=false:0:1
 dir obj=4 win=false:0:1
@@ -414,11 +426,11 @@ dir obj=4 win=false:0:1
 	add("硬底全隔离", late, `
 selected=false:0 budget=4 consumed=2 stop=1
 held fill=0 code=5 gaps=0 related=0
-card 1 pub=1 cut=0 relaxed=false seq=0 stage=2 sort=1 kind=3 failed=0 overdue=0 tardH=0 spanH=0 co=0 preExcl=0 fills= rush=
-card 2 pub=1 cut=1 relaxed=false seq=1 stage=3 sort=1 kind=2 failed=1 overdue=0 tardH=0 spanH=0 co=0 preExcl=1 fills= rush=
-  rejection code=1 op=0
-card 3 pub=1 cut=0 relaxed=false seq=2 stage=1 sort=1 kind=2 failed=1 overdue=0 tardH=0 spanH=0 co=0 preExcl=1 fills= rush=
-  rejection code=1 op=0
+card 1 pub=1 cut=0 rush=
+card 2 pub=1 cut=1 rush=
+  rejection code=1 op=0 failures=0 preExcl=1
+card 3 pub=1 cut=0 rush=
+  rejection code=1 op=0 failures=0 preExcl=1
 dir obj=1 win=false:0:1
 dir obj=2 win=false:0:1
 dir obj=4 win=false:0:1
@@ -466,8 +478,9 @@ func TestChassisCardsGolden(t *testing.T) {
 }
 
 // checkChassisInvariants 核有底盘响应的结构不变量（[TestChassisCardsGolden] 对每个样例调用）：恰 A、B、C 三张卡；推荐是 B、C、A
-// 中第一张有效卡，A 卡有效时 B 卡也有效；切点结论只在 B 卡上且 B 卡总有；复用卡与来源卡的安排与首次发现序号相同；拒绝行只在被拒
-// 卡上，被拒卡有解码就有拒绝行；被拒卡零底盘（见 rejectedBare）；实耗不超过预算。
+// 中第一张有效卡，A 卡有效时 B 卡也有效；切点结论只在 B 卡上且 B 卡总有；SolvePlans 按唯一解码去重且 ScopeIdx 指向合法 ProcScopes；
+// 复用卡与来源卡共享同一 PlanIdx；拒绝行只在被拒卡上，被拒卡不占 SolvePlans 且无未达标急单（见 rejectedBare）；各流表先按 SolvePlans
+// 序铺满、再按 SolveCardRejections 序铺满且零剩余；实耗不超过预算。
 func checkChassisInvariants(t testing.TB, name string, resp *wire.SolveResponse) {
 	t.Helper()
 	cards := resp.SolveCards
@@ -488,43 +501,93 @@ func checkChassisInvariants(t testing.TB, name string, resp *wire.SolveResponse)
 	if cards[0].PubStatus == wire.SolvePubValid && cards[1].PubStatus != wire.SolvePubValid {
 		t.Errorf("%s：A 卡有效而 B 卡被拒", name)
 	}
-	var results [3][]wire.SolveResultRow
-	rest := resp.SolveResults
+	fills, results := resp.SolveCardFills, resp.SolveResults
+	failures, preExcl := resp.SolveFailures, resp.SolveCardPreExclusions
+	rush, rejections := resp.SolveCardRushBatches, resp.SolveCardRejections
+	seenSeq := make([]uint32, 0, len(resp.SolvePlans))
+	planRefs := make([]int, len(resp.SolvePlans))
+	for i, p := range resp.SolvePlans {
+		if p.FirstFoundSeq == 0 || slices.Contains(seenSeq, p.FirstFoundSeq) {
+			t.Errorf("%s：方案 %d 的首次发现序号 %d 未去重或为 0", name, i, p.FirstFoundSeq)
+		}
+		seenSeq = append(seenSeq, p.FirstFoundSeq)
+		if int(p.ScopeIdx) >= len(resp.ProcScopes) {
+			t.Errorf("%s：方案 %d 的 ScopeIdx=%d 越过 ProcScopes(%d)", name, i, p.ScopeIdx, len(resp.ProcScopes))
+		} else if sc := resp.ProcScopes[p.ScopeIdx]; sc.ObjectiveScope != p.CompletionKind {
+			t.Errorf("%s：方案 %d 的 ScopeIdx=%d 完成口径 %d 与方案 %d 不符", name, i, p.ScopeIdx, sc.ObjectiveScope, p.CompletionKind)
+		}
+		if int(p.FillCount) > len(fills) || int(p.ResultCount) > len(results) ||
+			int(p.FailureCount) > len(failures) || int(p.PreExcludedCount) > len(preExcl) {
+			t.Fatalf("%s：方案 %d 子表计数越界", name, i)
+		}
+		fills = fills[p.FillCount:]
+		results = results[p.ResultCount:]
+		failures = failures[p.FailureCount:]
+		preExcl = preExcl[p.PreExcludedCount:]
+	}
 	for k, c := range cards {
-		results[k], rest = rest[:c.ResultCount], rest[c.ResultCount:]
 		if (c.CutStatus != wire.SolveCutNone) != (k == 1) || c.RushCount > 0 && k != 1 {
 			t.Errorf("%s：卡 %d 的切点结论 %d、未达标急单 %d", name, k, c.CutStatus, c.RushCount)
 		}
-		if c.HasRejection && c.PubStatus != wire.SolvePubRejected || c.PubStatus == wire.SolvePubRejected && c.FirstFoundSeq > 0 && !c.HasRejection {
-			t.Errorf("%s：卡 %d 拒绝行 %t 与状态 %d、序号 %d 不符", name, k, c.HasRejection, c.PubStatus, c.FirstFoundSeq)
+		if int(c.RushCount) > len(rush) {
+			t.Fatalf("%s：卡 %d 未达标急单计数越界", name, k)
 		}
-		if c.PubStatus == wire.SolvePubRejected && !rejectedBare(&c) {
-			t.Errorf("%s：被拒卡 %d 带了底盘 %d、急单 %d、结果 %d 或资源事实 %+v", name, k, c.FillCount, c.RushCount, c.ResultCount, factsOf(&c))
+		rush = rush[c.RushCount:]
+		if c.PubStatus == wire.SolvePubValid {
+			if !c.HasPlan || c.HasRejection || int(c.PlanIdx) >= len(resp.SolvePlans) {
+				t.Errorf("%s：有效卡 %d 方案引用非法（hasPlan=%t planIdx=%d hasRej=%t plans=%d）", name, k, c.HasPlan, c.PlanIdx,
+					c.HasRejection, len(resp.SolvePlans))
+			} else {
+				planRefs[c.PlanIdx]++
+			}
+		} else {
+			if !rejectedBare(&c) {
+				t.Errorf("%s：被拒卡 %d 不应有方案或未达标急单：%+v", name, k, c)
+			}
+			if c.HasRejection {
+				if len(rejections) == 0 {
+					t.Fatalf("%s：卡 %d 缺少拒绝行", name, k)
+				}
+				rej := rejections[0]
+				rejections = rejections[1:]
+				if int(rej.FailureCount) > len(failures) || int(rej.PreExcludedCount) > len(preExcl) {
+					t.Fatalf("%s：被拒卡 %d 诊断流越界", name, k)
+				}
+				failures = failures[rej.FailureCount:]
+				preExcl = preExcl[rej.PreExcludedCount:]
+			}
 		}
 		if c.HasReusedFrom {
 			src := int(c.ReusedFrom) - 1
-			if src >= k || !slices.Equal(results[src], results[k]) || cards[src].FirstFoundSeq != c.FirstFoundSeq {
-				t.Errorf("%s：卡 %d 复用卡 %d 的安排不一致", name, k, src)
+			if src < 0 || src >= k || !cards[src].HasPlan || !c.HasPlan || cards[src].PlanIdx != c.PlanIdx {
+				t.Errorf("%s：卡 %d 复用卡 %d 未共享同一 PlanIdx（src=%+v dst=%+v）", name, k, src, cards[src], c)
 			}
 		}
+	}
+	if slices.Contains(planRefs, 0) {
+		t.Errorf("%s：存在未被任何有效卡引用的孤立方案：%v", name, planRefs)
+	}
+	if len(fills) != 0 || len(results) != 0 || len(failures) != 0 || len(preExcl) != 0 || len(rush) != 0 || len(rejections) != 0 {
+		t.Errorf("%s：流表未耗尽：fills=%d results=%d failures=%d preExcl=%d rush=%d rejections=%d", name,
+			len(fills), len(results), len(failures), len(preExcl), len(rush), len(rejections))
 	}
 	if resp.ProcConsumedDecodes > resp.ProcBudgetDecodes {
 		t.Errorf("%s：实耗 %d 超过预算 %d", name, resp.ProcConsumedDecodes, resp.ProcBudgetDecodes)
 	}
 }
 
-// rejectedBare 是被拒卡的零底盘契约：没有保留底盘、未达标急单与结果行，7 项资源事实全为 0。
+// rejectedBare 是被拒卡的零方案契约：没有有效方案、PlanIdx 为 0 且无未达标急单。
 func rejectedBare(r *wire.SolveCardRow) bool {
-	return r.FillCount == 0 && r.RushCount == 0 && r.ResultCount == 0 && factsOf(r) == (cardFacts{})
+	return !r.HasPlan && r.PlanIdx == 0 && r.RushCount == 0
 }
 
-// cardFacts 是卡头的 7 项资源事实。
+// cardFacts 是方案行的 7 项资源事实。
 type cardFacts struct {
 	makespanInternalUs, machineBusyUs, operatorBusyUs, operatorEffectiveBusyUs int64
 	machines, operators, operatorUsedCapacity                                  uint32
 }
 
-func factsOf(r *wire.SolveCardRow) cardFacts {
+func factsOf(r *wire.SolvePlanRow) cardFacts {
 	return cardFacts{
 		makespanInternalUs:      r.MakespanInternalUs,
 		machineBusyUs:           r.MachineBusyUsTotal,
@@ -536,9 +599,9 @@ func factsOf(r *wire.SolveCardRow) cardFacts {
 	}
 }
 
-// TestResourceFactsOnFinalCards：每张有效出卡的资源事实都是在它最终安排（产出卡的保留集与本卡结果行）上重算的事实，落选切点与被松弛
-// 取代的 B 卡解码不留痕；复用卡与来源卡的事实相同；被拒卡零底盘（rejectedBare）。有底盘样例全集与无底盘的业务代表卡（含一次解码
-// 都被拒的）都核，且确有非零事实、复用卡与被拒卡。
+// TestResourceFactsOnFinalCards：每条唯一有效方案的资源事实都是在它最终安排（产出卡的保留集与本方案结果行）上重算的事实，落选切点与
+// 被松弛取代的 B 卡解码不留痕；复用卡与来源卡共享同一 PlanIdx；被拒卡不占 SolvePlans（rejectedBare）。有底盘样例全集与无底盘的业
+// 务代表卡（含一次解码都被拒的）都核，且确有非零事实、复用去重与被拒卡。
 func TestResourceFactsOnFinalCards(t *testing.T) {
 	reqs := []wire.SolveRequest{partialShop()}
 	for _, c := range chassisCases() {
@@ -549,7 +612,7 @@ func TestResourceFactsOnFinalCards(t *testing.T) {
 	allRejected := scenarioRequest(1, 1)
 	allRejected.SolveOps[0].WorkUs = 0
 	reqs = append(reqs, improve, allRejected)
-	checked, nonzero, reused, rejected := 0, 0, 0, 0
+	checked, nonzero, reused, rejected, deduped := 0, 0, 0, 0, 0
 	for i := range reqs {
 		resp, _ := solveRun(t, reqs[i])
 		frame, _, ok := model.AdmitFrame(&reqs[i])
@@ -557,43 +620,201 @@ func TestResourceFactsOnFinalCards(t *testing.T) {
 			t.Fatalf("请求 %d 被准入拒绝", i)
 		}
 		results, fills := resp.SolveResults, resp.SolveCardFills
-		for k := range resp.SolveCards {
-			row := &resp.SolveCards[k]
-			own, kept := results[:row.ResultCount], fills[:row.FillCount]
-			results, fills = results[row.ResultCount:], fills[row.FillCount:]
-			if row.PubStatus == wire.SolvePubRejected {
-				rejected++
-				if !rejectedBare(row) {
-					t.Errorf("请求 %d 卡 %d：被拒卡带了底盘 %d、急单 %d、结果 %d 或资源事实 %+v", i, k, row.FillCount, row.RushCount,
-						row.ResultCount, factsOf(row))
-				}
-				continue
-			}
+		for pIdx := range resp.SolvePlans {
+			plan := &resp.SolvePlans[pIdx]
+			own, kept := results[:plan.ResultCount], fills[:plan.FillCount]
+			results, fills = results[plan.ResultCount:], fills[plan.FillCount:]
 			var spec model.CardSpec
 			for _, f := range kept {
 				spec.Fills = append(spec.Fills, f.FillIdx)
 			}
 			card := frame.Card(spec)
-			var want wire.SolveCardRow
+			var want wire.SolvePlanRow
 			facts := card.ResourceFacts(own)
 			facts.Fill(&want)
-			if factsOf(row) != factsOf(&want) {
-				t.Errorf("请求 %d 卡 %d：资源事实 %+v，按最终安排重算 %+v", i, k, factsOf(row), factsOf(&want))
-			}
-			if row.HasReusedFrom {
-				reused++
-				if src := &resp.SolveCards[row.ReusedFrom-1]; factsOf(src) != factsOf(row) {
-					t.Errorf("请求 %d 卡 %d：复用卡事实 %+v 与来源卡 %+v 不同", i, k, factsOf(row), factsOf(src))
-				}
+			if factsOf(plan) != factsOf(&want) {
+				t.Errorf("请求 %d 方案 %d：资源事实 %+v，按最终安排重算 %+v", i, pIdx, factsOf(plan), factsOf(&want))
 			}
 			checked++
-			if factsOf(row) != (cardFacts{}) {
+			if factsOf(plan) != (cardFacts{}) {
 				nonzero++
 			}
 		}
+		if len(results) != 0 || len(fills) != 0 {
+			t.Fatalf("请求 %d：按方案计数取完后仍有剩余 results=%d fills=%d", i, len(results), len(fills))
+		}
+		validCards := 0
+		for k := range resp.SolveCards {
+			row := &resp.SolveCards[k]
+			if row.PubStatus == wire.SolvePubRejected {
+				rejected++
+				if !rejectedBare(row) {
+					t.Errorf("请求 %d 卡 %d：被拒卡违反零方案契约：%+v", i, k, *row)
+				}
+				continue
+			}
+			validCards++
+			if !row.HasPlan || int(row.PlanIdx) >= len(resp.SolvePlans) {
+				t.Fatalf("请求 %d 卡 %d：有效卡缺少合法方案引用：%+v", i, k, *row)
+			}
+			if row.HasReusedFrom {
+				reused++
+				if src := &resp.SolveCards[row.ReusedFrom-1]; !src.HasPlan || src.PlanIdx != row.PlanIdx {
+					t.Errorf("请求 %d 卡 %d：复用卡 PlanIdx=%d 与来源卡 %+v 不同", i, k, row.PlanIdx, *src)
+				}
+			}
+		}
+		if len(resp.SolvePlans) < validCards {
+			deduped++
+		}
 	}
-	if checked == 0 || nonzero == 0 || reused == 0 || rejected == 0 {
-		t.Fatalf("核了 %d 张有效卡（非零 %d、复用 %d）与 %d 张被拒卡，样例应覆盖有事实的独立卡、复用卡与被拒卡", checked, nonzero,
-			reused, rejected)
+	if checked == 0 || nonzero == 0 || reused == 0 || rejected == 0 || deduped == 0 {
+		t.Fatalf("核了 %d 条有效方案（非零 %d、复用 %d、去重帧 %d）与 %d 张被拒卡，样例应覆盖全部形态", checked, nonzero,
+			reused, deduped, rejected)
 	}
+}
+
+// cardDiagnosticStreams 按协议流顺序切出每张卡的失败行与预隔离行：先按 SolvePlans 序铺满，再按 SolveCardRejections 序铺满，
+// 不可用卡不消费诊断流；切完后两条流与拒绝行表必须零剩余。
+func cardDiagnosticStreams(t *testing.T, resp *wire.SolveResponse) ([][]wire.SolveFailureRow, [][]wire.SolveCardPreExclusionRow) {
+	t.Helper()
+	failures, preExcl, rejections := resp.SolveFailures, resp.SolveCardPreExclusions, resp.SolveCardRejections
+	planFail := make([][]wire.SolveFailureRow, len(resp.SolvePlans))
+	planPre := make([][]wire.SolveCardPreExclusionRow, len(resp.SolvePlans))
+	for i, p := range resp.SolvePlans {
+		if int(p.FailureCount) > len(failures) || int(p.PreExcludedCount) > len(preExcl) {
+			t.Fatalf("方案 %d 诊断流越界：fail=%d/%d pre=%d/%d", i, p.FailureCount, len(failures), p.PreExcludedCount, len(preExcl))
+		}
+		planFail[i], failures = failures[:p.FailureCount], failures[p.FailureCount:]
+		planPre[i], preExcl = preExcl[:p.PreExcludedCount], preExcl[p.PreExcludedCount:]
+	}
+	cardFail := make([][]wire.SolveFailureRow, len(resp.SolveCards))
+	cardPre := make([][]wire.SolveCardPreExclusionRow, len(resp.SolveCards))
+	for k, c := range resp.SolveCards {
+		if c.HasPlan {
+			cardFail[k], cardPre[k] = planFail[c.PlanIdx], planPre[c.PlanIdx]
+			continue
+		}
+		if !c.HasRejection {
+			continue
+		}
+		if len(rejections) == 0 {
+			t.Fatalf("卡 %d 缺少拒绝行", k)
+		}
+		rej := rejections[0]
+		rejections = rejections[1:]
+		if int(rej.FailureCount) > len(failures) || int(rej.PreExcludedCount) > len(preExcl) {
+			t.Fatalf("被拒卡 %d 诊断流越界：fail=%d/%d pre=%d/%d", k, rej.FailureCount, len(failures), rej.PreExcludedCount, len(preExcl))
+		}
+		cardFail[k], failures = failures[:rej.FailureCount], failures[rej.FailureCount:]
+		cardPre[k], preExcl = preExcl[:rej.PreExcludedCount], preExcl[rej.PreExcludedCount:]
+	}
+	if len(failures) != 0 || len(preExcl) != 0 || len(rejections) != 0 {
+		t.Fatalf("诊断流未耗尽：failures=%d preExcl=%d rejections=%d", len(failures), len(preExcl), len(rejections))
+	}
+	return cardFail, cardPre
+}
+
+// TestChassisDiagnosticStreamsGolden 锁死 respond.go 的双诊断流顺序（SolveFailures 与 SolveCardPreExclusions 先按 SolvePlans 序铺满、
+// 再按 SolveCardRejections 序铺满，不可用卡恒 0）：分别用混合「不可用卡 + 被拒卡 + 有效卡」与「双被拒卡 + 有效卡」校验逐卡工序下标、
+// 原因码、截止时刻与隔离根（op3/40 → op2/30），任一条诊断流被改为前插都会立即击红。
+func TestChassisDiagnosticStreamsGolden(t *testing.T) {
+	normal := wire.SolvePriorityNormal
+
+	t.Run("失败流逐卡身份", func(t *testing.T) {
+		req := chassisRequest([]chassisBatch{
+			{normal, 1, true, []chassisOp{{0, 1}, {0, 1}}},
+			{normal, 0, true, []chassisOp{{0, 2}}},
+			{normal, 2, false, []chassisOp{{0, 8}}},
+		}, chassisFill(2, 1, 1, 8, 10), chassisFill(1, 0, 0, 10, 11))
+		withResources(&req, [][]uint32{{0}, {1}}, 2, [][2]uint32{{0, 0}, {1, 1}})
+		req.DispatchMode = wire.SolveDispatchBatchOrder
+		req.WindowEndExclUs = dayBase + 17*hourUs
+
+		if req.SolveOps[0].OpID != 10 || req.SolveOps[3].OpID != 40 {
+			t.Fatalf("期望工序 0/3 的永久编号为 10/40，得 %d/%d", req.SolveOps[0].OpID, req.SolveOps[3].OpID)
+		}
+		resp, _ := solveRun(t, req)
+		checkChassisInvariants(t, "失败流逐卡身份", &resp)
+		if resp.SolveCards[0].PubStatus != wire.SolvePubRejected || resp.SolveCards[0].HasRejection ||
+			resp.SolveCards[1].PubStatus != wire.SolvePubRejected || !resp.SolveCards[1].HasRejection ||
+			resp.SolveCards[2].PubStatus != wire.SolvePubValid || !resp.SolveCards[2].HasPlan ||
+			len(resp.SolvePlans) != 1 || len(resp.SolveCardRejections) != 1 ||
+			resp.SolveCardRejections[0].Code != wire.SolveRejectPredBlockedByFixed {
+			t.Fatalf("期望 A 不可用、B 固定后道受阻被拒、C 有效：cards=%+v rejections=%+v", resp.SolveCards, resp.SolveCardRejections)
+		}
+
+		cardFail, cardPre := cardDiagnosticStreams(t, &resp)
+		wantFail := [][]wire.SolveFailureRow{
+			nil,
+			{
+				{OpIdx: 0, Code: wire.SolveFailFixedSuccessorDeadline},
+				{OpIdx: 3, Code: wire.SolveFailAutoAssignWindowBlocked},
+			},
+			{
+				{OpIdx: 3, Code: wire.SolveFailAutoAssignWindowBlocked},
+			},
+		}
+		for k := range wantFail {
+			if !slices.Equal(cardFail[k], wantFail[k]) {
+				t.Errorf("卡 %d 失败流 = %+v，期望 %+v", k, cardFail[k], wantFail[k])
+			}
+			if len(cardPre[k]) != 0 {
+				t.Errorf("卡 %d 不应有预隔离，得 %+v", k, cardPre[k])
+			}
+		}
+	})
+
+	t.Run("预隔离流逐卡身份", func(t *testing.T) {
+		req := chassisRequest([]chassisBatch{
+			{normal, 3, true, []chassisOp{{0, 1}, {0, 1}}},
+			{normal, 3, false, []chassisOp{{0, 1}, {0, 1}}},
+		}, chassisFill(1, 0, 0, 8, 9))
+		withResources(&req, [][]uint32{{0}}, 2, [][2]uint32{{0, 0}, {0, 1}})
+		req.SolveOps[2].HasOperator, req.SolveOps[2].OperatorIdx = true, 1
+		for d := req.CalFirstDay; d <= req.CalLastDay; d++ {
+			req.CalPersonalDays = append(req.CalPersonalDays, wire.CalPersonalDayRow{
+				OperatorIdx: 1, Day: d, Holiday: true, EffBp: model.FullEffBp,
+			})
+		}
+
+		if req.SolveOps[0].OpID != 10 || req.SolveOps[2].OpID != 30 || req.SolveOps[3].OpID != 40 {
+			t.Fatalf("期望工序 0/2/3 的永久编号为 10/30/40，得 %d/%d/%d",
+				req.SolveOps[0].OpID, req.SolveOps[2].OpID, req.SolveOps[3].OpID)
+		}
+		resp, _ := solveRun(t, req)
+		checkChassisInvariants(t, "预隔离流逐卡身份", &resp)
+		if resp.SolveCards[0].PubStatus != wire.SolvePubRejected || !resp.SolveCards[0].HasRejection ||
+			resp.SolveCards[1].PubStatus != wire.SolvePubRejected || !resp.SolveCards[1].HasRejection ||
+			resp.SolveCards[2].PubStatus != wire.SolvePubValid || !resp.SolveCards[2].HasPlan ||
+			len(resp.SolvePlans) != 1 || len(resp.SolveCardRejections) != 2 ||
+			resp.SolveCardRejections[0].Code != wire.SolveRejectPredBlockedByFixed ||
+			resp.SolveCardRejections[1].Code != wire.SolveRejectPredBlockedByFixed {
+			t.Fatalf("期望 A/B 固定后道受阻被拒、C 有效：cards=%+v rejections=%+v", resp.SolveCards, resp.SolveCardRejections)
+		}
+
+		cardFail, cardPre := cardDiagnosticStreams(t, &resp)
+		wantBlocked := []wire.SolveCardPreExclusionRow{
+			{
+				OpIdx: 0, Code: wire.SolvePreExcludeFixedSuccessorDeadline,
+				HasEstimatedEnd: true, EstimatedEndUs: dayBase + 9*hourUs,
+				HasDeadline: true, DeadlineUs: dayBase + 8*hourUs,
+			},
+			{OpIdx: 2, Code: wire.SolvePreExcludeCalendarNoWorkingTime},
+			{OpIdx: 3, Code: wire.SolvePreExcludePredecessorExcluded, HasRootOp: true, RootOpIdx: 2},
+		}
+		wantValid := []wire.SolveCardPreExclusionRow{
+			{OpIdx: 2, Code: wire.SolvePreExcludeCalendarNoWorkingTime},
+			{OpIdx: 3, Code: wire.SolvePreExcludePredecessorExcluded, HasRootOp: true, RootOpIdx: 2},
+		}
+		wantPre := [][]wire.SolveCardPreExclusionRow{wantBlocked, wantBlocked, wantValid}
+		for k := range wantPre {
+			if !slices.Equal(cardPre[k], wantPre[k]) {
+				t.Errorf("卡 %d 预隔离流 = %+v，期望 %+v", k, cardPre[k], wantPre[k])
+			}
+			if len(cardFail[k]) != 0 {
+				t.Errorf("卡 %d 不应有失败流，得 %+v", k, cardFail[k])
+			}
+		}
+	})
 }

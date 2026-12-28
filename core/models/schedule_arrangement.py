@@ -54,7 +54,7 @@ class SchedulePointEvidence:
 
 _ROW_FIELDS = tuple(item.name for item in fields(ValidatedScheduleRow))
 # 零工时行交给 ``build_validated_schedule_payload`` 的见证来源：试调采用直接查这次试调核对签发的当前侧见证
-# （workbench/trial/adoption_gates）。候选与分件正式采用在准入两步之间
+# （workbench/trial/adoption_gates）。候选正式采用在准入两步之间
 # 调一次复核内核帧，按第一步的行下标读帧内点判定（workbench/run/adoption_evaluate.AdoptionVerdicts）。
 PointValidator = Callable[[ValidatedScheduleRow], Optional[SchedulePointEvidence]]
 

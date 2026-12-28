@@ -207,8 +207,8 @@ func (a mark) or(b mark) mark {
 	return a
 }
 
-// cascadeCase 是一帧合法顺延与它的工序结构：工序按下标即拓扑序，合并外协组是连续的几道工序、组内串成链；primaryOp 是被拖行的
-// 工序，最后一道工序自成一行、是它的直接后道。
+// cascadeCase 是一帧合法顺延与它的工序结构：工序按下标即拓扑序，同批工序串成线性链（每道直接前序为上一道），合并外协组是
+// 连续的几道工序；primaryOp 是被拖行的工序，最后一道工序自成一行、是它的下游后道。
 type cascadeCase struct {
 	req       wire.EvalRequest
 	preds     [][]int
@@ -295,14 +295,14 @@ func shiftStart(t, work int64) int64 {
 	}
 }
 
-// randomCascade 按宿主口径随机拼一帧合法顺延：3–7 道工序，被拖行在前半段、恒有行、不受保护，宿主给它的结算开工与完工就是它的当前
-// 区间；合并外协组成员共用组周期、整组对齐（偶有一名有行成员错后成分裂组），组内无槽成员可带组完工与组首开；其余工序是自制行（含零
-// 工时点事件、暂停余段）、外协行或无槽工序（可带范围外完工与实际开工）；被拖行之外的行可能是已开工受保护（宿主已拒绝，首开不晚于
-// 当前开工）或宿主已拒绝的行。直接前序只留同一直接前序集里不是别人祖先的工序（不带冗余的传递边）。一帧是同一批，准入放行的自制行
-// 共用一个是否加急（外协与宿主已拒绝的行不加急）。各工序当前开工不早于单元外前序的完工下界（finishBounds 按当前区间求），自制行
-// 落在同一班内；两名在用人员都在默认日历上，被拖行与被推挤的行恒可在视界内估时。最后一道（被拖行的直接后道）的自制行一半是暂停
-// 余段。两类存量倒挂照样编帧：被拖行之外的暂停余段约一半的现安排排定在登记暂停之前，当前开工早于可重排时刻；被拖行原地不动的帧里，
-// 最后一道的当前开工提早到被拖行的当前完工之前。
+// randomCascade 按宿主口径随机拼一帧合法顺延：3–7 道工序按顺序串成线性链（每道直接前序为上一道），被拖行在前半段、恒有行、
+// 不受保护，宿主给它的结算开工与完工就是它的当前区间；合并外协组成员共用组周期、整组对齐（偶有一名有行成员错后成分裂组），组内
+// 无槽成员可带组完工与组首开；其余工序是自制行（含零工时点事件、暂停余段）、外协行或无槽工序（可带范围外完工与实际开工）；被拖行
+// 之外的行可能是已开工受保护（宿主已拒绝，首开不晚于当前开工）或宿主已拒绝的行。一帧是同一批，准入放行的自制行共用一个是否加急
+// （外协与宿主已拒绝的行不加急）。各工序当前开工不早于单元外前序的完工下界（finishBounds 按当前区间求），自制行落在同一班内；
+// 两名在用人员都在默认日历上，被拖行与被推挤的行恒可在视界内估时。最后一道（被拖行的下游后道）的自制行一半是暂停余段。两类存量
+// 倒挂照样编帧：被拖行之外的暂停余段约一半的现安排排定在登记暂停之前，当前开工早于可重排时刻；被拖行原地不动的帧里，最后一道的
+// 当前开工提早到被拖行的当前完工之前。
 // 被拖行的估时口径与调整行相同（宿主就这样编帧）：自制时可能换到另一名人员（设备人员换了），外协时恒按设备人员没换；调整开工
 // 1/6 原地不动，其余在当前开工前 4 小时到后 10 小时之间；最后一道是这种倒挂的暂停余段时约一半改为对准它，让被拖行的新完工落在它的
 // 当前开工与（可重排时刻、当天下班）里较早者的正中（自制被拖行在同一班内排不下时不对准）；暂停余段不早于可重排时刻，零工时点事件
@@ -310,21 +310,6 @@ func shiftStart(t, work int64) int64 {
 func randomCascade(rng *rand.Rand) cascadeCase {
 	n := 3 + rng.IntN(5)
 	c := cascadeCase{preds: make([][]int, n), group: slices.Repeat([]int{-1}, n), primaryOp: rng.IntN((n + 1) / 2)}
-	ancestors := make([]uint16, n)
-	// link 去掉 op 的直接前序集里是另一名直接前序祖先的工序，再记下 op 的祖先。
-	link := func(op int) {
-		preds := c.preds[op]
-		var direct []int
-		for _, p := range preds {
-			if !slices.ContainsFunc(preds, func(q int) bool { return ancestors[q]&(1<<p) != 0 }) {
-				direct = append(direct, p)
-			}
-		}
-		c.preds[op] = direct
-		for _, p := range direct {
-			ancestors[op] |= 1<<p | ancestors[p]
-		}
-	}
 	groups := 0
 	for lo := 0; lo < n-1; {
 		size := 1
@@ -335,16 +320,9 @@ func randomCascade(rng *rand.Rand) cascadeCase {
 			if size > 1 {
 				c.group[op] = groups
 			}
-			if op > lo {
+			if op > 0 {
 				c.preds[op] = []int{op - 1}
-			} else {
-				for range rng.IntN(3) {
-					if p := rng.IntN(max(lo, 1)); p < lo && !slices.Contains(c.preds[op], p) {
-						c.preds[op] = append(c.preds[op], p)
-					}
-				}
 			}
-			link(op)
 		}
 		if size > 1 {
 			groups++
@@ -352,11 +330,7 @@ func randomCascade(rng *rand.Rand) cascadeCase {
 		lo += size
 	}
 	last := n - 1
-	c.preds[last] = []int{c.primaryOp}
-	if p := rng.IntN(last); p != c.primaryOp && ancestors[p]&(1<<c.primaryOp) == 0 && rng.IntN(2) == 0 {
-		c.preds[last] = append(c.preds[last], p)
-	}
-	link(last)
+	c.preds[last] = []int{last - 1}
 	arranged := make([]bool, n)
 	for op := range n {
 		arranged[op] = op == c.primaryOp || op == last || rng.IntN(3) != 0

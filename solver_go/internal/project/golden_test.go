@@ -43,16 +43,16 @@ func TestGoldenOutcomes(t *testing.T) {
 					task(0, hm(10, 0), hm(11, 0)), task(1, hm(8, 30), hm(9, 30)),
 				}),
 			want: `
-overlapped=0 tables=3/0/0
+tables=3/0/0
 machine 0 raw=2 merged=2h overlap=3h pairs=4
 machine 1 raw=2 merged=3h overlap=1h pairs=1
 machine 2 raw=1 merged=1h overlap=0 pairs=0`,
 		},
 		{
 			name: "值班台明细：命中按 RowID 升序；无机台任务与点事件逐条占一行、不命中",
-			req:  scanRequest(1, true, 5000, dutyDowntimes, dutyTasks),
+			req:  scanRequest(1, 5000, dutyDowntimes, dutyTasks),
 			want: `
-overlapped=2 tables=0/4/4
+tables=0/4/4
 task 0 union=0 hits=0+0
 task 1 union=0 hits=0+0
 task 2 union=2h hits=0+3
@@ -64,10 +64,10 @@ task 3 union=30m hits=3+1
 		},
 		{
 			name: "值班台明细：累计命中超过上限一条即短路，全部表清空",
-			req:  scanRequest(1, true, 3, dutyDowntimes, dutyTasks),
+			req:  scanRequest(1, 3, dutyDowntimes, dutyTasks),
 			want: `
 limit_exceeded
-overlapped=0 tables=0/0/0`,
+tables=0/0/0`,
 		},
 	}
 	validDowntimes := []wire.DowntimeInputRow{downtime(0, hm(8, 0), hm(9, 0), 1), downtime(1, hm(8, 0), hm(9, 0), 2), downtime(1, hm(9, 0), hm(10, 0), 3)}
@@ -77,7 +77,7 @@ overlapped=0 tables=0/0/0`,
 		return req
 	}
 	scanWith := func(mutate func(*wire.ProjectRequest)) wire.ProjectRequest {
-		req := scanRequest(2, true, 5000, slices.Clone(validDowntimes), []wire.TaskInputRow{task(0, hm(8, 0), hm(9, 0)), task(1, hm(8, 0), hm(9, 0))})
+		req := scanRequest(2, 5000, slices.Clone(validDowntimes), []wire.TaskInputRow{task(0, hm(8, 0), hm(9, 0)), task(1, hm(8, 0), hm(9, 0))})
 		mutate(&req)
 		return req
 	}
@@ -105,11 +105,11 @@ overlapped=0 tables=0/0/0`,
 		{"报表停机恰在窗口终点开始（贴右外沿）", summaryWith(func(r *wire.ProjectRequest) { r.Downtimes[2] = downtime(1, hm(24, 0), hm(26, 0), 3) }), "reject invalid_downtime_row subject=2"},
 		{"报表停机整条落在窗口之前", summaryWith(func(r *wire.ProjectRequest) { r.Downtimes[0] = downtime(0, hm(-5, 0), hm(-3, 0), 1) }), "reject invalid_downtime_row subject=0"},
 		{"报表停机恰好铺满窗口可以通过", summaryWith(func(r *wire.ProjectRequest) { r.Downtimes[0] = downtime(0, hm(0, 0), hm(24, 0), 1) }), `
-overlapped=0 tables=2/0/0
+tables=2/0/0
 machine 0 raw=1 merged=24h overlap=1h pairs=1
 machine 1 raw=2 merged=2h overlap=1h pairs=1`},
 		{"值班台停机不必与窗口相交", scanWith(func(r *wire.ProjectRequest) { r.WindowStartUs, r.WindowEndExclUs = hm(20, 0), hm(24, 0) }), `
-overlapped=2 tables=0/2/2
+tables=0/2/2
 task 0 union=1h hits=0+1
   downtime 0 08:00-09:00
 task 1 union=1h hits=1+1
@@ -124,7 +124,7 @@ task 1 union=1h hits=1+1
 		{"值班台任务终点早于起点", scanWith(func(r *wire.ProjectRequest) { r.Tasks[1].EndUs = r.Tasks[1].StartUs - 1 }), "reject invalid_task_row subject=1"},
 		{"值班台有机台任务机台下标等于机台数", scanWith(func(r *wire.ProjectRequest) { r.Tasks[0].MachineIdx = 2 }), "reject invalid_task_row subject=0"},
 		{"值班台点事件可以通过", scanWith(func(r *wire.ProjectRequest) { r.Tasks[1].EndUs = r.Tasks[1].StartUs }), `
-overlapped=1 tables=0/2/1
+tables=0/2/1
 task 0 union=1h hits=0+1
   downtime 0 08:00-09:00
 task 1 union=0 hits=1+0`},
@@ -133,7 +133,7 @@ task 1 union=0 hits=1+0`},
 			r.Tasks[0].MachineIdx = 99
 			r.WindowEndExclUs = r.WindowStartUs - 1
 		}), `
-overlapped=1 tables=0/2/1
+tables=0/2/1
 task 0 union=0 hits=0+0
 task 1 union=1h hits=0+1
   downtime 1 08:00-09:00`},

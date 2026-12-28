@@ -8,66 +8,19 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// metric 是一项方向评分指标（同宿主 core/models/objective.py 的 metric_keys；时长与拖期是精确微秒，不折小时）。
-type metric uint8
-
-const (
-	metricOverdue metric = iota
-	metricTotalTardiness
-	metricWeightedTardiness
-	metricMakespan
-	metricChangeover
-)
-
-// objectiveSpec 是一个目标的规格：targets 是它作主目标时的搜索方向（目标序），metrics 是它作方向时的评分指标序。
-type objectiveSpec struct {
-	targets [dirCount]wire.SolveObjective
-	metrics []metric
-}
-
-// specOf 是目标规格的唯一常量表，与宿主 core/models/objective.py 的 OBJECTIVE_SPECS 同序。
-func specOf(obj wire.SolveObjective) objectiveSpec {
-	var s objectiveSpec
-	switch obj {
-	case wire.SolveObjMinOverdue:
-		s = objectiveSpec{
-			targets: [dirCount]wire.SolveObjective{wire.SolveObjMinOverdue, wire.SolveObjMinTardiness, wire.SolveObjMinChangeover},
-			metrics: []metric{metricOverdue, metricWeightedTardiness, metricTotalTardiness, metricMakespan, metricChangeover},
-		}
-	case wire.SolveObjMinTardiness:
-		s = objectiveSpec{
-			targets: [dirCount]wire.SolveObjective{wire.SolveObjMinTardiness, wire.SolveObjMinOverdue, wire.SolveObjMinChangeover},
-			metrics: []metric{metricTotalTardiness, metricOverdue, metricWeightedTardiness, metricMakespan, metricChangeover},
-		}
-	case wire.SolveObjMinWeightedTardiness:
-		s = objectiveSpec{
-			targets: [dirCount]wire.SolveObjective{
-				wire.SolveObjMinWeightedTardiness, wire.SolveObjMinOverdue, wire.SolveObjMinChangeover,
-			},
-			metrics: []metric{metricWeightedTardiness, metricTotalTardiness, metricMakespan, metricChangeover},
-		}
-	case wire.SolveObjMinChangeover:
-		s = objectiveSpec{
-			targets: [dirCount]wire.SolveObjective{wire.SolveObjMinChangeover, wire.SolveObjMinOverdue, wire.SolveObjMinTardiness},
-			metrics: []metric{metricChangeover, metricOverdue, metricTotalTardiness, metricWeightedTardiness, metricMakespan},
-		}
-	}
-	return s
-}
-
 // metricValue 是指标 m 在一趟解码指标上的精确值。
-func metricValue(m metric, x *decode.Metrics) num.U128 {
+func metricValue(m wire.SolveMetric, x *decode.Metrics) num.U128 {
 	var v num.U128
 	switch m {
-	case metricOverdue:
+	case wire.SolveMetricOverdue:
 		v = num.U128{Lo: uint64(x.OverdueCount)}
-	case metricTotalTardiness:
+	case wire.SolveMetricTotalTardiness:
 		v = x.TotalTardiness
-	case metricWeightedTardiness:
+	case wire.SolveMetricWeightedTardiness:
 		v = x.WeightedTardiness
-	case metricMakespan:
+	case wire.SolveMetricMakespan:
 		v = num.U128{Lo: uint64(x.MakespanUs)}
-	case metricChangeover:
+	case wire.SolveMetricChangeover:
 		v = num.U128{Lo: uint64(x.ChangeoverCount)}
 	}
 	return v
@@ -87,7 +40,7 @@ func scoreOf(out *decode.Outcome, obj wire.SolveObjective) score {
 	if !out.Scope.ComponentsKnown {
 		return sc
 	}
-	metrics := specOf(obj).metrics
+	metrics := wire.ObjectiveSpecOf(obj).Metrics
 	sc.n += uint8(len(metrics))
 	for k, m := range metrics {
 		sc.v[k+1] = metricValue(m, &out.Metrics)
@@ -274,8 +227,8 @@ func bucketOf(seq uint32, slots int, lastSeq uint32) int {
 }
 
 // process 写统一过程 v2 的方向、阶段、评分范围与过程点表：有赢家的方向在末尾补最终点（赢家卡的来源解码，序号取全程解码数）。
-func (s *solver) process(resp *wire.SolveResponse, cards []cardOut, winners [dirCount]winner) {
-	scopes := scopeTable{index: map[string]uint32{}}
+// scopes 与有效方案表共用，按首次引用编号去重写入 ProcScopes。
+func (s *solver) process(resp *wire.SolveResponse, cards []cardOut, winners [dirCount]winner, scopes *scopeTable) {
 	for d, obj := range s.targets {
 		dl := &s.led.dirs[d]
 		w := winners[d]
@@ -307,7 +260,7 @@ func (s *solver) process(resp *wire.SolveResponse, cards []cardOut, winners [dir
 		for k := range kept {
 			p := &kept[k]
 			resp.ProcPoints = append(resp.ProcPoints, wire.ProcPointRow{
-				Seq: p.seq, Stage: p.stage, OriginObjective: p.origin, ScopeIdx: scopes.ref(resp, p), Flags: p.flags,
+				Seq: p.seq, Stage: p.stage, OriginObjective: p.origin, ScopeIdx: scopes.ref(resp, p.kind, &p.scope), Flags: p.flags,
 				ScoreCount: p.sc.n,
 			})
 			for _, v := range p.sc.v[:p.sc.n] {
@@ -317,15 +270,14 @@ func (s *solver) process(resp *wire.SolveResponse, cards []cardOut, winners [dir
 	}
 }
 
-// scopeTable 给过程点引用的评分范围编号：按首次被引用的顺序，同一范围只出一行。同帧里已排工序集合唯一决定完整批次集、完成口径、
-// 分量已知与完整，去重键只编码它。
+// scopeTable 给有效方案与过程点引用的评分范围编号：按首次被引用的顺序，同一范围只出一行。同帧里已排工序集合唯一决定完整批次集、
+// 完成口径、分量已知与完整，去重键只编码它。
 type scopeTable struct {
 	index map[string]uint32
 }
 
-// ref 是过程点 p 的评分范围下标；首次引用时把范围行与它的工序、批次铺进 resp。
-func (t *scopeTable) ref(resp *wire.SolveResponse, p *point) uint32 {
-	sc := &p.scope
+// ref 是评分范围 sc（完成口径 kind）在 ProcScopes 里的下标；首次引用时把范围行与它的工序、批次铺进 resp。
+func (t *scopeTable) ref(resp *wire.SolveResponse, kind wire.SolveCompletionKind, sc *decode.Scope) uint32 {
 	var key []byte
 	for _, op := range sc.ScheduledOps {
 		key = appendU32(key, op)
@@ -336,7 +288,7 @@ func (t *scopeTable) ref(resp *wire.SolveResponse, p *point) uint32 {
 	i := uint32(len(resp.ProcScopes))
 	t.index[string(key)] = i
 	resp.ProcScopes = append(resp.ProcScopes, wire.ProcScopeRow{
-		ObjectiveScope: p.kind, ComponentsKnown: sc.ComponentsKnown, IsComplete: sc.IsComplete,
+		ObjectiveScope: kind, ComponentsKnown: sc.ComponentsKnown, IsComplete: sc.IsComplete,
 		OpCount: uint32(len(sc.ScheduledOps)), BatchCount: uint32(len(sc.CompleteBatches)),
 	})
 	for _, op := range sc.ScheduledOps {

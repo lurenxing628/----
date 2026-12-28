@@ -134,7 +134,7 @@ func (d *decoder) dispatchKey(op uint32, in keyInput) dispatchKey {
 		penalty: in.penalty, hardZero: hardZero, changeover: in.changeover, priority: batch.Priority,
 		timeLeftUs: d.dueSpan(in.subject, urgent, in.startUs, dueUs), batchRank: d.batchRank[row.BatchIdx], seq: row.Seq, op: op,
 	}
-	if d.ranked {
+	if d.graph {
 		k.graphRank = d.dec.GraphRanks[op]
 	}
 	w := PriorityWeight(batch.Priority)

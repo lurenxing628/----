@@ -22,7 +22,7 @@ func verifyTraceSlots(t *testing.T, c *model.CardEnv, dec Decision, out *Outcome
 	t.Helper()
 	rows := c.Request().SolveOps
 	d := decoder{
-		c: *c, graph: dec.usesGraph(c), timelines: make([]slot.Timeline, c.ResourceCount()),
+		c: *c, graph: dec.usesGraph(), timelines: make([]slot.Timeline, c.ResourceCount()),
 		groups: make([]groupBlock, len(c.Request().SolveExtGroups)),
 	}
 	for r := range d.timelines {
@@ -205,38 +205,33 @@ func TestTraceBlockersSeedsGraphAndLinear(t *testing.T) {
 	}
 }
 
-func TestTraceBlockersPieceGraphConvergence(t *testing.T) {
+func TestTraceBlockersRankedGraphConvergence(t *testing.T) {
 	req := world{
 		machines: 2, operators: 2,
 		types: [][2]uint32{{0, 0}, {1, 0}},
 		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}},
 	}.request()
+	req.GraphSearchEnabled = true
 	req.WindowEndExclUs = at(monday+1, 0)
+	req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 16 * hourUs}}
 	req.SolveBatches = []wire.SolveBatchRow{
 		batch(wire.SolvePriorityNormal, monday),
 		batch(wire.SolvePriorityNormal, monday+1),
 	}
-	branchA := fixed(internalOp(0, 10, 1, 0, hourUs), 0, 0)
-	branchA.HasPiece = true
 	req.SolveOps = []wire.SolveOpRow{
-		branchA,
-		fixed(internalOp(0, 20, 2, 0, 3*hourUs), 1, 1),
-		fixed(internalOp(0, 30, 3, 0, hourUs), 0, 0),
-		fixed(internalOp(0, 40, 4, 0, 6*hourUs), 0, 0),
-		fixed(internalOp(0, 50, 5, 0, hourUs), 0, 0),
-		released(fixed(internalOp(0, 60, 6, 0, 2*hourUs), 0, 0), at(monday, 15)),
-		fixed(internalOp(1, 70, 1, 0, hourUs), 1, 1),
+		fixed(internalOp(0, 10, 1, 0, 2*hourUs), 0, 0),
+		groupMember(0, 20, 2, 0),
+		groupMember(0, 30, 3, 0),
+		fixed(internalOp(0, 40, 4, 0, hourUs), 0, 0),
+		fixed(internalOp(1, 50, 1, 0, hourUs), 1, 1),
 	}
-	preds := map[uint32][]uint32{2: {0, 1}, 3: {2}, 4: {3}, 5: {2}, 6: {3}}
-	finalize(&req, preds)
+	finalize(&req, chain(&req))
 	card := cardOf(t, &req)
-	if !card.PieceGraph() {
-		t.Fatalf("预期激活 PieceGraph")
-	}
 	dec := configured(&req)
+	dec.GraphRanks = []uint32{0, 0, 1, 2, 0}
 	out := decodeOnce(&card, dec)
-	if len(out.Results) != 3 || len(out.Failures) != 4 {
-		t.Fatalf("预期 3 排 4 败，实际 %+v", out)
+	if len(out.Results) != 2 || len(out.Failures) != 3 {
+		t.Fatalf("预期 2 排 3 败，实际 %+v", out)
 	}
 	var sawGraphBlocked, sawSkipped bool
 	for _, f := range out.Failures {
@@ -252,16 +247,60 @@ func TestTraceBlockersPieceGraphConvergence(t *testing.T) {
 	}
 	want := []OpBlocker{
 		{at(monday, 8), -1, opSet(), true},
+		{at(monday, 10), -1, opSet(), true},
+		{0, -1, opSet(), false},
+		{0, -1, opSet(), false},
 		{at(monday, 8), -1, opSet(), true},
-		{at(monday, 11), -1, opSet(), true},
-		{at(monday, 12), -1, opSet(), true},
-		{0, -1, opSet(), false},
-		{0, -1, opSet(), false},
-		{0, -1, opSet(), false},
 	}
 	got := TraceBlockers(&card, dec, &out)
 	if !slices.Equal(got, want) {
-		t.Fatalf("PieceGraph 阻塞表 %+v，期望 %+v", got, want)
+		t.Fatalf("带秩图阻塞表 %+v，期望 %+v", got, want)
+	}
+	verifyTraceSlots(t, &card, dec, &out, got)
+}
+
+func TestTraceBlockersGraphFixedSuccessorOrderConflict(t *testing.T) {
+	req := world{machines: 1, operators: 1, types: [][2]uint32{{0, 0}}, auths: [][3]int32{{0, 0, 0}}}.request()
+	req.GraphSearchEnabled = true
+	req.WindowEndExclUs = at(monday+1, 0)
+	req.SolveBatches = []wire.SolveBatchRow{
+		batch(wire.SolvePriorityNormal, monday+1),
+		batch(wire.SolvePriorityCritical, monday),
+	}
+	req.SolveOps = []wire.SolveOpRow{
+		fixed(internalOp(0, 10, 1, 0, 5*hourUs), 0, 0),
+		seedOp(externalOp(0, 20, 2, hourUs)),
+		fixed(internalOp(1, 30, 1, 0, 2*hourUs), 0, 0),
+	}
+	req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(1, at(monday, 14), at(monday, 15))}
+	finalize(&req, chain(&req))
+	card := cardOf(t, &req)
+	dec := configured(&req)
+	dec.GraphRanks = []uint32{1, 2, 0}
+	out := decodeOnce(&card, dec)
+	if len(out.Results) != 1 || out.Metrics.FailedOps != 1 {
+		t.Fatalf("预期 1 排且失败计数为 1，实际 results=%+v metrics=%+v", out.Results, out.Metrics)
+	}
+	var sawConflict, sawDeadline bool
+	for _, f := range out.Failures {
+		switch f.Code {
+		case wire.SolveFailGraphFixedSuccessorOrderConflict:
+			sawConflict = sawConflict || (f.OpIdx == 0 && !f.HasSourceOp)
+		case wire.SolveFailFixedSuccessorDeadline:
+			sawDeadline = sawDeadline || (f.OpIdx == 0 && !f.HasSourceOp)
+		}
+	}
+	if !sawConflict || !sawDeadline {
+		t.Fatalf("预期同时记录固定后继顺序冲突与越截止失败，实际 %+v", out.Failures)
+	}
+	got := TraceBlockers(&card, dec, &out)
+	want := []OpBlocker{
+		{at(monday, 8), -1, opSet(), true},
+		{0, -1, opSet(), false},
+		{at(monday, 8), -1, opSet(), true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("顺序冲突阻塞表 %+v，期望 %+v", got, want)
 	}
 	verifyTraceSlots(t, &card, dec, &out, got)
 }

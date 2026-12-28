@@ -100,12 +100,12 @@ func TestIntervalTreeBoundedWork(t *testing.T) {
 		ts = append(ts, task(0, start, start+100))
 	}
 
-	req := scanRequest(1, true, tasks, dts, ts)
+	req := scanRequest(1, tasks, dts, ts)
 	started := time.Now()
 	resp, _, ok := Run(req)
 	elapsed := time.Since(started)
-	if !ok || resp.LimitExceeded || resp.OverlappedTaskCount != tasks || len(resp.TaskOverlaps) != tasks || len(resp.TaskHits) != tasks {
-		t.Fatalf("明细结果规模不对: ok=%t limit=%t overlapped=%d overlaps=%d hits=%d", ok, resp.LimitExceeded, resp.OverlappedTaskCount, len(resp.TaskOverlaps), len(resp.TaskHits))
+	if !ok || resp.LimitExceeded || len(resp.TaskOverlaps) != tasks || len(resp.TaskHits) != tasks {
+		t.Fatalf("明细结果规模不对: ok=%t limit=%t overlaps=%d hits=%d", ok, resp.LimitExceeded, len(resp.TaskOverlaps), len(resp.TaskHits))
 	}
 	for j, o := range resp.TaskOverlaps {
 		want := wire.TaskDowntimeOverlapRow{UnionOverlapUs: 100, HitOffset: uint32(j), HitCount: 1}
@@ -121,11 +121,6 @@ func TestIntervalTreeBoundedWork(t *testing.T) {
 		t.Fatalf("%d 条停机、%d 条任务的明细查询耗时 %v，超过预算 %v", len(dts), tasks, elapsed, boundedWorkBudget)
 	}
 	t.Logf("明细查询耗时 %v（预算 %v）", elapsed, boundedWorkBudget)
-
-	counted, _, ok := Run(scanRequest(1, false, tasks, dts, ts))
-	if !ok || counted.LimitExceeded || counted.OverlappedTaskCount != tasks || len(counted.TaskOverlaps) != 0 || len(counted.TaskHits) != 0 {
-		t.Fatalf("计数模式: ok=%t limit=%t overlapped=%d overlaps=%d hits=%d", ok, counted.LimitExceeded, counted.OverlappedTaskCount, len(counted.TaskOverlaps), len(counted.TaskHits))
-	}
 
 	rows := rowsByMachine(dts, 1)[0]
 	tree := newIntervalTree(dts, rows)

@@ -62,7 +62,7 @@ func (s *solver) representatives() ([]cardOut, uint32, bool, [dirCount]winner) {
 	preExcl := card.PreExclusions()
 	if planEmpty(&card) {
 		s.emptyRun()
-		return []cardOut{s.emptyCard(wire.SolveCardBusinessRepresentative, preExcl)}, 0, false, noWinners()
+		return []cardOut{emptyCard(wire.SolveCardBusinessRepresentative, preExcl)}, 0, false, noWinners()
 	}
 	r := s.searchCard(&card)
 	if !r.found {
@@ -107,10 +107,12 @@ func (s *solver) emptyRun() {
 	}
 }
 
-// emptyCard 是空方案的 Rejected 卡（角色 role）：undecoded 占位（构造阶段、配置的排序策略）带 EmptyPlan 拒绝行，预隔离取硬底卡的
-// preExcl。
-func (s *solver) emptyCard(role wire.SolveCardRole, preExcl []wire.SolveCardPreExclusionRow) cardOut {
-	f := s.undecoded(s.frame.Request().SortStrategy, wire.SolveStageConstruct)
-	f.rejected, f.rejection = true, wire.SolveCardRejectionRow{Code: wire.SolveRejectEmptyPlan}
-	return cardOut{role: role, status: wire.SolvePubRejected, found: entry{a: f}, preExcl: preExcl}
+// emptyCard 是空方案的 Rejected 卡（角色 role）：无解码、带 EmptyPlan 拒绝行，预隔离取硬底卡的 preExcl。
+func emptyCard(role wire.SolveCardRole, preExcl []wire.SolveCardPreExclusionRow) cardOut {
+	return cardOut{
+		role:    role,
+		status:  wire.SolvePubRejected,
+		found:   entry{a: attempt{rejected: true, rejection: wire.SolveCardRejectionRow{Code: wire.SolveRejectEmptyPlan}}},
+		preExcl: preExcl,
+	}
 }

@@ -13,6 +13,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Iterable
 
+from core.models.exact_qty import DEN_MAX, MICRO_MAX
 from core.shared.strict_parse import EXTERNAL_DAYS_MAX, JS_SAFE_INT_MAX, TIME_US_MAX, TIME_US_MIN
 
 
@@ -93,7 +94,6 @@ class OperationRequirementRole(str, Enum):
 
 
 class OperationQuantityBasis(str, Enum):
-    PIECE = "piece"
     BATCH = "batch"
     UNKNOWN = "unknown"
 
@@ -435,11 +435,6 @@ def business_code_check(column: str) -> str:
     return "CHECK(" + _business_code_predicate(column) + ")"
 
 
-def nullable_business_code_check(column: str) -> str:
-    """可空业务编号列（分件号 ``piece_id``）的约束：``NULL`` 或 ``business_code_check`` 的同一值域。"""
-    return "CHECK(" + column + " IS NULL OR (" + _business_code_predicate(column) + "))"
-
-
 def _nonblank_text_predicate(column: str) -> str:
     return (
         "typeof(" + column + ") = 'text' AND instr(" + column + ", char(0)) = 0 AND "
@@ -468,11 +463,6 @@ def _nonnegative_amount_predicate(column: str) -> str:
         + " <= "
         + str(JS_SAFE_INT_MAX)
     )
-
-
-def nonnegative_amount_check(column: str) -> str:
-    """必填非负数值列（批次已有到料量）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
-    return "CHECK(" + _nonnegative_amount_predicate(column) + ")"
 
 
 def nullable_nonnegative_amount_check(column: str) -> str:
@@ -504,19 +494,23 @@ def integer_range_check(column: str, low: int, high: int) -> str:
     return "CHECK(" + _integer_between(column, low, high) + ")"
 
 
-def positive_amount_check(column: str) -> str:
-    """必填正数量列（批次物料需求量、到料量）的约束，取 ``strict_parse.is_stored_number(positive=True)`` 同一规则：
-    整数或实数、大于 0、不超过 2**53-1。REAL 亲和存得下文本和 +Inf，只有 typeof 加区间才把列定型。"""
+def exact_qty_columns_sql(prefix: str, *, positive: bool, default_zero: bool = False) -> str:
+    """精确三整数数量列（``{prefix}micro``/``rem``/``den``）及物理规范化 CHECK 片段。"""
+    micro_default = " DEFAULT 0" if default_zero else ""
+    cross_terms = [
+        f"{prefix}rem < {prefix}den",
+        f"({prefix}rem > 0 OR {prefix}den = 1)",
+    ]
+    if positive:
+        cross_terms.append(f"({prefix}micro > 0 OR {prefix}rem > 0)")
+    cross_check = "CHECK(" + " AND ".join(cross_terms) + ")"
     return (
-        "CHECK(typeof("
-        + column
-        + ") IN ('integer', 'real') AND "
-        + column
-        + " > 0 AND "
-        + column
-        + " <= "
-        + str(JS_SAFE_INT_MAX)
-        + ")"
+        f"{prefix}micro INTEGER NOT NULL{micro_default} "
+        f"CHECK(typeof({prefix}micro) = 'integer' AND {prefix}micro >= 0 AND {prefix}micro < {MICRO_MAX}),\n"
+        f"    {prefix}rem INTEGER NOT NULL DEFAULT 0 "
+        f"CHECK(typeof({prefix}rem) = 'integer' AND {prefix}rem >= 0),\n"
+        f"    {prefix}den INTEGER NOT NULL DEFAULT 1 "
+        f"CHECK(typeof({prefix}den) = 'integer' AND {prefix}den BETWEEN 1 AND {DEN_MAX}) {cross_check}"
     )
 
 

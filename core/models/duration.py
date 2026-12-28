@@ -8,7 +8,8 @@
 """
 
 import math
-from decimal import Decimal, InvalidOperation
+import re
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any, Mapping, Optional, Union
 
@@ -23,6 +24,7 @@ EFFICIENCY_BP_SCALE = 10000
 
 _UNIT_NAMES = {HOUR_US: "小时", DAY_US: "天"}
 _YEAR_DAYS = 365
+DECIMAL_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
 
 
 def _exact_number(raw: Any, *, field: str, label: str) -> Fraction:
@@ -38,10 +40,10 @@ def _exact_number(raw: Any, *, field: str, label: str) -> Fraction:
             raise ValidationError(label + "必须是有限数字。", field=field)
         return Fraction(Decimal(repr(raw)))
     if isinstance(raw, str):
-        try:
-            raw = Decimal(raw.strip())
-        except InvalidOperation:
-            raise ValidationError(label + "必须填数字。", field=field) from None
+        text = raw.strip()
+        if DECIMAL_TEXT_RE.fullmatch(text) is None:
+            raise ValidationError(label + "必须填数字。", field=field)
+        return Fraction(Decimal(text))
     if isinstance(raw, Decimal):
         if not raw.is_finite():
             raise ValidationError(label + "必须是有限数字。", field=field)

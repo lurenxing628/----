@@ -96,36 +96,16 @@ func TestCardDemandChains(t *testing.T) {
 		t.Fatalf("批次 1 需求链 %v", got)
 	}
 
-	// 分件分链：工序 0 分件 1、工序 2 分件 0、新增工序按无分件；链按首成员 (Seq, OpIdx) 排。零工时与外协不进链。
+	// 零工时与外协不进链；非零工时自制待排工序每批一条按 (Seq, OpIdx) 升序的需求链。
 	req := solveFrame()
-	req.SolveOps[0].HasPiece, req.SolveOps[0].PieceIdx = true, 1
-	req.SolveOps[2].HasPiece = true
 	req.SolveOps[5].WorkUs = 0
 	f = mustAdmitFrame(t, req)
 	c = f.Card(CardSpec{})
-	if got := chains(&c, 0); !slices.EqualFunc(got, [][]uint32{{0}, {2}}, slices.Equal) {
-		t.Fatalf("分件需求链 %v", got)
+	if got := chains(&c, 0); !slices.EqualFunc(got, [][]uint32{{0, 2}}, slices.Equal) {
+		t.Fatalf("批次 0 需求链 %v", got)
 	}
 	if got := chains(&c, 1); len(got) != 0 {
 		t.Fatalf("零工时不进链：%v", got)
-	}
-	// 同 Seq 下按首成员 OpIdx；同分件的成员按 (Seq, OpIdx) 留在一链；无分件与分件 0 分开。工序 0 改到 Seq 3（去掉它作工序 1 前道的
-	// 边），名次随之是工序 1、0、2。
-	req = solveFrame()
-	req.SolveOps[0].Seq = 3
-	req.SolveOps[1].PredCount, req.SolvePreds = 0, req.SolvePreds[1:]
-	req.SolveOps[0].OrderRank, req.SolveOps[1].OrderRank = 1, 0
-	req.SolveOps[0].HasPiece = true
-	f = mustAdmitFrame(t, req)
-	c = f.Card(CardSpec{})
-	if got := chains(&c, 0); !slices.EqualFunc(got, [][]uint32{{0}, {2}}, slices.Equal) {
-		t.Fatalf("同 Seq 需求链 %v", got)
-	}
-	req.SolveOps[2].HasPiece = true
-	f = mustAdmitFrame(t, req)
-	c = f.Card(CardSpec{})
-	if got := chains(&c, 0); !slices.EqualFunc(got, [][]uint32{{0, 2}}, slices.Equal) {
-		t.Fatalf("同分件需求链 %v", got)
 	}
 }
 
@@ -295,22 +275,27 @@ func dispatchEdges(c *CardEnv) (preds, succs [][]uint32) {
 
 func equalLists(a, b [][]uint32) bool { return slices.EqualFunc(a, b, slices.Equal) }
 
-// 分件：未裁剪前道在活动行上的导出子图，只滤不越过；前道按 OpIdx 升序；跳过与预隔离的行不在图上。
-func TestCardDispatchGraphPiece(t *testing.T) {
+// 线性派工图：仅 GraphSearchEnabled 时建图，每批活动行按 (Seq, OpIdx) 首尾串成链（越过待料、跳过与预隔离的行）。
+func TestCardDispatchGraphLinear(t *testing.T) {
 	req := solveFrame()
-	req.SolveOps[5].HasPiece = true
-	req.SolveOps[2].PredCount = 2
-	req.SolvePreds = slices.Insert(req.SolvePreds, 2, wire.SolvePredRow{PredOpIdx: 0}) // 工序 2 的前道宿主序 (1, 0)
 	f := mustAdmitFrame(t, req)
+	if c := f.Card(CardSpec{}); c.GraphMode() {
+		t.Fatal("未开启 GraphSearchEnabled 不应进入 GraphMode")
+	}
+	req.GraphSearchEnabled = true
+	f = mustAdmitFrame(t, req)
 	c := f.Card(CardSpec{})
+	if !c.GraphMode() {
+		t.Fatal("开启 GraphSearchEnabled 应进入 GraphMode")
+	}
 	preds, succs := dispatchEdges(&c)
-	if want := [][]uint32{nil, {0}, {0, 1}, nil, {3}, {4}, nil}; !equalLists(preds, want) {
+	if want := [][]uint32{nil, {0}, {1}, nil, {3}, {4}, nil}; !equalLists(preds, want) {
 		t.Fatalf("前道 %v，应为 %v", preds, want)
 	}
-	if want := [][]uint32{{1, 2}, {2}, nil, {4}, {5}, nil, nil}; !equalLists(succs, want) {
+	if want := [][]uint32{{1}, {2}, nil, {4}, {5}, nil, nil}; !equalLists(succs, want) {
 		t.Fatalf("后道 %v，应为 %v", succs, want)
 	}
-	// 外协工序 1 待料跳过：工序 2 只剩前道 0，工序 0 与工序 2 之间不另接边。
+	// 外协工序 1 待料跳过：线性链越过工序 1，在活动行 0 与 2 之间连边。
 	skipped := req
 	skipped.SolveOps = slices.Clone(req.SolveOps)
 	deactivate(&skipped.SolveOps[1])
@@ -331,41 +316,44 @@ func TestCardDispatchGraphPiece(t *testing.T) {
 		t.Fatalf("预隔离 %+v", got)
 	}
 	preds, succs = dispatchEdges(&c)
-	if want := [][]uint32{nil, {0}, {0, 1}, nil, {3}, nil, nil}; !equalLists(preds, want) {
+	if want := [][]uint32{nil, {0}, {1}, nil, {3}, nil, nil}; !equalLists(preds, want) {
 		t.Fatalf("隔离工序 5 后前道 %v，应为 %v", preds, want)
 	}
-	if want := [][]uint32{{1, 2}, {2}, nil, {4}, nil, nil, nil}; !equalLists(succs, want) {
+	if want := [][]uint32{{1}, {2}, nil, {4}, nil, nil, nil}; !equalLists(succs, want) {
 		t.Fatalf("隔离工序 5 后后道 %v，应为 %v", succs, want)
 	}
 }
 
-// TestCardMovableExtGroupBoundsAndDispatch 核 B1：在宿主合法分件汇合图（10A/B -> 20共同m0 -> 30共同m1 -> 40A待排/40B固定）上，
+// TestCardMovableExtGroupBoundsAndDispatch 核 B1：在 GraphSearchEnabled 线性图（a -> m0,m1(组g) -> n0,n1(组g2) -> after -> sFixed）上，
 // 可移动合并外协组复用超节点归并组放行下界与硬闭截止（不污染 Frame.hard），派工图让同组成员共享组外前驱（无组内边）、
-// 组外后道依赖全部成员；含固定成员的组保持固定语义不被误标为可移动。
+// 相邻异组与组外后道依赖前驱组全部成员；含固定成员的组保持固定语义不被误标为可移动。
 func TestCardMovableExtGroupBoundsAndDispatch(t *testing.T) {
 	c := newFillCase()
 	c.req.GraphSearchEnabled = true
 	g := c.group(2 * hourUs)
+	g2 := c.group(2 * hourUs)
 	a := c.pending()
-	b := c.pending()
-	c.req.SolveOps[a].Seq, c.req.SolveOps[a].HasPiece, c.req.SolveOps[a].PieceIdx = 1, true, 0
-	c.req.SolveOps[b].Seq, c.req.SolveOps[b].HasPiece, c.req.SolveOps[b].PieceIdx = 1, true, 1
-	m0 := c.member(g, wire.SolveOpPending, 0, 0, 0, a, b)
+	c.req.SolveOps[a].Seq = 1
+	m0 := c.member(g, wire.SolveOpPending, 0, 0, 0, a)
 	m1 := c.member(g, wire.SolveOpPending, 0, 0, 0, m0)
 	c.req.SolveOps[m0].Seq = 2
 	c.req.SolveOps[m1].Seq = 3
 	c.req.SolveOps[m0].HasMaterialDay, c.req.SolveOps[m0].MaterialDay = true, monday+1
 	c.req.SolveOps[m1].HasMaterialDay, c.req.SolveOps[m1].MaterialDay = true, monday+2
-	after := c.pending(m1)
-	sFixed := c.seed(wire.SolveSeedPinned, 0, 0, at(monday+3, 12), at(monday+3, 13), nil, m1)
-	c.req.SolveOps[after].Seq, c.req.SolveOps[after].HasPiece, c.req.SolveOps[after].PieceIdx = 4, true, 0
-	c.req.SolveOps[sFixed].Seq, c.req.SolveOps[sFixed].HasPiece, c.req.SolveOps[sFixed].PieceIdx = 4, true, 1
+	n0 := c.member(g2, wire.SolveOpPending, 0, 0, 0, m1)
+	n1 := c.member(g2, wire.SolveOpPending, 0, 0, 0, n0)
+	c.req.SolveOps[n0].Seq = 4
+	c.req.SolveOps[n1].Seq = 5
+	after := c.pending(n1)
+	c.req.SolveOps[after].Seq = 6
+	sFixed := c.seed(wire.SolveSeedPinned, 0, 0, at(monday+3, 12), at(monday+3, 13), nil, after)
+	c.req.SolveOps[sFixed].Seq = 7
 	f := c.frame(t)
 	hardBefore := slices.Clone(f.hard.rows)
 	card := f.Card(CardSpec{})
 
-	if !card.IsMovableExtGroup(g) {
-		t.Fatalf("无固定成员的合并外协组 %d 应为可移动组", g)
+	if !card.IsMovableExtGroup(g) || !card.IsMovableExtGroup(g2) {
+		t.Fatalf("无固定成员的合并外协组 %d/%d 应为可移动组", g, g2)
 	}
 	wantRel := at(monday+2, 0)
 	if card.ReleaseUs(int(m0)) != wantRel || card.ReleaseUs(int(m1)) != wantRel {
@@ -382,14 +370,20 @@ func TestCardMovableExtGroupBoundsAndDispatch(t *testing.T) {
 	if !slices.Equal(f.hard.rows, hardBefore) || f.hard.releaseUs(&f, int(m0)) != at(monday+1, 0) {
 		t.Fatalf("Card 派生污染了 Frame.hard：m0 release=%d", f.hard.releaseUs(&f, int(m0)))
 	}
-	if !slices.Equal(card.DispatchPreds(int(m0)), []uint32{a, b}) || !slices.Equal(card.DispatchPreds(int(m1)), []uint32{a, b}) {
-		t.Fatalf("同组成员应共享组外前驱 [%d %d]：m0=%v m1=%v", a, b, card.DispatchPreds(int(m0)), card.DispatchPreds(int(m1)))
+	if !slices.Equal(card.DispatchPreds(int(m0)), []uint32{a}) || !slices.Equal(card.DispatchPreds(int(m1)), []uint32{a}) {
+		t.Fatalf("同组成员应共享组外前驱 [%d]：m0=%v m1=%v", a, card.DispatchPreds(int(m0)), card.DispatchPreds(int(m1)))
 	}
-	if !slices.Equal(card.DispatchPreds(int(after)), []uint32{m0, m1}) || !slices.Equal(card.DispatchPreds(int(sFixed)), []uint32{m0, m1}) {
-		t.Fatalf("组外后道应依赖全组成员 [%d %d]：after=%v fixed=%v", m0, m1, card.DispatchPreds(int(after)), card.DispatchPreds(int(sFixed)))
+	if !slices.Equal(card.DispatchPreds(int(n0)), []uint32{m0, m1}) || !slices.Equal(card.DispatchPreds(int(n1)), []uint32{m0, m1}) {
+		t.Fatalf("相邻后继组应依赖前驱组全员 [%d %d]：n0=%v n1=%v", m0, m1, card.DispatchPreds(int(n0)), card.DispatchPreds(int(n1)))
 	}
-	if !slices.Equal(card.DispatchSuccs(int(a)), []uint32{m0, m1}) || !slices.Equal(card.DispatchSuccs(int(b)), []uint32{m0, m1}) {
-		t.Fatalf("组外前驱后道应指向全组成员：a=%v b=%v", card.DispatchSuccs(int(a)), card.DispatchSuccs(int(b)))
+	if !slices.Equal(card.DispatchPreds(int(after)), []uint32{n0, n1}) {
+		t.Fatalf("组外后道应依赖全组成员 [%d %d]：after=%v", n0, n1, card.DispatchPreds(int(after)))
+	}
+	if !slices.Equal(card.DispatchSuccs(int(a)), []uint32{m0, m1}) {
+		t.Fatalf("组外前驱后道应指向全组成员：a=%v", card.DispatchSuccs(int(a)))
+	}
+	if !slices.Equal(card.DispatchSuccs(int(m0)), []uint32{n0, n1}) || !slices.Equal(card.DispatchSuccs(int(m1)), []uint32{n0, n1}) {
+		t.Fatalf("前驱组成员后道应指向后继组全员：m0=%v m1=%v", card.DispatchSuccs(int(m0)), card.DispatchSuccs(int(m1)))
 	}
 	// 松弛不改原卡且同样保持组边界。
 	relaxed := card.Relax([]uint32{a})

@@ -10,13 +10,6 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// proposal 是改进算子给出的一个候选决策：hasProfile/profile 是产出它的工艺图就绪档案（只作来源元数据，不进去重键）。
-type proposal struct {
-	dec        decode.Decision
-	hasProfile bool
-	profile    uint16
-}
-
 // explorer 是一张卡上 improve 搜索的状态：卡内档案、初始构造解（档案为空时的父解）、已解码决策去重表、各并发槽解码缓冲、
 // 改进算子与阶段顺序、各方向状态、档案停滞阈值与最后一次被拒解码。贪心只用档案与 last。
 type explorer struct {
@@ -55,7 +48,7 @@ func workspaces(card *model.CardEnv) []decode.Workspace {
 }
 
 // decodeAll 并发解码一代候选：w 个工作协程各占一槽从 jobs 动态领取下标，结果按候选下标落位，与槽数和调度无关。
-func decodeAll(card *model.CardEnv, pool []decode.Workspace, props []proposal, stage wire.SolveStage, dir wire.SolveObjective) []attempt {
+func decodeAll(card *model.CardEnv, pool []decode.Workspace, props []decode.Decision, stage wire.SolveStage, dir wire.SolveObjective) []attempt {
 	out := make([]attempt, len(props))
 	jobs := make(chan int, len(props))
 	for i := range len(props) {
@@ -110,7 +103,7 @@ func appendList(b []byte, xs []uint32) []byte {
 type gather struct {
 	seen   map[string]bool
 	n      int
-	props  []proposal
+	props  []decode.Decision
 	reused uint32
 }
 
@@ -118,14 +111,14 @@ type gather struct {
 func (g *gather) full() bool { return len(g.props) == g.n }
 
 // offer 收一条已物化的候选：已在全卡去重表 seen 里就计一次复用，首次出现才登记并收进本代。
-func (o *ops) offer(g *gather, p proposal) {
-	k := decisionKey(&o.card, &p.dec)
+func (o *ops) offer(g *gather, dec decode.Decision) {
+	k := decisionKey(&o.card, &dec)
 	if g.seen[k] {
 		g.reused++
 		return
 	}
 	g.seen[k] = true
-	g.props = append(g.props, p)
+	g.props = append(g.props, dec)
 }
 
 // record 提交一次解码，返回方向 d 的卡内档案是否换解、是否同范围严格改进。
@@ -141,7 +134,7 @@ func (x *explorer) record(s *solver, a attempt, d int) (entry, bool, bool) {
 
 // construct 是配置的单趟构造（主方向的第一个解码）。
 func (x *explorer) construct(s *solver, card *model.CardEnv, ws *decode.Workspace, base decode.Decision) entry {
-	e, _, _ := x.record(s, attemptOn(card, ws, proposal{dec: base}, wire.SolveStageConstruct, s.targets[0]), 0)
+	e, _, _ := x.record(s, attemptOn(card, ws, base, wire.SolveStageConstruct, s.targets[0]), 0)
 	s.progress()
 	return e
 }

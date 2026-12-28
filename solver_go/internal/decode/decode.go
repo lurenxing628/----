@@ -17,10 +17,9 @@ type groupBlock struct {
 // reset 复位后只服务这一趟：资源侧按 ResourceID 下标（机台与人员的取值不相交），工序侧按 OpIdx，批次侧按批次下标。c 与 dec 是
 // 本趟的卡与决策（按值持有，切片与其余槽共享、只读）。
 type decoder struct {
-	c      model.CardEnv
-	dec    Decision
-	graph  bool // 本趟按工艺图就绪派工（见 reset）
-	ranked bool // 本趟按图优先秩评分
+	c     model.CardEnv
+	dec   Decision
+	graph bool // 本趟按工艺图就绪派工并按图优先秩评分（见 reset）
 
 	dueExclUs  []int64 // 按批次：交期排他时刻（model.DueExclusive）
 	dueKnown   []bool
@@ -55,7 +54,6 @@ type decoder struct {
 
 	results   []wire.SolveResultRow
 	failures  []wire.SolveFailureRow
-	conflicts []wire.SolveFailureConflictRow
 	failedOps uint32
 }
 
@@ -85,12 +83,11 @@ func newDecoder(c *model.CardEnv) decoder {
 // reset 让槽从干净状态开始卡 c 上按决策 dec 的一趟：清空时间线、活跃工序记忆槽、忙时、工种邻接、组块与完成标记，重建
 // 钉选、批次名次与资源需求链。只在某一派工模式下才读的状态由该模式的初始化覆盖（见 initReady）。
 //
-// 按工艺图就绪派工只在 SGS 下，且卡有活动分件图（每趟都按图）或决策带图优先秩；非分件卡上不带秩的解码（构造、局部搜索、GRASP/IG）
-// 按线性 SGS。带秩的决策只出自有图就绪派工图的卡。
+// 按工艺图就绪派工只在 SGS 且决策带图优先秩时启用；不带秩的解码（构造、局部搜索、GRASP/IG）按线性 SGS。
+// 带秩的决策只出自有图就绪派工图的卡。
 func (d *decoder) reset(c *model.CardEnv, dec *Decision) {
 	d.c, d.dec = *c, *dec
-	d.ranked = dec.GraphRanks != nil
-	d.graph = dec.usesGraph(c)
+	d.graph = dec.usesGraph()
 	for k := range d.timelines {
 		d.timelines[k].Reset()
 		d.machineTypes[k] = d.machineTypes[k][:0]
@@ -109,7 +106,7 @@ func (d *decoder) reset(c *model.CardEnv, dec *Decision) {
 	d.rankBatches()
 	d.demand.reset(c, d.batchOrder)
 	d.results = make([]wire.SolveResultRow, 0, len(c.Pending()))
-	d.failures, d.conflicts, d.failedOps = nil, nil, 0
+	d.failures, d.failedOps = nil, 0
 }
 
 // setPins 按决策重建工序到钉选的索引。
@@ -134,8 +131,8 @@ func (d *decoder) run() Outcome {
 	return d.evaluate()
 }
 
-func (dec *Decision) usesGraph(c *model.CardEnv) bool {
-	return dec.Mode == wire.SolveDispatchSgs && (c.PieceGraph() || dec.GraphRanks != nil)
+func (dec *Decision) usesGraph() bool {
+	return dec.Mode == wire.SolveDispatchSgs && dec.GraphRanks != nil
 }
 
 func (d *decoder) injectTiming() {

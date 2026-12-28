@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Sequence, Tuple, Union
 
 from .duration import HOUR_US
+from .wire_objectives_gen import SOLVE_OBJECTIVE_METRICS, SOLVE_OBJECTIVE_TARGETS
 
 # 评分分量的名称与单位：保存评分（``best_score_schema_for_spec``）、计算过程曲线与推荐解释共用这一处。
 _METRIC_LABELS: Dict[str, Tuple[str, str]] = {
@@ -30,59 +31,23 @@ class ObjectiveSpec:
     target_objectives: Tuple[str, ...]
 
 
+_OBJECTIVE_LABELS: Dict[str, Tuple[str, str, str]] = {
+    "min_overdue": ("最少超期", "最少超期", "交期优先"),
+    "min_tardiness": ("最少总拖期小时", "最少总拖期小时", "超期更轻"),
+    "min_weighted_tardiness": ("最少加权拖期小时", "最少加权拖期小时", "加权拖期更轻"),
+    "min_changeover": ("最少换型次数", "最少算法工种切换次数", "切换更少"),
+}
+
 OBJECTIVE_SPECS: Mapping[str, ObjectiveSpec] = MappingProxyType(
     {
-        "min_overdue": ObjectiveSpec(
-            choice_label="最少超期",
-            process_label="最少超期",
-            candidate_label="交期优先",
-            metric_keys=(
-                "overdue_count",
-                "weighted_tardiness_hours",
-                "total_tardiness_hours",
-                "makespan_hours",
-                "changeover_count",
-            ),
-            target_objectives=("min_overdue", "min_tardiness", "min_changeover"),
-        ),
-        "min_tardiness": ObjectiveSpec(
-            choice_label="最少总拖期小时",
-            process_label="最少总拖期小时",
-            candidate_label="超期更轻",
-            metric_keys=(
-                "total_tardiness_hours",
-                "overdue_count",
-                "weighted_tardiness_hours",
-                "makespan_hours",
-                "changeover_count",
-            ),
-            target_objectives=("min_tardiness", "min_overdue", "min_changeover"),
-        ),
-        "min_weighted_tardiness": ObjectiveSpec(
-            choice_label="最少加权拖期小时",
-            process_label="最少加权拖期小时",
-            candidate_label="加权拖期更轻",
-            metric_keys=(
-                "weighted_tardiness_hours",
-                "total_tardiness_hours",
-                "makespan_hours",
-                "changeover_count",
-            ),
-            target_objectives=("min_weighted_tardiness", "min_overdue", "min_changeover"),
-        ),
-        "min_changeover": ObjectiveSpec(
-            choice_label="最少换型次数",
-            process_label="最少算法工种切换次数",
-            candidate_label="切换更少",
-            metric_keys=(
-                "changeover_count",
-                "overdue_count",
-                "total_tardiness_hours",
-                "weighted_tardiness_hours",
-                "makespan_hours",
-            ),
-            target_objectives=("min_changeover", "min_overdue", "min_tardiness"),
-        ),
+        name: ObjectiveSpec(
+            choice_label=choice_label,
+            process_label=process_label,
+            candidate_label=candidate_label,
+            metric_keys=SOLVE_OBJECTIVE_METRICS[name],
+            target_objectives=SOLVE_OBJECTIVE_TARGETS[name],
+        )
+        for name, (choice_label, process_label, candidate_label) in _OBJECTIVE_LABELS.items()
     }
 )
 

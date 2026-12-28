@@ -1,12 +1,15 @@
 // Command gatecheck 是 solver_go 的零基线门禁，在 solver_go 目录运行：
 //
 //	go run ./cmd/gatecheck [-mutate] -go <go 可执行文件>
+//	go run ./cmd/gatecheck -check-pe <exe 路径>
 //
-// 依次执行：go.mod 与包分层登记、注释纪律（C1～C3）、宿主平台与 windows/amd64 两次类型检查上的
+// -go 模式依次执行：go.mod 与包分层登记、注释纪律（C1～C3）、宿主平台与 windows/amd64 两次类型检查上的
 // 静态规则（T1～T5）、windows/amd64 链接依赖图核对（L1～L3）与 PE 头/导入表（ABI）、金丝雀自检，
-// 以及 -mutate 时全部领域包（internal 下除 internal/wire 外）的单点变异。全部通过退出 0，否则逐条打印处方式报错并退出 1；
-// 参数或环境不可用退出 2。Go 可执行文件只由调用方传入；子进程不继承外层的 GOFLAGS、GOENV、GOWORK 与目标平台变量，
-// 统一 GOTOOLCHAIN=local、CGO_ENABLED=0、GOENV=off、GOWORK=off，目标平台只由各检查显式给出。
+// 以及 -mutate 时全部领域包（internal 下除 internal/wire 外）的单点变异；-check-pe 模式只对指定
+// Windows PE 产物执行 Win7 x64 ABI（PE 头与导入表）核对，与 -go、-mutate 互斥。全部通过退出 0，
+// 否则逐条打印处方式报错并退出 1；参数或环境不可用退出 2。Go 可执行文件只由调用方传入；子进程不继承
+// 外层的 GOFLAGS、GOENV、GOWORK 与目标平台变量，统一 GOTOOLCHAIN=local、CGO_ENABLED=0、
+// GOENV=off、GOWORK=off，目标平台只由各检查显式给出。
 package main
 
 import (
@@ -25,24 +28,41 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("gatecheck", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	goBin := flags.String("go", "", "Go 工具链可执行文件路径（必填）")
-	mutate := flags.Bool("mutate", false, "对全部领域包逐包做单点变异并要求全部被测试击杀")
+	goBin := flags.String("go", "", "Go 工具链可执行文件路径（与 -check-pe 互斥）")
+	mutate := flags.Bool("mutate", false, "对全部领域包逐包做单点变异并要求全部被测试击杀（仅与 -go 同用）")
+	checkPEPath := flags.String("check-pe", "", "只核对指定 Windows PE 可执行文件的 Win7 x64 ABI（与 -go、-mutate 互斥）")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	if *goBin == "" || flags.NArg() != 0 {
+	hasPE := *checkPEPath != ""
+	hasGo := *goBin != ""
+	if hasPE == hasGo || (hasPE && *mutate) || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "用法：go run ./cmd/gatecheck [-mutate] -go <go 可执行文件>")
+		fmt.Fprintln(stderr, "  或：go run ./cmd/gatecheck -check-pe <exe 路径>")
 		return 2
 	}
-	dir, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(stderr, "[gatecheck] 读取工作目录失败：", err)
-		return 2
-	}
-	report, err := checkModule(dir, *goBin, *mutate, stdout)
-	if err != nil {
-		fmt.Fprintln(stderr, "[gatecheck] 无法执行：", err)
-		return 2
+	var report []diag
+	if hasPE {
+		diags, summary, err := checkPE(*checkPEPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "[gatecheck] 无法核对 PE：", err)
+			return 2
+		}
+		if len(diags) == 0 {
+			fmt.Fprintln(stdout, summary)
+		}
+		report = sortDiags(diags)
+	} else {
+		dir, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintln(stderr, "[gatecheck] 读取工作目录失败：", err)
+			return 2
+		}
+		report, err = checkModule(dir, *goBin, *mutate, stdout)
+		if err != nil {
+			fmt.Fprintln(stderr, "[gatecheck] 无法执行：", err)
+			return 2
+		}
 	}
 	for _, d := range report {
 		fmt.Fprintln(stdout, d.String())

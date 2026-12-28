@@ -149,8 +149,8 @@ func (f *frame) initialStates() []rowState {
 	return states
 }
 
-// evaluate 按包说明的顺序算完一帧排产检查：资源准入恒执行，固定前后道后整帧单次推进链路（用于待排前道赶不上固定后道
-// 阻断/暂停提醒，以及宿主要求时的有界名义产能概览）。
+// evaluate 按包说明的顺序算完一帧排产检查：资源准入恒执行，固定前后道后仅在要算产能概览或存在固定后道时推进链路
+// （用于待排前道赶不上固定后道阻断/暂停提醒，以及宿主要求时的有界名义产能概览）。
 func (f *frame) evaluate(env *model.PreflightEnv, req *wire.PreflightRequest, resp *wire.PreflightResponse) {
 	states := f.initialStates()
 	resp.SeedIssues = f.excludedSeeds(states, f.seedIssues(env))
@@ -161,15 +161,17 @@ func (f *frame) evaluate(env *model.PreflightEnv, req *wire.PreflightRequest, re
 	for row, st := range states {
 		resp.RowStates[row] = wire.PfRowStateRow{Status: st.status, Held: st.held}
 	}
-	res := f.runChain(env, chainInput{
-		states:       states,
-		fixedFinish:  fixed.finish,
-		fixedRelease: fixed.release,
-		fixedSucc:    fixed.successor,
-	}, false, req.EvaluateCapacity)
-	f.reportDeadlineFailures(states, fixed, res.deadlines, resp)
-	if req.EvaluateCapacity {
-		f.capacity(env, res, resp)
+	if req.EvaluateCapacity || slices.ContainsFunc(fixed.successor, func(e model.MaybeEndpoint) bool { return e.OK }) {
+		res := f.runChain(env, chainInput{
+			states:       states,
+			fixedFinish:  fixed.finish,
+			fixedRelease: fixed.release,
+			fixedSucc:    fixed.successor,
+		}, false, req.EvaluateCapacity)
+		f.reportDeadlineFailures(states, fixed, res.deadlines, resp)
+		if req.EvaluateCapacity {
+			f.capacity(env, res, resp)
+		}
 	}
 }
 

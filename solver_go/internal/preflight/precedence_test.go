@@ -33,15 +33,15 @@ func lateRemainder(w *world, row int) {
 	w.pausedRemainder(row, at(monday, 7), at(monday, 9))
 }
 
-// pausedWorld：待排行 r0 → 暂停行 r1（周一 08:00 首开、余段 08:00 放行、占槽 1h）→ r2；r3 是本序物料越窗跳过的行，也是 r2 的前道。
+// pausedWorld：线性链待排行 r0 → 暂停行 r1（周一 08:00 首开、余段 08:00 放行、占槽 1h）→ 本序物料越窗跳过行 r3 → r2。
 // pending 在 r1 的暂停处置之前写好 r0（处置按行号升序追加）。
 func pausedWorld(pending func(w *world, row int)) (*world, [4]int) {
 	w := newWorld(wire.PreflightModeEvaluate, 1, 1)
 	var r [4]int
 	r[0] = w.op()
 	r[1] = w.op(r[0])
-	r[3] = w.op()
-	r[2] = w.op(r[1], r[3])
+	r[3] = w.op(r[1])
+	r[2] = w.op(r[3])
 	pending(w, r[0])
 	w.internal(r[1], hourUs, -1, -1)
 	w.pause(r[1], at(monday, 8))
@@ -191,19 +191,22 @@ func TestPendingSuccessorBoundaries(t *testing.T) {
 		if got := run(t, w).WindowBlocks; !slices.Equal(got, want) {
 			t.Fatalf("零工时点越过首班前已开工后道：%v，期望 %v", got, want)
 		}
-		// 同刻两个固定后继（工序 40 在行 1 序号 2，工序 30 在行 2 序号 3）：统一按实际 OpID 较小者（工序 30）归因。
+		// 同刻两个固定后继（线性链 pre → 同组合并外协成员 s40(序号 2, OpID 40) → s30(序号 3, OpID 30)，两者固定首开同为 09:00）：
+		// 统一按实际 OpID 较小者（工序 30）归因。
 		w = newWorld(wire.PreflightModeEvaluate, 1, 1)
 		pre := w.op()
 		s40 := w.op(pre)
-		s30 := w.op(pre)
+		s30 := w.op(s40)
 		w.req.PfOps[s40].OpID, w.req.PfOps[s40].Seq = 40, 2
 		w.req.PfOps[s30].OpID, w.req.PfOps[s30].Seq = 30, 3
 		w.internal(pre, 2*hourUs, -1, -1)
-		for _, row := range []int{s30, s40} {
-			w.internal(row, hourUs, 0, 0)
+		for _, row := range []int{s40, s30} {
+			w.external(row, hourUs)
+			w.group(row, 1)
 			w.mandatory(row)
-			w.ledger(row, wire.PfLedgerCompleted, at(monday, 9), at(monday, 10), 0, 0)
 		}
+		w.cycle(s40, at(monday, 9), at(monday, 10))
+		w.ledger(s30, wire.PfLedgerCompleted, at(monday, 9), at(monday, 10), 0, 0)
 		resp := run(t, w)
 		if len(resp.WindowBlocks) != 1 || resp.WindowBlocks[0].SuccRowIdx != uint32(s30) {
 			t.Fatalf("同刻固定后继应取较小 OpID（行 %d）：%+v", s30, resp.WindowBlocks)
@@ -292,8 +295,8 @@ func TestFixedEndpointChain(t *testing.T) {
 		w.cycle(succ, at(monday, 8), at(monday, 9))
 	}
 	// succ 是重排处置未证的自制工序：在制已过预计完工（周一 08:00 首开，宿主不编起止，受保护不必出），或正工时却在 09:00 同刻完工
-	// 报工（首开与确认完工都是 09:00，受保护必出）。它的前道是保留种子 seeded（周一 09:00–10:00）与待排行 pending（同 pendingBefore）：
-	// 若算作已开工端点，它的首开早于 seeded 的保留完工即报倒置；受保护必出的还会让 pending 09:00 放行占槽 1h 赶不上它的首开。
+	// 报工（首开与确认完工都是 09:00，受保护必出）。分别以两条独立线性链验证：前道为保留种子 seeded（周一 09:00–10:00）时，若算作
+	// 已开工端点则首开早于保留完工即报倒置；前道为待排行 pending（同 pendingBefore）时，若算作必出端点则 pending 赶不上首开即报阻断。
 	for _, c := range []struct {
 		kind           wire.PfLedgerKind
 		firstUs, endUs int64
@@ -302,14 +305,18 @@ func TestFixedEndpointChain(t *testing.T) {
 		{wire.PfLedgerConfirmedUnresolved, at(monday, 9), at(monday, 9)},
 	} {
 		w := newWorld(wire.PreflightModeEvaluate, 1, 1)
-		seeded, pending := w.op(), w.op()
-		succ := w.op(seeded, pending)
+		seeded := w.op()
+		succ := w.op(seeded)
 		w.internal(seeded, hourUs, 0, 0)
 		w.seed(seeded, wire.PfSeedFreezeWindow, at(monday, 9), at(monday, 10), hourUs, 0, 0)
-		lateRemainder(w, pending)
 		w.unresolved(succ, c.kind, c.firstUs, c.endUs)
 		if resp := run(t, w); resp.WindowBlocks != nil || resp.PausedWarnings != nil || resp.OrderViolations != nil {
-			t.Fatalf("处置 %v 没有端点：%+v %+v %+v", c.kind, resp.WindowBlocks, resp.PausedWarnings, resp.OrderViolations)
+			t.Fatalf("处置 %v（前道保留种子）没有端点：%+v %+v %+v", c.kind, resp.WindowBlocks, resp.PausedWarnings, resp.OrderViolations)
+		}
+		w, _, succ = pendingBefore()
+		w.unresolved(succ, c.kind, c.firstUs, c.endUs)
+		if resp := run(t, w); resp.WindowBlocks != nil || resp.PausedWarnings != nil || resp.OrderViolations != nil {
+			t.Fatalf("处置 %v（前道待排）没有端点：%+v %+v %+v", c.kind, resp.WindowBlocks, resp.PausedWarnings, resp.OrderViolations)
 		}
 	}
 	// 没有处置时看合并外协周期：受保护必出的周期行作后道，依据是合并外协组；周期行带的种子不算保留。
@@ -408,13 +415,13 @@ func TestOrderViolationStartBasis(t *testing.T) {
 // 保留种子行自己不报；问题位只有前道排除的跳过行不报。两道越窗跳过都是本序物料越窗（种子随之记物料被拦），越窗跳过行的后道按宿主
 // 前道排除口径都带前道排除位。远端受保护行在制已过预计完工、处置未定时不必出，只剩被跳过的保留种子，不报。
 func TestMandatoryAncestorPropagation(t *testing.T) {
-	// build 是 skipped → {heldSkipped, onlyExcluded} → last 的一帧，protect 把自制行 last 改成受保护行。
+	// build 是线性串链 skipped → heldSkipped → onlyExcluded → last 的一帧，protect 把自制行 last 改成受保护行。
 	build := func(protect func(w *world, row int)) (*world, int, int) {
 		w := newWorld(wire.PreflightModeEvaluate, 1, 1)
 		skipped := w.op()
 		heldSkipped := w.op(skipped)
-		onlyExcluded := w.op(skipped)
-		last := w.op(heldSkipped, onlyExcluded)
+		onlyExcluded := w.op(heldSkipped)
+		last := w.op(onlyExcluded)
 		w.materialAfterWindow(skipped, afterWindow)
 		w.materialAfterWindow(heldSkipped, afterWindow)
 		w.req.PfChain[heldSkipped].IssueBits |= wire.PfIssuePredecessorExcluded

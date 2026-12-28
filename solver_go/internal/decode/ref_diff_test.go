@@ -267,7 +267,7 @@ func TestDecodeMatchesReferenceRandom(t *testing.T) {
 				dec := randomDecision(&r, &card)
 				out, steps := assertMatchesRef(t, &card, &dec, &ws)
 				totalSteps += len(steps)
-				if dec.Mode == wire.SolveDispatchSgs && !card.PieceGraph() && dec.GraphRanks == nil {
+				if dec.Mode == wire.SolveDispatchSgs && dec.GraphRanks == nil {
 					for _, s := range steps {
 						if s.key.penalty {
 							tailDrains++
@@ -520,9 +520,9 @@ func TestRefDiffTargetedScenarios(t *testing.T) {
 		}
 	})
 
-	// ⑥ 图传播移除未评分工序：带图优先秩模式下，第 1 轮派 op0（秩 0）、第 2 轮派 op4（秩 0），两轮均在秩 0 早停使秩 1 的 op3 保持未评分；
-	// 第 3 轮就绪集 {op1, op3} 全员越窗受罚，派 op1 失败触发 failGraph，一并移除已评分的就绪工序 op1/op3 与从未就绪未评分后继 op2
-	// （memoOf[op2]==0），核对无槽泄漏。
+	// ⑥ 图传播移除未评分工序：带图优先秩模式下，第 1 轮派 op0（秩 0）、第 2 轮派 op4（秩 0），两轮均在秩 0 早停使秩 1 的 op3（同可移动
+	// 合并外协组成员）保持未评分；第 3 轮就绪集 {op1, op3} 全员越窗受罚，派 op1 失败触发 failGraph，一并移除已评分的就绪工序 op1/op3
+	// 与从未就绪未评分后继 op2（memoOf[op2]==0），核对无槽泄漏。
 	t.Run("6_graph_removes_unscored_ready", func(t *testing.T) {
 		w := world{
 			machines: 1, operators: 1,
@@ -532,22 +532,19 @@ func TestRefDiffTargetedScenarios(t *testing.T) {
 		req := w.request()
 		req.GraphSearchEnabled = true
 		req.WindowEndExclUs = at(monday+1, 0)
+		req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 20 * hourUs}}
 		req.SolveBatches = []wire.SolveBatchRow{
 			batch(wire.SolvePriorityCritical, monday+1),
 			batch(wire.SolvePriorityNormal, monday+2),
 		}
 		req.SolveOps = []wire.SolveOpRow{
-			fixed(internalOp(0, 10, 1, 0, 2*hourUs), 0, 0),  // op0 秩 0：第 1 轮排出
-			fixed(internalOp(0, 11, 2, 0, 10*hourUs), 0, 0), // op1 秩 0：第 3 轮越窗失败
-			fixed(internalOp(0, 12, 3, 0, hourUs), 0, 0),    // op2 秩 1：op1 后继，从未就绪/未评分，由 failGraph 经 removeReady 移除
-			fixed(internalOp(0, 13, 1, 0, 10*hourUs), 0, 0), // op3 秩 1：前两轮未评分，第 3 轮评分后由 failGraph 移除并释放槽位
-			fixed(internalOp(1, 20, 1, 0, hourUs), 0, 0),    // op4 秩 0：第 2 轮排出
+			fixed(internalOp(0, 10, 1, 0, 2*hourUs), 0, 0), // op0 秩 0：第 1 轮排出
+			groupMember(0, 11, 2, 0),                       // op1 秩 0：第 3 轮越窗失败
+			fixed(internalOp(0, 12, 4, 0, hourUs), 0, 0),   // op2 秩 1：组外后继，从未就绪/未评分，由 failGraph 经 removeReady 移除
+			groupMember(0, 13, 3, 0),                       // op3 秩 1：前两轮未评分，第 3 轮评分后由 failGraph 移除并释放槽位
+			fixed(internalOp(1, 20, 1, 0, hourUs), 0, 0),   // op4 秩 0：第 2 轮排出
 		}
-		req.SolveOps[0].HasPiece, req.SolveOps[0].PieceIdx = true, 0
-		req.SolveOps[1].HasPiece, req.SolveOps[1].PieceIdx = true, 0
-		req.SolveOps[2].HasPiece, req.SolveOps[2].PieceIdx = true, 0
-		req.SolveOps[3].HasPiece, req.SolveOps[3].PieceIdx = true, 1
-		finalize(&req, map[uint32][]uint32{1: {0}, 2: {1}})
+		finalize(&req, chain(&req))
 		card := cardOf(t, &req)
 		dec := configured(&req)
 		dec.GraphRanks = []uint32{0, 0, 1, 1, 0}

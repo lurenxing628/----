@@ -122,6 +122,11 @@ func allowedSpans(p calendar.Projection) []calendar.Span {
 // occUnion 把区间按起点排序后合并成两两不相接的段（相接也合并）；点窗口里的零长段原样保留，不占时间。
 func occUnion(spans []calendar.Span) []calendar.Span {
 	slices.SortFunc(spans, func(a, b calendar.Span) int { return cmp.Compare(a.StartUs, b.StartUs) })
+	return occUnionOrdered(spans)
+}
+
+// occUnionOrdered 把已按 StartUs 升序排好的区间合并成两两不相接的段（相接也合并）；点窗口里的零长段原样保留，不占时间。
+func occUnionOrdered(spans []calendar.Span) []calendar.Span {
 	var out []calendar.Span
 	for _, s := range spans {
 		if last := len(out) - 1; last >= 0 && s.StartUs <= out[last].EndUs {

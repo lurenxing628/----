@@ -8,19 +8,17 @@ import (
 )
 
 // scanTasks 是模式 1。第一遍按输入顺序数出每条任务与同机停机严格相交（StartUs < te 且 EndUs > ts）的条数，
-// 全表累计超过 MaxIntersections 立即短路、只回 LimitExceeded；计数模式到此只回 OverlappedTaskCount。
-// 明细模式第一遍把条数直接记进与任务一一对应的 TaskOverlaps.HitCount，第二遍只给有命中的机台建并集段与区间树、
-// 只对有命中的任务取并集重叠时长并追加按 RowID 升序的 TaskHits（追加的恰是第一遍数到的那些停机）；
-// 没有命中的任务只记 HitOffset。两种子模式共用同一遍计数，重叠任务数与是否超限的口径天然一致。
+// 全表累计超过 MaxIntersections 立即短路、只回 LimitExceeded，否则把条数直接记进与任务一一对应的 TaskOverlaps.HitCount；
+// 第二遍只给有命中的机台建并集段与区间树、只对有命中的任务取并集重叠时长并追加按 RowID 升序的 TaskHits（追加的恰是第一遍
+// 数到的那些停机）；没有命中的任务只记 HitOffset。
 func scanTasks(req wire.ProjectRequest) wire.ProjectResponse {
 	byMachine := rowsByMachine(req.Downtimes, req.MachineCount)
 	machines := make([]machineHits, len(byMachine))
 	for m, rows := range byMachine {
 		machines[m] = newMachineHits(req.Downtimes, rows)
 	}
-	var resp wire.ProjectResponse
-	if req.NeedHitDetails {
-		resp.TaskOverlaps = make([]wire.TaskDowntimeOverlapRow, len(req.Tasks))
+	resp := wire.ProjectResponse{
+		TaskOverlaps: make([]wire.TaskDowntimeOverlapRow, len(req.Tasks)),
 	}
 	total := 0
 	for i, t := range req.Tasks {
@@ -36,14 +34,8 @@ func scanTasks(req wire.ProjectRequest) wire.ProjectResponse {
 		if total > int(req.MaxIntersections) {
 			return wire.ProjectResponse{LimitExceeded: true}
 		}
-		resp.OverlappedTaskCount++
-		if req.NeedHitDetails {
-			h.hit = true
-			resp.TaskOverlaps[i].HitCount = uint32(k)
-		}
-	}
-	if !req.NeedHitDetails {
-		return resp
+		h.hit = true
+		resp.TaskOverlaps[i].HitCount = uint32(k)
 	}
 	for m, rows := range byMachine {
 		if machines[m].hit {
@@ -68,14 +60,14 @@ func occupiesMachine(t wire.TaskInputRow) bool {
 	return t.HasMachine && t.StartUs != t.EndUs
 }
 
-// machineHits 是一台机的停机检索结构。计数只用两张升序端点表；明细模式再由 index 给有命中的机台补上并集段与区间树。
+// machineHits 是一台机的停机检索结构。第一遍计数只用两张升序端点表；第二遍由 index 给有命中的机台补建并集段与区间树。
 type machineHits struct {
 	starts []int64      // 停机起点升序，与 rows 同序
 	ends   []int64      // 停机终点升序
-	hit    bool         // 明细模式：第一遍有任务与本机停机相交
-	rows   []uint32     // 明细模式：按起点升序的停机下标
-	union  segments     // 明细模式：同机停机的并集段
-	tree   intervalTree // 明细模式：查覆盖某一时刻的停机
+	hit    bool         // 第一遍有任务与本机停机相交
+	rows   []uint32     // 按起点升序的停机下标（有命中时由 index 填入）
+	union  segments     // 同机停机的并集段（有命中时由 index 填入）
+	tree   intervalTree // 查覆盖某一时刻的停机（有命中时由 index 填入）
 }
 
 func newMachineHits(dts []wire.DowntimeInputRow, rows []uint32) machineHits {
@@ -87,7 +79,7 @@ func newMachineHits(dts []wire.DowntimeInputRow, rows []uint32) machineHits {
 	return h
 }
 
-// index 为明细模式补建并集段与区间树；rows 与 newMachineHits 收到的是同一组按起点升序的停机。
+// index 为有命中的机台补建并集段与区间树；rows 与 newMachineHits 收到的是同一组按起点升序的停机。
 func (h *machineHits) index(dts []wire.DowntimeInputRow, rows []uint32) {
 	h.rows = rows
 	h.union = newSegments(mergeOverlapping(dts, rows))

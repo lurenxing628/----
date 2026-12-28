@@ -62,7 +62,6 @@ type Frame struct {
 	bgRows []wire.SolveChangeoverBgRow
 
 	strategyCards bool // 有在用底盘批次
-	pieceGraph    bool // 有活动分件工艺图
 
 	hard boundResult // 硬底固定端点（只有硬底种子时的 boundWindows，card_bounds.go）：硬底卡直接用，A 卡 S4 在它上面核前后顺序
 }
@@ -85,8 +84,7 @@ type Occupancy struct {
 	StartUs, EndUs    int64
 }
 
-// DemandChain 是一条资源需求链：同批同分件（没有分件的同批工序合为一条）的有资源声明（自制、工时非 0）待排工序，按 (Seq, OpIdx)
-// 升序。
+// DemandChain 是一条资源需求链：同批的有资源声明（自制、工时非 0）待排工序，按 (Seq, OpIdx) 升序。
 type DemandChain struct{ Members []uint32 }
 
 // Request 是已准入的请求：下游读标量与非资源字段。
@@ -158,9 +156,6 @@ func (f *Frame) RushBatch(b uint32) bool {
 
 // StrategyCards 是本帧走策略卡：有活跃批次在在用底盘里。
 func (f *Frame) StrategyCards() bool { return f.strategyCards }
-
-// PieceGraph 是本帧有活动分件工艺图：有非待料、跳过的工序带分件，解码强制按工艺图就绪 SGS。
-func (f *Frame) PieceGraph() bool { return f.pieceGraph }
 
 // OutsideResources 是范围外占用 j 的设备与人员（恒在，准入保证）。
 func (f *Frame) OutsideResources(j int) (machine, operator ResourceID) {

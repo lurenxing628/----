@@ -73,7 +73,7 @@ type dueFeature struct {
 func (o *ops) buildGraphReady() graphReady {
 	f := o.graphFeatures()
 	ranks := make([][]uint32, len(profileSpecs))
-	for _, dir := range specOf(o.card.Request().Objective).targets {
+	for _, dir := range wire.ObjectiveSpecOf(o.card.Request().Objective).Targets {
 		for _, p := range o.activePool(dir) {
 			if ranks[p] == nil {
 				ranks[p] = f.profileRanks(profileSpecs[p], o.pending, o.card.OpCount())

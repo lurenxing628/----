@@ -23,18 +23,16 @@ type solver struct {
 	stop    wire.SolveStopReason
 }
 
-// attempt 是一次计入预算与过程的解码：seq 是它在序号轴上的位置（undecoded 占位为 0），dec 与 hasProfile/profile 是来源元数据，
+// attempt 是一次计入预算与过程的解码：seq 是它在序号轴上的位置（无解码卡为 0），dec 是来源决策，
 // dir 是产出它的搜索方向；rejected 时 rejection 是三项结果相关发布复核的拒绝行。
 type attempt struct {
-	seq        uint32
-	dec        decode.Decision
-	hasProfile bool
-	profile    uint16
-	stage      wire.SolveStage
-	dir        wire.SolveObjective
-	out        decode.Outcome
-	rejected   bool
-	rejection  wire.SolveCardRejectionRow
+	seq       uint32
+	dec       decode.Decision
+	stage     wire.SolveStage
+	dir       wire.SolveObjective
+	out       decode.Outcome
+	rejected  bool
+	rejection wire.SolveCardRejectionRow
 }
 
 // Run 是 CMD_SOLVE 的唯一入口：emit 在终帧前按搜索进度同步写出进度帧。有在用底盘批次时出 A/B/C 三张策略卡，否则出业务代表卡。
@@ -59,7 +57,7 @@ func Run(req wire.SolveRequest, emit func(wire.SolveProgress)) (wire.SolveRespon
 func newSolver(frame model.Frame, emit func(wire.SolveProgress)) solver {
 	s := solver{frame: frame, emit: emit}
 	req := s.frame.Request()
-	s.targets = specOf(req.Objective).targets
+	s.targets = wire.ObjectiveSpecOf(req.Objective).Targets
 	s.total = searchBudget(req)
 	return s
 }

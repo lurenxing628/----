@@ -92,25 +92,34 @@ func renderSolve(resp *wire.SolveResponse) string {
 	fmt.Fprintf(&b, "selected=%t:%d budget=%d consumed=%d reused=%d stop=%d firstComplete=%t:%d\n", resp.HasSelectedCard,
 		resp.SelectedCardIdx, resp.ProcBudgetDecodes, resp.ProcConsumedDecodes, resp.ProcReusedDecodes, resp.ProcStopReason,
 		resp.ProcHasFirstComplete, resp.ProcFirstCompleteSeq)
-	results, rejections := resp.SolveResults, resp.SolveCardRejections
+	planResults := make([][]wire.SolveResultRow, len(resp.SolvePlans))
+	results := resp.SolveResults
+	for i, p := range resp.SolvePlans {
+		planResults[i], results = results[:p.ResultCount], results[p.ResultCount:]
+	}
+	rejections := resp.SolveCardRejections
 	hours := func(us int64) string {
 		return fmt.Sprintf("%d:%02d", (us-dayBase)/hourUs, (us-dayBase)%hourUs/minuteUs)
 	}
 	for _, c := range resp.SolveCards {
-		span := fmt.Sprintf("%d:%02d", c.MakespanUs/hourUs, c.MakespanUs%hourUs/minuteUs)
-		fmt.Fprintf(&b, "card role=%d pub=%d seq=%d stage=%d from=%d mode=%d sort=%d rule=%d kind=%d failed=%d overdue=%d tard=%d "+
-			"makespan=%s changeovers=%d done=%d/%d machines=%d operators=%d results=%d failures=%d preExcl=%d\n", c.Role, c.PubStatus,
-			c.FirstFoundSeq, c.OriginStage, c.OriginObjective, c.DispatchMode, c.SortStrategy, c.DispatchRule, c.CompletionKind,
-			c.FailedOps, c.OverdueCount, c.TotalTardinessLo, span, c.ChangeoverCount, c.CompletedBatches,
-			c.CompletedBatches+c.UnscheduledBatches, c.MachineUsedCount, c.OperatorUsedCount, c.ResultCount, c.FailureCount,
-			c.PreExcludedCount)
-		for _, r := range results[:c.ResultCount] {
-			fmt.Fprintf(&b, "  op %d m%d/o%d %s-%s\n", r.OpIdx, r.MachineIdx, r.OperatorIdx, hours(r.StartUs), hours(r.EndUs))
+		if c.HasPlan {
+			p := &resp.SolvePlans[c.PlanIdx]
+			span := fmt.Sprintf("%d:%02d", p.MakespanUs/hourUs, p.MakespanUs%hourUs/minuteUs)
+			fmt.Fprintf(&b, "card role=%d pub=%d plan=%d seq=%d stage=%d from=%d mode=%d sort=%d rule=%d kind=%d scope=%d failed=%d overdue=%d tard=%d "+
+				"makespan=%s changeovers=%d batches=%d machines=%d operators=%d results=%d failures=%d preExcl=%d\n", c.Role, c.PubStatus,
+				c.PlanIdx, p.FirstFoundSeq, p.OriginStage, p.OriginObjective, p.DispatchMode, p.SortStrategy, p.DispatchRule, p.CompletionKind,
+				p.ScopeIdx, p.FailedOps, p.OverdueCount, p.TotalTardinessLo, span, p.ChangeoverCount, resp.ProcScopes[p.ScopeIdx].BatchCount,
+				p.MachineUsedCount, p.OperatorUsedCount, p.ResultCount, p.FailureCount, p.PreExcludedCount)
+			for _, r := range planResults[c.PlanIdx] {
+				fmt.Fprintf(&b, "  op %d m%d/o%d %s-%s\n", r.OpIdx, r.MachineIdx, r.OperatorIdx, hours(r.StartUs), hours(r.EndUs))
+			}
+			continue
 		}
-		results = results[c.ResultCount:]
+		fmt.Fprintf(&b, "card role=%d pub=%d\n", c.Role, c.PubStatus)
 		if c.HasRejection {
-			fmt.Fprintf(&b, "  rejection code=%d op=%d\n", rejections[0].Code, rejections[0].OpIdx)
+			rej := rejections[0]
 			rejections = rejections[1:]
+			fmt.Fprintf(&b, "  rejection code=%d op=%d failures=%d preExcl=%d\n", rej.Code, rej.OpIdx, rej.FailureCount, rej.PreExcludedCount)
 		}
 	}
 	for _, d := range resp.ProcDirections {
@@ -127,7 +136,7 @@ func renderSolve(resp *wire.SolveResponse) string {
 func TestRunGreedyGolden(t *testing.T) {
 	resp, frames := solveRun(t, scenarioRequest(3, 2))
 	want := `selected=true:0 budget=1 consumed=1 reused=0 stop=1 firstComplete=true:1
-card role=0 pub=0 seq=1 stage=1 from=1 mode=2 sort=1 rule=1 kind=1 failed=0 overdue=0 tard=0 makespan=26:00 changeovers=0 done=3/3 machines=3 operators=3 results=6 failures=0 preExcl=0
+card role=0 pub=0 plan=0 seq=1 stage=1 from=1 mode=2 sort=1 rule=1 kind=1 scope=0 failed=0 overdue=0 tard=0 makespan=26:00 changeovers=0 batches=3 machines=3 operators=3 results=6 failures=0 preExcl=0
   op 0 m0/o0 8:00-9:00
   op 1 m1/o1 9:00-13:00
   op 2 m2/o2 8:00-11:00
@@ -185,12 +194,12 @@ func TestFixedTailCapacity(t *testing.T) {
 		if !resp.HasSelectedCard {
 			t.Fatalf("%s 固定链未排通：%s", tc.name, renderSolve(&resp))
 		}
-		c := resp.SolveCards[resp.SelectedCardIdx]
+		p := resp.SolvePlans[resp.SolveCards[resp.SelectedCardIdx].PlanIdx]
 		if tc.algo == wire.SolveAlgoGreedy {
-			if !resp.ProcHasFirstComplete || resp.ProcFirstCompleteSeq != 1 || c.FailedOps != 0 {
+			if !resp.ProcHasFirstComplete || resp.ProcFirstCompleteSeq != 1 || p.FailedOps != 0 {
 				t.Fatalf("%s 贪心首趟应完整：%s", tc.name, renderSolve(&resp))
 			}
-		} else if resp.ProcHasFirstComplete || c.FailedOps == 0 {
+		} else if resp.ProcHasFirstComplete || p.FailedOps == 0 {
 			t.Fatalf("%s 产能不足却排出完整解：%s", tc.name, renderSolve(&resp))
 		}
 	}
@@ -203,7 +212,7 @@ func TestFixedTailLeavesRoomForUrgent(t *testing.T) {
 	}, 2)
 	withResources(&req, [][]uint32{{0}}, 1, [][2]uint32{{0, 0}})
 	resp, _ := solveRun(t, req)
-	if !resp.HasSelectedCard || !resp.ProcHasFirstComplete || resp.SolveCards[resp.SelectedCardIdx].OverdueCount != 0 {
+	if !resp.HasSelectedCard || !resp.ProcHasFirstComplete || resp.SolvePlans[resp.SolveCards[resp.SelectedCardIdx].PlanIdx].OverdueCount != 0 {
 		t.Fatalf("10h 急单应先于 16h 普通工序，两个批次都能按期完成：%s", renderSolve(&resp))
 	}
 }
@@ -282,13 +291,13 @@ func TestImproveProgressAndBudget(t *testing.T) {
 	}
 }
 
-// cardScore 是卡头在方向 obj 上的完整评分分量：未安排工序数在前，其后按宿主 core/models/objective.py OBJECTIVE_SPECS 的指标序（独
-// 立于 specOf 手写）。
-func cardScore(c *wire.SolveCardRow, obj wire.SolveObjective) []num.U128 {
+// planScore 是方案行在方向 obj 上的完整评分分量：未安排工序数在前，其后按宿主 core/models/objective.py OBJECTIVE_SPECS 的指标序（独
+// 立于 wire.ObjectiveSpecOf 手写）。
+func planScore(p *wire.SolvePlanRow, obj wire.SolveObjective) []num.U128 {
 	u := func(v uint64) num.U128 { return num.U128{Lo: v} }
-	overdue, makespan, changeover := u(uint64(c.OverdueCount)), u(uint64(c.MakespanUs)), u(uint64(c.ChangeoverCount))
-	total := num.U128{Hi: c.TotalTardinessHi, Lo: c.TotalTardinessLo}
-	weighted := num.U128{Hi: c.WeightedTardinessHi, Lo: c.WeightedTardinessLo}
+	overdue, makespan, changeover := u(uint64(p.OverdueCount)), u(uint64(p.MakespanUs)), u(uint64(p.ChangeoverCount))
+	total := num.U128{Hi: p.TotalTardinessHi, Lo: p.TotalTardinessLo}
+	weighted := num.U128{Hi: p.WeightedTardinessHi, Lo: p.WeightedTardinessLo}
 	var metrics []num.U128
 	switch obj {
 	case wire.SolveObjMinOverdue:
@@ -300,18 +309,22 @@ func cardScore(c *wire.SolveCardRow, obj wire.SolveObjective) []num.U128 {
 	case wire.SolveObjMinChangeover:
 		metrics = []num.U128{changeover, overdue, total, weighted, makespan}
 	}
-	return append([]num.U128{u(uint64(c.FailedOps))}, metrics...)
+	return append([]num.U128{u(uint64(p.FailedOps))}, metrics...)
 }
 
 // checkPrimaryFinal 核响应 resp 的主方向（第一个方向，主目标 obj）有赢家、恰有一个最终点，最终点的评分范围完整，评分分量逐项等于
-// 赢家卡头的完整评分（cardScore）：分量截断或错位都对不上。
+// 赢家方案的完整评分（planScore）：分量截断或错位都对不上。
 func checkPrimaryFinal(t *testing.T, name string, resp *wire.SolveResponse, obj wire.SolveObjective) {
 	t.Helper()
 	d := resp.ProcDirections[0]
 	if d.Objective != obj || !d.HasWinner {
 		t.Fatalf("%s：主方向行 %+v 应是目标 %d 且有赢家", name, d, obj)
 	}
-	want := cardScore(&resp.SolveCards[d.WinnerCardIdx], obj)
+	winCard := &resp.SolveCards[d.WinnerCardIdx]
+	if !winCard.HasPlan {
+		t.Fatalf("%s：主方向赢家卡 %+v 应带有效方案", name, *winCard)
+	}
+	want := planScore(&resp.SolvePlans[winCard.PlanIdx], obj)
 	scores := resp.ProcPointScores
 	var finals [][]num.U128
 	for _, p := range resp.ProcPoints[:d.PointCount] {
@@ -330,13 +343,13 @@ func checkPrimaryFinal(t *testing.T, name string, resp *wire.SolveResponse, obj 
 		finals = append(finals, vs)
 	}
 	if len(finals) != 1 || !slices.Equal(finals[0], want) {
-		t.Fatalf("%s：主方向最终点评分 %v，应恰有一个且等于赢家卡头的完整评分 %v", name, finals, want)
+		t.Fatalf("%s：主方向最终点评分 %v，应恰有一个且等于赢家方案的完整评分 %v", name, finals, want)
 	}
 }
 
 // TestImproveNotWorseThanConstruction：四个主目标下 improve 的首个过程点与同请求贪心的单次构造逐字段相同（同一配置构造、同一评分与
 // 评分范围）；两边推荐卡都是完整解，improve 推荐卡的主目标首要指标不高于贪心（构造解本身也在 improve 的档案里）；两边主方向的最终点
-// 评分都逐项等于赢家卡头的完整评分。
+// 评分都逐项等于赢家方案的完整评分。
 func TestImproveNotWorseThanConstruction(t *testing.T) {
 	for _, obj := range []wire.SolveObjective{
 		wire.SolveObjMinOverdue, wire.SolveObjMinTardiness, wire.SolveObjMinWeightedTardiness, wire.SolveObjMinChangeover,
@@ -350,12 +363,13 @@ func TestImproveNotWorseThanConstruction(t *testing.T) {
 			t.Fatalf("目标 %d：两边都应有推荐卡与过程点（贪心 %t/%d，improve %t/%d）", obj, greedy.HasSelectedCard,
 				len(greedy.ProcPoints), improve.HasSelectedCard, len(improve.ProcPoints))
 		}
-		g, im := &greedy.SolveCards[greedy.SelectedCardIdx], &improve.SolveCards[improve.SelectedCardIdx]
+		g := &greedy.SolvePlans[greedy.SolveCards[greedy.SelectedCardIdx].PlanIdx]
+		im := &improve.SolvePlans[improve.SolveCards[improve.SelectedCardIdx].PlanIdx]
 		if g.CompletionKind != wire.SolveComplete || im.CompletionKind != wire.SolveComplete {
 			t.Fatalf("目标 %d：样例应排得完（贪心 %d，improve %d）", obj, g.CompletionKind, im.CompletionKind)
 		}
-		if cardScore(g, obj)[1].Less(cardScore(im, obj)[1]) {
-			t.Fatalf("目标 %d：improve 推荐卡 %+v 比贪心 %+v 差", obj, *im, *g)
+		if planScore(g, obj)[1].Less(planScore(im, obj)[1]) {
+			t.Fatalf("目标 %d：improve 推荐方案 %+v 比贪心 %+v 差", obj, *im, *g)
 		}
 		checkPrimaryFinal(t, fmt.Sprintf("目标 %d 贪心", obj), &greedy, obj)
 		checkPrimaryFinal(t, fmt.Sprintf("目标 %d improve", obj), &improve, obj)
@@ -369,7 +383,7 @@ func TestImproveNotWorseThanConstruction(t *testing.T) {
 }
 
 // TestEmptyPlanRejectsWithoutDecoding：全部工序都不在本次范围时是空方案：一次都不解码、不写进度帧，出一张带 EmptyPlan 拒绝行的
-// Rejected 业务代表卡（来源元数据取配置决策），不推荐；预算归 0，停止原因贪心是配置单次构造、improve 是搜索穷尽；三方向都没有赢家。
+// Rejected 业务代表卡且不产出有效方案，不推荐；预算归 0，停止原因贪心是配置单次构造、improve 是搜索穷尽；三方向都没有赢家。
 func TestEmptyPlanRejectsWithoutDecoding(t *testing.T) {
 	for _, c := range []struct {
 		algo wire.SolveAlgoMode
@@ -382,13 +396,12 @@ func TestEmptyPlanRejectsWithoutDecoding(t *testing.T) {
 		}
 		resp, frames := solveRun(t, req)
 		wantCard := wire.SolveCardRow{
-			Role: wire.SolveCardBusinessRepresentative, PubStatus: wire.SolvePubRejected, OriginStage: wire.SolveStageConstruct,
-			OriginObjective: wire.SolveObjMinOverdue, DispatchMode: wire.SolveDispatchSgs, SortStrategy: wire.SolveSortDue,
-			DispatchRule: wire.SolveRuleSlack, CompletionKind: wire.SolvePartialUnknown, HasRejection: true,
+			Role: wire.SolveCardBusinessRepresentative, PubStatus: wire.SolvePubRejected, HasRejection: true,
 		}
 		switch {
 		case len(frames) != 0 || resp.HasSelectedCard || resp.ProcBudgetDecodes != 0 || resp.ProcConsumedDecodes != 0 ||
-			resp.ProcStopReason != c.stop || resp.ProcHasFirstComplete || len(resp.ProcDirections) != dirCount:
+			resp.ProcStopReason != c.stop || resp.ProcHasFirstComplete || len(resp.ProcDirections) != dirCount ||
+			len(resp.SolvePlans) != 0:
 			t.Fatalf("算法 %d：空方案标量 %+v，进度帧 %+v", c.algo, resp, frames)
 		case !slices.Equal(resp.SolveCards, []wire.SolveCardRow{wantCard}) ||
 			!slices.Equal(resp.SolveCardRejections, []wire.SolveCardRejectionRow{{Code: wire.SolveRejectEmptyPlan}}):

@@ -15,13 +15,12 @@ import (
 // 求解全链路的合法域模糊测试：种子选一个样例车间底座，再在协议值域内随机化求解配置与批次属性，经真实准入、卡派生、搜索与发布复核
 // 跑 Run，核结果与 GOMAXPROCS 无关、预算账自洽、出卡结构成立、每张有效卡的最终安排可执行。
 
-// searchFuzzBases 是模糊测试的车间底座，种子按 seed mod len 选取：线性、外协与合并外协组、分件工艺图、种子与停机与范围外实占、不可
+// searchFuzzBases 是模糊测试的车间底座，种子按 seed mod len 选取：线性、外协与合并外协组、种子与停机与范围外实占、不可
 // 移动的种子批次、两机车间（被拒、不完整与完整解码并存），以及有底盘的随机铺开、黄金样例与受挤老批次（含不自动派工）。底座经
 // hostShaped 归一到宿主编帧口径后，带钉死种子的底座也是有底盘请求。
 var searchFuzzBases = []func(rng *rand.Rand) wire.SolveRequest{
 	func(rng *rand.Rand) wire.SolveRequest { return scenarioRequest(1+rng.IntN(5), 1+rng.IntN(3)) },
 	func(*rand.Rand) wire.SolveRequest { return fxFlowShop() },
-	func(*rand.Rand) wire.SolveRequest { return fxPieceShop() },
 	func(*rand.Rand) wire.SolveRequest { return fxCapShop() },
 	func(*rand.Rand) wire.SolveRequest { return fxMixedFlowShop() },
 	func(rng *rand.Rand) wire.SolveRequest {
@@ -180,13 +179,12 @@ func searchFuzzRequest(seed uint64) wire.SolveRequest {
 
 // hostShaped 把底座归一到宿主编帧口径（solve_wire.encode_solve_request）：窗口止点是整日零点；硬底自制种子的工时为 0；没有暂停
 // 放行的零工时待排自制工序是点事件候选；钉死种子出自上一版在用底盘，所在批次是在用底盘批次；在用底盘批次带底盘版本完工，即它的
-// 底盘候选与种子里最晚的完工（底座不含延后行）；分件身份是 (批次, 分件)，按它升序重新编号，批间不共享分件下标。
+// 底盘候选与种子里最晚的完工（底座不含延后行）。
 func hostShaped(req *wire.SolveRequest) {
 	if rest := req.WindowEndExclUs % dayUs; rest != 0 {
 		req.WindowEndExclUs += dayUs - rest
 	}
 	ops := req.SolveOps
-	var pieces [][2]uint32
 	for i := range ops {
 		op := &ops[i]
 		if op.Role == wire.SolveOpHardSeed && !op.External {
@@ -194,18 +192,6 @@ func hostShaped(req *wire.SolveRequest) {
 		}
 		if op.Role == wire.SolveOpPending && !op.External && !op.HasExecRelease && op.WorkUs == 0 {
 			op.PointEligible = true
-		}
-		if op.HasPiece {
-			pieces = append(pieces, [2]uint32{op.BatchIdx, op.PieceIdx})
-		}
-	}
-	byPiece := func(a, b [2]uint32) int { return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1])) }
-	slices.SortFunc(pieces, byPiece)
-	pieces = slices.Compact(pieces)
-	for i := range ops {
-		if op := &ops[i]; op.HasPiece {
-			k, _ := slices.BinarySearchFunc(pieces, [2]uint32{op.BatchIdx, op.PieceIdx}, byPiece)
-			op.PieceIdx = uint32(k)
 		}
 	}
 	finish := make([]int64, len(req.SolveBatches))
@@ -228,22 +214,23 @@ func hostShaped(req *wire.SolveRequest) {
 	}
 }
 
-// searchFuzzCoverage 是一次核对命中的形态与核对量，种子语料须让每一项都非零、且有部分失败的有效卡；completeCards 是没有失败的
-// 有效卡数，arrangedOps 是有效卡上有安排的活动工序数。
+// searchFuzzCoverage 是一次核对命中的形态与核对量，种子语料须让每一项都非零、且有部分失败的有效方案；completePlans 是没有失败的
+// 有效方案数，arrangedOps 是有效方案上有安排的活动工序数。
 type searchFuzzCoverage struct {
-	chassis, representative, piece, linear, greedy, improve, validCards, completeCards, arrangedOps, busyIntervals int
-	multiCapParallel, ownMultiCapParallel, ownContParallel, seedSegs, outsideSpans, ownSingleExternal, ownExtGroup int
+	chassis, representative, graphMode, linear, greedy, improve, validPlans, completePlans, dedupedPlans, arrangedOps, busyIntervals int
+	multiCapParallel, ownMultiCapParallel, ownContParallel, seedSegs, outsideSpans, ownSingleExternal, ownExtGroup                   int
 }
 
 func (c *searchFuzzCoverage) add(o searchFuzzCoverage) {
 	c.chassis += o.chassis
 	c.representative += o.representative
-	c.piece += o.piece
+	c.graphMode += o.graphMode
 	c.linear += o.linear
 	c.greedy += o.greedy
 	c.improve += o.improve
-	c.validCards += o.validCards
-	c.completeCards += o.completeCards
+	c.validPlans += o.validPlans
+	c.completePlans += o.completePlans
+	c.dedupedPlans += o.dedupedPlans
 	c.arrangedOps += o.arrangedOps
 	c.busyIntervals += o.busyIntervals
 	c.multiCapParallel += o.multiCapParallel
@@ -257,8 +244,9 @@ func (c *searchFuzzCoverage) add(o searchFuzzCoverage) {
 
 // checkSearchSeed 对种子生成的请求跑完整求解并核：① 准入放行；② GOMAXPROCS = 1 与 4 的结果体与进度帧逐字节相同；③ 实耗不超过预算，
 // 三个方向的已用之和等于实耗、配额之和等于预算；④ 至少出一张卡；有底盘时出卡满足 checkChassisInvariants，无底盘时全是业务代表卡，
-// 有有效卡时必有推荐且推荐卡有效；被拒卡零底盘（rejectedBare）；⑤ 结果行与保留底盘按各卡的计数逐卡取完、没有剩余；每张有效卡的最终
-// 安排满足 checkCardArrangement，且有安排的活动工序数加卡上失败工序数等于活动工序总数。
+// 有有效卡时必有推荐且推荐卡有效；被拒卡零方案（rejectedBare）；⑤ SolvePlans 按唯一解码去重且每条方案的 ScopeIdx 与 ProcScopes
+// 一致，复用卡与来源卡共享同一 PlanIdx；流表先按 SolvePlans 序铺满、再按 SolveCardRejections 序铺满且零剩余；每条有效方案的最终
+// 安排满足 checkCardArrangement，且有安排的活动工序数加方案失败工序数等于活动工序总数。
 func checkSearchSeed(t testing.TB, seed uint64) searchFuzzCoverage {
 	t.Helper()
 	req := searchFuzzRequest(seed)
@@ -272,8 +260,8 @@ func checkSearchSeed(t testing.TB, seed uint64) searchFuzzCoverage {
 	} else {
 		cov.representative = 1
 	}
-	if frame.PieceGraph() {
-		cov.piece = 1
+	if req.GraphSearchEnabled {
+		cov.graphMode = 1
 	} else {
 		cov.linear = 1
 	}
@@ -335,25 +323,51 @@ func checkSearchSeed(t testing.TB, seed uint64) searchFuzzCoverage {
 			activeOps++
 		}
 	}
+	scopeOps := make([][]uint32, len(resp.ProcScopes))
+	rawScopeOps := resp.ProcScopeOps
+	for i, sc := range resp.ProcScopes {
+		if int(sc.OpCount) > len(rawScopeOps) {
+			t.Fatalf("种子 %d：ProcScopes[%d] 工序计数越界", seed, i)
+		}
+		ops := make([]uint32, sc.OpCount)
+		for j, r := range rawScopeOps[:sc.OpCount] {
+			ops[j] = r.OpIdx
+		}
+		scopeOps[i], rawScopeOps = ops, rawScopeOps[sc.OpCount:]
+	}
+	if len(rawScopeOps) != 0 {
+		t.Fatalf("种子 %d：ProcScopeOps 未耗尽，剩 %d 条", seed, len(rawScopeOps))
+	}
+
 	results, fills := resp.SolveResults, resp.SolveCardFills
-	for k := range resp.SolveCards {
-		c := &resp.SolveCards[k]
-		own, kept := results[:c.ResultCount], fills[:c.FillCount]
-		results, fills = results[c.ResultCount:], fills[c.FillCount:]
-		if c.PubStatus == wire.SolvePubRejected {
-			if !rejectedBare(c) {
-				t.Fatalf("种子 %d：被拒卡 %d 带了底盘 %d、急单 %d、结果 %d 或资源事实 %+v", seed, k, c.FillCount, c.RushCount,
-					c.ResultCount, factsOf(c))
-			}
-			continue
+	failures, preExcl := resp.SolveFailures, resp.SolveCardPreExclusions
+	rush, rejections := resp.SolveCardRushBatches, resp.SolveCardRejections
+	seenSeq := make([]uint32, 0, len(resp.SolvePlans))
+	planRefs := make([]int, len(resp.SolvePlans))
+	for pIdx := range resp.SolvePlans {
+		p := &resp.SolvePlans[pIdx]
+		if p.FirstFoundSeq == 0 || slices.Contains(seenSeq, p.FirstFoundSeq) {
+			t.Fatalf("种子 %d：方案 %d 首次发现序号 %d 非法或重复", seed, pIdx, p.FirstFoundSeq)
 		}
+		seenSeq = append(seenSeq, p.FirstFoundSeq)
+		if int(p.ScopeIdx) >= len(resp.ProcScopes) {
+			t.Fatalf("种子 %d：方案 %d ScopeIdx=%d 越界 ProcScopes(%d)", seed, pIdx, p.ScopeIdx, len(resp.ProcScopes))
+		}
+		own, kept := results[:p.ResultCount], fills[:p.FillCount]
+		results, fills = results[p.ResultCount:], fills[p.FillCount:]
+		failures, preExcl = failures[p.FailureCount:], preExcl[p.PreExcludedCount:]
 		arr := checkCardArrangement(t, &req, kept, own)
-		if arr.arrangedOps+int(c.FailedOps) != activeOps {
-			t.Fatalf("种子 %d：有效卡 %d 安排了 %d 道活动工序、失败 %d 道，活动工序共 %d 道", seed, k, arr.arrangedOps, c.FailedOps, activeOps)
+		if arr.arrangedOps+int(p.FailedOps) != activeOps {
+			t.Fatalf("种子 %d：有效方案 %d 安排了 %d 道活动工序、失败 %d 道，活动工序共 %d 道", seed, pIdx, arr.arrangedOps, p.FailedOps, activeOps)
 		}
-		cov.validCards++
-		if c.FailedOps == 0 {
-			cov.completeCards++
+		sc := resp.ProcScopes[p.ScopeIdx]
+		if sc.ObjectiveScope != p.CompletionKind || !slices.Equal(scopeOps[p.ScopeIdx], arr.ops) {
+			t.Fatalf("种子 %d：方案 %d 的 ProcScopes[%d]（kind=%d ops=%v）与安排（kind=%d ops=%v）不一致",
+				seed, pIdx, p.ScopeIdx, sc.ObjectiveScope, scopeOps[p.ScopeIdx], p.CompletionKind, arr.ops)
+		}
+		cov.validPlans++
+		if p.FailedOps == 0 {
+			cov.completePlans++
 		}
 		cov.arrangedOps += arr.arrangedOps
 		cov.busyIntervals += arr.busyIntervals
@@ -365,8 +379,42 @@ func checkSearchSeed(t testing.TB, seed uint64) searchFuzzCoverage {
 		cov.ownSingleExternal += arr.ownSingleExternal
 		cov.ownExtGroup += arr.ownExtGroup
 	}
-	if len(results) != 0 || len(fills) != 0 {
-		t.Fatalf("种子 %d：按各卡计数取完后还剩结果行 %d 条、保留底盘 %d 条", seed, len(results), len(fills))
+	validCards := 0
+	for k := range resp.SolveCards {
+		c := &resp.SolveCards[k]
+		rush = rush[c.RushCount:]
+		if c.PubStatus == wire.SolvePubRejected {
+			if !rejectedBare(c) {
+				t.Fatalf("种子 %d：被拒卡 %d 违反零方案契约：%+v", seed, k, *c)
+			}
+			if c.HasRejection {
+				rej := rejections[0]
+				rejections = rejections[1:]
+				failures, preExcl = failures[rej.FailureCount:], preExcl[rej.PreExcludedCount:]
+			}
+			continue
+		}
+		validCards++
+		if !c.HasPlan || c.HasRejection || int(c.PlanIdx) >= len(resp.SolvePlans) {
+			t.Fatalf("种子 %d：有效卡 %d 方案引用非法：%+v", seed, k, *c)
+		}
+		planRefs[c.PlanIdx]++
+		if c.HasReusedFrom {
+			src := &resp.SolveCards[c.ReusedFrom-1]
+			if !src.HasPlan || src.PlanIdx != c.PlanIdx {
+				t.Fatalf("种子 %d：复用卡 %d 未与来源卡共享 PlanIdx（src=%+v dst=%+v）", seed, k, *src, *c)
+			}
+		}
+	}
+	if len(resp.SolvePlans) < validCards {
+		cov.dedupedPlans++
+	}
+	if slices.Contains(planRefs, 0) {
+		t.Fatalf("种子 %d：存在未被有效卡引用的孤立方案：%v", seed, planRefs)
+	}
+	if len(results) != 0 || len(fills) != 0 || len(failures) != 0 || len(preExcl) != 0 || len(rush) != 0 || len(rejections) != 0 {
+		t.Fatalf("种子 %d：流表未耗尽：results=%d fills=%d failures=%d preExcl=%d rush=%d rejections=%d",
+			seed, len(results), len(fills), len(failures), len(preExcl), len(rush), len(rejections))
 	}
 	return cov
 }
@@ -387,6 +435,7 @@ type resSpan struct {
 
 type cardArrangementStats struct {
 	arrangedOps         int
+	ops                 []uint32
 	busyIntervals       int
 	multiCapParallel    int
 	ownMultiCapParallel int
@@ -606,6 +655,7 @@ func checkCardArrangement(t testing.TB, req *wire.SolveRequest, kept []wire.Solv
 		}
 		if op.Role != wire.SolveOpInactive {
 			stats.arrangedOps++
+			stats.ops = append(stats.ops, uint32(i))
 		}
 		for _, p := range preds {
 			pred := &req.SolveOps[p.PredOpIdx]
@@ -638,16 +688,16 @@ var searchFuzzSeeds = func() []uint64 {
 	return seeds
 }()
 
-// TestSearchFuzzSeedsCoverEveryShape：模糊测试的种子语料覆盖有底盘与无底盘、分件与线性、贪心与 improve、一人多机并行（含新排结果真实参与及与续占尾段同人异机并行）、
-// 种子分段与范围外实占，且确有有效卡、没有失败与部分失败的有效卡、有安排的工序与参与资源核对的正长区间。
+// TestSearchFuzzSeedsCoverEveryShape：模糊测试的种子语料覆盖有底盘与无底盘、普通图搜索与线性、贪心与 improve、方案去重、一人多机并行（含新排结果真实参与及与续占尾段同人异机并行）、
+// 种子分段与范围外实占，且确有有效方案、没有失败与部分失败的有效方案、有安排的工序与参与资源核对的正长区间。
 func TestSearchFuzzSeedsCoverEveryShape(t *testing.T) {
 	var cov searchFuzzCoverage
 	for _, seed := range searchFuzzSeeds {
 		cov.add(checkSearchSeed(t, seed))
 	}
 	t.Logf("覆盖 %+v", cov)
-	if cov.chassis == 0 || cov.representative == 0 || cov.piece == 0 || cov.linear == 0 || cov.greedy == 0 || cov.improve == 0 ||
-		cov.validCards == 0 || cov.completeCards == 0 || cov.completeCards == cov.validCards || cov.arrangedOps == 0 ||
+	if cov.chassis == 0 || cov.representative == 0 || cov.graphMode == 0 || cov.linear == 0 || cov.greedy == 0 || cov.improve == 0 ||
+		cov.validPlans == 0 || cov.completePlans == 0 || cov.completePlans == cov.validPlans || cov.dedupedPlans == 0 || cov.arrangedOps == 0 ||
 		cov.busyIntervals == 0 || cov.multiCapParallel == 0 || cov.ownMultiCapParallel == 0 || cov.ownContParallel == 0 ||
 		cov.seedSegs == 0 || cov.outsideSpans == 0 || cov.ownSingleExternal == 0 || cov.ownExtGroup == 0 {
 		t.Fatalf("种子语料覆盖不全：%+v", cov)

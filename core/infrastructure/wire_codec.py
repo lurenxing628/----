@@ -9,7 +9,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Iterable, Iterator, List, NamedTuple, Sequence, Tuple
 
-WIRE_SCHEMA_HASH = 0x87bc9fc3c07da84a
+WIRE_SCHEMA_HASH = 0x6532f01b6335c6bf
 REQUEST_HEADER_SIZE = 20
 RESPONSE_HEADER_SIZE = 24
 MAX_WIRE_BODY_BYTES = 67108864
@@ -387,6 +387,12 @@ SOLVE_OBJ_MIN_TARDINESS = 2
 SOLVE_OBJ_MIN_WEIGHTED_TARDINESS = 3
 SOLVE_OBJ_MIN_CHANGEOVER = 4
 
+SOLVE_METRIC_OVERDUE = 0
+SOLVE_METRIC_TOTAL_TARDINESS = 1
+SOLVE_METRIC_WEIGHTED_TARDINESS = 2
+SOLVE_METRIC_MAKESPAN = 3
+SOLVE_METRIC_CHANGEOVER = 4
+
 SOLVE_OP_INACTIVE = 0
 SOLVE_OP_PENDING = 1
 SOLVE_OP_HARD_SEED = 2
@@ -517,9 +523,9 @@ _SOLVE_RESPONSE_HEAD_0 = struct.Struct("<?IIIIB?I")
 _SOLVE_PROGRESS_HEAD_0 = struct.Struct("<IIB3x")
 _EVAL_REQUEST_HEAD_0 = struct.Struct("<BIIiiII?II?")
 _EVAL_RESPONSE_HEAD_0 = struct.Struct("<???BI")
-_PROJECT_REQUEST_HEAD_0 = struct.Struct("<HB?IIIqq")
+_PROJECT_REQUEST_HEAD_0 = struct.Struct("<HBIIIqq")
 _PROJECT_REQUEST_HEAD_6 = struct.Struct("<???iiII?Iq")
-_PROJECT_RESPONSE_HEAD_0 = struct.Struct("<?I")
+_PROJECT_RESPONSE_HEAD_0 = struct.Struct("<?")
 _ADMISSION_REJECTION_HEAD_0 = struct.Struct("<B3xI")
 _COMMAND_OBSERVATION_HEAD_0 = struct.Struct("<q")
 _CAL_PERIOD_SET_ROW = struct.Struct("<I")
@@ -558,7 +564,7 @@ _PF_PAUSED_WARNING_ROW = struct.Struct("<IqIq")
 _PF_HARD_REASON_ROW = struct.Struct("<IB")
 _SOLVE_AUTHORIZATION_ROW = struct.Struct("<II?B")
 _SOLVE_BATCH_ROW = struct.Struct("<B?i?qq??q")
-_SOLVE_OP_ROW = struct.Struct("<IqqIIB???I?I?I?I?Iq?i?q?qI")
+_SOLVE_OP_ROW = struct.Struct("<IqqIIB???I?I?I?Iq?i?q?qI")
 _SOLVE_PRED_ROW = struct.Struct("<I")
 _SOLVE_EXT_GROUP_ROW = struct.Struct("<q")
 _SOLVE_SEED_ROW = struct.Struct("<IB?I?IqqI")
@@ -568,14 +574,14 @@ _SOLVE_UNPROVEN_ROW = struct.Struct("<?I")
 _SOLVE_OUTSIDE_ROW = struct.Struct("<qII?Iqq")
 _SOLVE_CHANGEOVER_BG_ROW = struct.Struct("<I?Iqqq")
 _SOLVE_FILL_ISSUE_ROW = struct.Struct("<IB?Iqq")
-_SOLVE_CARD_ROW = struct.Struct("<BB?BB?IBBBBBII?HBIIQQQQqIIIqIIIqqqIIIII?")
+_SOLVE_PLAN_ROW = struct.Struct("<IBBBBBIIBIIIQQQQqIqIIIqqqIIII")
+_SOLVE_CARD_ROW = struct.Struct("<BB?I?BBI?")
 _SOLVE_CARD_FILL_ROW = struct.Struct("<I")
 _SOLVE_CARD_RUSH_BATCH_ROW = struct.Struct("<I?")
 _SOLVE_RESULT_ROW = struct.Struct("<I?I?Iqq")
-_SOLVE_FAILURE_ROW = struct.Struct("<IB?q?II")
-_SOLVE_FAILURE_CONFLICT_ROW = struct.Struct("<I")
+_SOLVE_FAILURE_ROW = struct.Struct("<IB?q?I")
 _SOLVE_CARD_PRE_EXCLUSION_ROW = struct.Struct("<IB?q?q?I")
-_SOLVE_CARD_REJECTION_ROW = struct.Struct("<BIIqB")
+_SOLVE_CARD_REJECTION_ROW = struct.Struct("<BIIqBII")
 _PROC_DIRECTION_ROW = struct.Struct("<BBII?II?IBIII")
 _PROC_STAGE_ROW = struct.Struct("<BIIII")
 _PROC_SCOPE_ROW = struct.Struct("<B??II")
@@ -974,8 +980,6 @@ class SolveOpRow(NamedTuple):
     work_type_idx: int
     has_ext_group: bool
     ext_group_idx: int
-    has_piece: bool
-    piece_idx: int
     has_machine: bool
     machine_idx: int
     has_operator: bool
@@ -1060,13 +1064,7 @@ class SolveFillIssueRow(NamedTuple):
     until_us: int
 
 
-class SolveCardRow(NamedTuple):
-    role: int
-    pub_status: int
-    has_reused_from: bool
-    reused_from: int
-    cut_status: int
-    relaxed: bool
+class SolvePlanRow(NamedTuple):
     first_found_seq: int
     origin_stage: int
     origin_objective: int
@@ -1075,9 +1073,8 @@ class SolveCardRow(NamedTuple):
     dispatch_rule: int
     atc_k_num: int
     atc_k_den: int
-    has_profile: bool
-    profile_idx: int
     completion_kind: int
+    scope_idx: int
     failed_ops: int
     overdue_count: int
     total_tardiness_hi: int
@@ -1086,8 +1083,6 @@ class SolveCardRow(NamedTuple):
     weighted_tardiness_lo: int
     makespan_us: int
     changeover_count: int
-    completed_batches: int
-    unscheduled_batches: int
     makespan_internal_us: int
     machine_used_count: int
     operator_used_count: int
@@ -1096,10 +1091,20 @@ class SolveCardRow(NamedTuple):
     operator_busy_us_total: int
     operator_effective_busy_us_total: int
     fill_count: int
-    rush_count: int
     result_count: int
     failure_count: int
     pre_excluded_count: int
+
+
+class SolveCardRow(NamedTuple):
+    role: int
+    pub_status: int
+    has_plan: bool
+    plan_idx: int
+    has_reused_from: bool
+    reused_from: int
+    cut_status: int
+    rush_count: int
     has_rejection: bool
 
 
@@ -1129,11 +1134,6 @@ class SolveFailureRow(NamedTuple):
     estimated_end_us: int
     has_source_op: bool
     source_op_idx: int
-    conflict_count: int
-
-
-class SolveFailureConflictRow(NamedTuple):
-    fixed_op_idx: int
 
 
 class SolveCardPreExclusionRow(NamedTuple):
@@ -1153,6 +1153,8 @@ class SolveCardRejectionRow(NamedTuple):
     succ_op_idx: int
     succ_start_us: int
     succ_basis: int
+    failure_count: int
+    pre_excluded_count: int
 
 
 class ProcDirectionRow(NamedTuple):
@@ -2013,12 +2015,12 @@ class SolveResponse(NamedTuple):
     proc_first_complete_seq: int
     held_issues: List[HeldIssueRow]
     solve_fill_issues: List[SolveFillIssueRow]
+    solve_plans: List[SolvePlanRow]
     solve_cards: List[SolveCardRow]
     solve_card_fills: List[SolveCardFillRow]
     solve_card_rush_batches: List[SolveCardRushBatchRow]
     solve_results: List[SolveResultRow]
     solve_failures: List[SolveFailureRow]
-    solve_failure_conflicts: List[SolveFailureConflictRow]
     solve_card_pre_exclusions: List[SolveCardPreExclusionRow]
     solve_card_rejections: List[SolveCardRejectionRow]
     proc_directions: List[ProcDirectionRow]
@@ -2097,7 +2099,6 @@ class EvalResponse(NamedTuple):
 class ProjectRequest(NamedTuple):
     output_mask: int = 0
     mode: int = 0
-    need_hit_details: bool = False
     max_intersections: int = 0
     machine_count: int = 0
     operator_count: int = 0
@@ -2162,7 +2163,6 @@ class ProjectRequest(NamedTuple):
 
 class ProjectResponse(NamedTuple):
     limit_exceeded: bool
-    overlapped_task_count: int
     machine_impacts: List[MachineDowntimeImpactRow]
     task_overlaps: List[TaskDowntimeOverlapRow]
     task_hits: List[TaskDowntimeHitRow]
@@ -2403,23 +2403,23 @@ def decode_solve_response(buf: bytes) -> SolveResponse:
     _check_enum((row.pred_basis for row in held_issues), PF_FINISH_COMPLETED, PF_FINISH_HOLD_WINDOW)
     solve_fill_issues = [SolveFillIssueRow._make(values) for values in reader.rows(_SOLVE_FILL_ISSUE_ROW)]
     _check_enum((row.code for row in solve_fill_issues), SOLVE_FILL_EXECUTION_OVERLAP, SOLVE_FILL_CAPACITY_EXCEEDED)
+    solve_plans = [SolvePlanRow._make(values) for values in reader.rows(_SOLVE_PLAN_ROW)]
+    _check_enum((row.origin_stage for row in solve_plans), SOLVE_STAGE_CONSTRUCT, SOLVE_STAGE_ITERATED_GREEDY)
+    _check_enum((row.origin_objective for row in solve_plans), SOLVE_OBJ_MIN_OVERDUE, SOLVE_OBJ_MIN_CHANGEOVER)
+    _check_enum((row.dispatch_mode for row in solve_plans), SOLVE_DISPATCH_BATCH_ORDER, SOLVE_DISPATCH_SGS)
+    _check_enum((row.sort_strategy for row in solve_plans), SOLVE_SORT_PRIORITY, SOLVE_SORT_FIFO)
+    _check_enum((row.dispatch_rule for row in solve_plans), SOLVE_RULE_SLACK, SOLVE_RULE_ATC)
+    _check_enum((row.completion_kind for row in solve_plans), SOLVE_COMPLETE, SOLVE_PARTIAL_UNKNOWN)
     solve_cards = [SolveCardRow._make(values) for values in reader.rows(_SOLVE_CARD_ROW)]
     _check_enum((row.role for row in solve_cards), SOLVE_CARD_BUSINESS_REPRESENTATIVE, SOLVE_CARD_GLOBAL_REOPTIMIZE)
     _check_enum((row.pub_status for row in solve_cards), SOLVE_PUB_VALID, SOLVE_PUB_REJECTED)
     _check_enum((row.reused_from for row in solve_cards), SOLVE_CARD_BUSINESS_REPRESENTATIVE, SOLVE_CARD_GLOBAL_REOPTIMIZE)
     _check_enum((row.cut_status for row in solve_cards), SOLVE_CUT_NONE, SOLVE_CUT_LATEST_FEASIBLE)
-    _check_enum((row.origin_stage for row in solve_cards), SOLVE_STAGE_CONSTRUCT, SOLVE_STAGE_ITERATED_GREEDY)
-    _check_enum((row.origin_objective for row in solve_cards), SOLVE_OBJ_MIN_OVERDUE, SOLVE_OBJ_MIN_CHANGEOVER)
-    _check_enum((row.dispatch_mode for row in solve_cards), SOLVE_DISPATCH_BATCH_ORDER, SOLVE_DISPATCH_SGS)
-    _check_enum((row.sort_strategy for row in solve_cards), SOLVE_SORT_PRIORITY, SOLVE_SORT_FIFO)
-    _check_enum((row.dispatch_rule for row in solve_cards), SOLVE_RULE_SLACK, SOLVE_RULE_ATC)
-    _check_enum((row.completion_kind for row in solve_cards), SOLVE_COMPLETE, SOLVE_PARTIAL_UNKNOWN)
     solve_card_fills = [SolveCardFillRow._make(values) for values in reader.rows(_SOLVE_CARD_FILL_ROW)]
     solve_card_rush_batches = [SolveCardRushBatchRow._make(values) for values in reader.rows(_SOLVE_CARD_RUSH_BATCH_ROW)]
     solve_results = [SolveResultRow._make(values) for values in reader.rows(_SOLVE_RESULT_ROW)]
     solve_failures = [SolveFailureRow._make(values) for values in reader.rows(_SOLVE_FAILURE_ROW)]
     _check_enum((row.code for row in solve_failures), SOLVE_FAIL_SCHEDULE_WINDOW_EXCEEDED, SOLVE_FAIL_GRAPH_FIXED_SUCCESSOR_ORDER_CONFLICT)
-    solve_failure_conflicts = [SolveFailureConflictRow._make(values) for values in reader.rows(_SOLVE_FAILURE_CONFLICT_ROW)]
     solve_card_pre_exclusions = [SolveCardPreExclusionRow._make(values) for values in reader.rows(_SOLVE_CARD_PRE_EXCLUSION_ROW)]
     _check_enum((row.code for row in solve_card_pre_exclusions), SOLVE_PRE_EXCLUDE_CALENDAR_NO_WORKING_TIME, SOLVE_PRE_EXCLUDE_PREDECESSOR_EXCLUDED)
     solve_card_rejections = [SolveCardRejectionRow._make(values) for values in reader.rows(_SOLVE_CARD_REJECTION_ROW)]
@@ -2440,7 +2440,7 @@ def decode_solve_response(buf: bytes) -> SolveResponse:
     _check_enum((row.origin_objective for row in proc_points), SOLVE_OBJ_MIN_OVERDUE, SOLVE_OBJ_MIN_CHANGEOVER)
     proc_point_scores = [ProcPointScoreRow._make(values) for values in reader.rows(_PROC_POINT_SCORE_ROW)]
     reader.finish()
-    return SolveResponse(has_selected_card, selected_card_idx, proc_budget_decodes, proc_consumed_decodes, proc_reused_decodes, proc_stop_reason, proc_has_first_complete, proc_first_complete_seq, held_issues, solve_fill_issues, solve_cards, solve_card_fills, solve_card_rush_batches, solve_results, solve_failures, solve_failure_conflicts, solve_card_pre_exclusions, solve_card_rejections, proc_directions, proc_stages, proc_scopes, proc_scope_ops, proc_scope_batches, proc_points, proc_point_scores)
+    return SolveResponse(has_selected_card, selected_card_idx, proc_budget_decodes, proc_consumed_decodes, proc_reused_decodes, proc_stop_reason, proc_has_first_complete, proc_first_complete_seq, held_issues, solve_fill_issues, solve_plans, solve_cards, solve_card_fills, solve_card_rush_batches, solve_results, solve_failures, solve_card_pre_exclusions, solve_card_rejections, proc_directions, proc_stages, proc_scopes, proc_scope_ops, proc_scope_batches, proc_points, proc_point_scores)
 
 
 def decode_solve_progress(buf: bytes) -> SolveProgress:
@@ -2534,7 +2534,7 @@ def decode_eval_response(buf: bytes) -> EvalResponse:
 
 
 def encode_project_request(message: ProjectRequest) -> bytes:
-    parts = [_PROJECT_REQUEST_HEAD_0.pack(message.output_mask, message.mode, message.need_hit_details, message.max_intersections, message.machine_count, message.operator_count, message.window_start_us, message.window_end_excl_us)]
+    parts = [_PROJECT_REQUEST_HEAD_0.pack(message.output_mask, message.mode, message.max_intersections, message.machine_count, message.operator_count, message.window_start_us, message.window_end_excl_us)]
     parts.append(_LIST_COUNT.pack(len(message.downtimes)))
     parts.extend(_DOWNTIME_INPUT_ROW.pack(*row) for row in message.downtimes)
     parts.append(_LIST_COUNT.pack(len(message.tasks)))
@@ -2631,7 +2631,7 @@ def encode_project_request(message: ProjectRequest) -> bytes:
 
 def decode_project_response(buf: bytes) -> ProjectResponse:
     reader = _Reader(buf)
-    limit_exceeded, overlapped_task_count = reader.fixed(_PROJECT_RESPONSE_HEAD_0)
+    (limit_exceeded,) = reader.fixed(_PROJECT_RESPONSE_HEAD_0)
     machine_impacts = [MachineDowntimeImpactRow._make(values) for values in reader.rows(_MACHINE_DOWNTIME_IMPACT_ROW)]
     task_overlaps = [TaskDowntimeOverlapRow._make(values) for values in reader.rows(_TASK_DOWNTIME_OVERLAP_ROW)]
     task_hits = [TaskDowntimeHitRow._make(values) for values in reader.rows(_TASK_DOWNTIME_HIT_ROW)]
@@ -2689,7 +2689,7 @@ def decode_project_response(buf: bytes) -> ProjectResponse:
     _check_enum((row.kind for row in delay_focuses), DELAY_FOCUS_FINISH, DELAY_FOCUS_INTEGRITY)
     delay_focus_members = [DelayFocusMemberRow._make(values) for values in reader.rows(_DELAY_FOCUS_MEMBER_ROW)]
     reader.finish()
-    return ProjectResponse(limit_exceeded, overlapped_task_count, machine_impacts, task_overlaps, task_hits, gantt_critical_tasks, gantt_critical_edges, cal_day_policies, cal_day_policy_windows, cal_day_owned, cal_day_natural_days, cal_day_pieces, cal_day_downtimes, rc_issue_counts, occ_subject_facts, occ_query_facts, occ_buckets, occ_cells, occ_day_cells, occ_details, occ_spans, occ_span_ops, occ_span_row_ranks, occ_segments, occ_conflict_segments, occ_conflict_segment_ops, chg_scan_results, chg_covered, chg_events, chg_gaps, chg_conflicts, chg_consulted, dlv_verdicts, dlv_summaries, dlv_pair_deltas, dlv_overdue_items, delay_results, delay_buckets, delay_proofs, delay_focuses, delay_focus_members)
+    return ProjectResponse(limit_exceeded, machine_impacts, task_overlaps, task_hits, gantt_critical_tasks, gantt_critical_edges, cal_day_policies, cal_day_policy_windows, cal_day_owned, cal_day_natural_days, cal_day_pieces, cal_day_downtimes, rc_issue_counts, occ_subject_facts, occ_query_facts, occ_buckets, occ_cells, occ_day_cells, occ_details, occ_spans, occ_span_ops, occ_span_row_ranks, occ_segments, occ_conflict_segments, occ_conflict_segment_ops, chg_scan_results, chg_covered, chg_events, chg_gaps, chg_conflicts, chg_consulted, dlv_verdicts, dlv_summaries, dlv_pair_deltas, dlv_overdue_items, delay_results, delay_buckets, delay_proofs, delay_focuses, delay_focus_members)
 
 
 def decode_admission_rejection(buf: bytes) -> AdmissionRejection:

@@ -26,5 +26,5 @@ func sameDecision(a, b decode.Decision) bool {
 // 后 commit，不写进度帧），交出条目。
 func commitOn(s *solver, r *chassisRun, stage wire.SolveStage, dir wire.SolveObjective, dec decode.Decision) entry {
 	ws := decode.NewWorkspace(&r.cards[0])
-	return s.commit(attemptOn(&r.cards[0], &ws, proposal{dec: dec}, stage, dir))
+	return s.commit(attemptOn(&r.cards[0], &ws, dec, stage, dir))
 }

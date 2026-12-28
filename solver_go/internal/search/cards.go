@@ -73,17 +73,16 @@ func (r *chassisRun) run(role wire.SolveCardRole, dc decodedCard) cardRun {
 	return cardRun{out: out, dc: dc, ok: ok}
 }
 
-// reuse 是卡 role 直接复用 src 的安排（0 次解码）：安排、出处、预隔离与资源事实沿用；B 卡专属的切点结论、松弛与急单统计不随复用转
-// 移。
+// reuse 是卡 role 直接复用 src 的安排（0 次解码）：安排、出处、预隔离与资源事实沿用；B 卡专属的切点结论与急单统计不随复用转移。
 func reuse(src cardOut, role, from wire.SolveCardRole) cardOut {
 	src.role, src.reused, src.reusedFrom = role, true, from
-	src.cut, src.relaxed, src.rush = wire.SolveCutNone, false, nil
+	src.cut, src.rush = wire.SolveCutNone, nil
 	return src
 }
 
-// unavailable 是没有解码的不可用卡：Rejected、无拒绝行，来源元数据取 sort 的配置决策。
-func (s *solver) unavailable(role wire.SolveCardRole, sort wire.SolveSortStrategy, stage wire.SolveStage) cardOut {
-	return cardOut{role: role, status: wire.SolvePubRejected, found: entry{a: s.undecoded(sort, stage)}}
+// unavailable 是没有解码的不可用卡：Rejected、无拒绝行。
+func unavailable(role wire.SolveCardRole) cardOut {
+	return cardOut{role: role, status: wire.SolvePubRejected}
 }
 
 // strategyCards 是有底盘求解的三张策略卡：A 卡保留集及其底盘原安排可行性复核（S0～S5 诊断与安全保留集）、硬底卡空方案判定，
@@ -118,21 +117,20 @@ func planEmpty(c *model.CardEnv) bool {
 // 错）。
 func (s *solver) emptyPlanCards(r *chassisRun) []cardOut {
 	s.emptyRun()
-	sort := s.frame.Request().SortStrategy
-	b := s.unavailable(wire.SolveCardRushMinimalShift, wire.SolveSortPriority, wire.SolveStageCutpoints)
+	b := unavailable(wire.SolveCardRushMinimalShift)
 	b.cut = wire.SolveCutUnavailable
 	return []cardOut{
-		s.unavailable(wire.SolveCardInsertOnly, sort, wire.SolveStageInsertOnly), b,
-		s.emptyCard(wire.SolveCardGlobalReoptimize, r.cards[0].PreExclusions()),
+		unavailable(wire.SolveCardInsertOnly), b,
+		emptyCard(wire.SolveCardGlobalReoptimize, r.cards[0].PreExclusions()),
 	}
 }
 
 // cardA 是原计划不动卡：保留集里有原安排不可行的候选时不可用，否则按配置排序在保留集派生的卡上单趟解码一次。
 func (s *solver) cardA(r *chassisRun, fills []uint32, infeasible bool) cardRun {
-	sort := s.frame.Request().SortStrategy
 	if infeasible {
-		return cardRun{out: s.unavailable(wire.SolveCardInsertOnly, sort, wire.SolveStageInsertOnly)}
+		return cardRun{out: unavailable(wire.SolveCardInsertOnly)}
 	}
+	sort := s.frame.Request().SortStrategy
 	return r.run(wire.SolveCardInsertOnly, s.decodeOn(r, r.derive(&s.frame, fills), s.configured(sort), wire.SolveStageInsertOnly))
 }
 

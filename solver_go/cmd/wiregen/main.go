@@ -1,9 +1,10 @@
 // Command wiregen 是 Python 宿主与 aps-solver 之间二进制帧协议的唯一事实源。
 //
-// 协议表只在本文件定义一次，生成四份产物：
+// 协议表只在本文件定义一次，生成五份产物：
 //   - internal/wire/wire_gen.go：aps-solver 用的请求解码与响应编码；
 //   - cmd/aps-solver/wire_mirror_gen_test.go：进程测试用的请求编码与响应解码；
 //   - ../core/infrastructure/wire_codec.py：Python 宿主用的请求编码与响应解码；
+//   - ../core/models/wire_objectives_gen.py：Python 领域层用的优化目标探索序与指标序常量；
 //   - cmd/gatecheck/wire_resources_gen.go：gatecheck T1 监管的请求方向资源/日历/班次/停机/资质字段清单。
 //
 // 在 solver_go 目录运行 `go run ./cmd/wiregen` 重写生成物，`go run ./cmd/wiregen --check` 只核对、不一致即非零退出。
@@ -541,6 +542,13 @@ var enums = append([]enumDef{commandEnum()}, []enumDef{
 		{"SolveObjMinTardiness", "SOLVE_OBJ_MIN_TARDINESS", 2},
 		{"SolveObjMinWeightedTardiness", "SOLVE_OBJ_MIN_WEIGHTED_TARDINESS", 3},
 		{"SolveObjMinChangeover", "SOLVE_OBJ_MIN_CHANGEOVER", 4},
+	}},
+	{goType: "SolveMetric", values: []enumValue{
+		{"SolveMetricOverdue", "SOLVE_METRIC_OVERDUE", 0},
+		{"SolveMetricTotalTardiness", "SOLVE_METRIC_TOTAL_TARDINESS", 1},
+		{"SolveMetricWeightedTardiness", "SOLVE_METRIC_WEIGHTED_TARDINESS", 2},
+		{"SolveMetricMakespan", "SOLVE_METRIC_MAKESPAN", 3},
+		{"SolveMetricChangeover", "SOLVE_METRIC_CHANGEOVER", 4},
 	}},
 	{goType: "SolveOpRole", values: []enumValue{
 		{"SolveOpInactive", "SOLVE_OP_INACTIVE", 0},
@@ -1324,7 +1332,6 @@ var delayFocusMemberRow = &message{name: "DelayFocusMemberRow", fields: []field{
 var projectRequest = &message{name: "ProjectRequest", fields: []field{
 	{name: "OutputMask", kind: kindU16},
 	{name: "Mode", kind: kindU8, named: "ProjectMode"},
-	{name: "NeedHitDetails", kind: kindBool},
 	{name: "MaxIntersections", kind: kindU32},
 	{name: "MachineCount", kind: kindU32, resource: true},
 	{name: "OperatorCount", kind: kindU32, resource: true},
@@ -1389,7 +1396,6 @@ var projectRequest = &message{name: "ProjectRequest", fields: []field{
 
 var projectResponse = &message{name: "ProjectResponse", fields: []field{
 	{name: "LimitExceeded", kind: kindBool},
-	{name: "OverlappedTaskCount", kind: kindU32},
 	{name: "MachineImpacts", kind: kindList, row: machineDowntimeImpactRow},
 	{name: "TaskOverlaps", kind: kindList, row: taskDowntimeOverlapRow},
 	{name: "TaskHits", kind: kindList, row: taskDowntimeHitRow},
@@ -2008,8 +2014,8 @@ var solveBatchRow = &message{name: "SolveBatchRow", fields: []field{
 // 工序：活跃批次的全部处置工序，按 OpID 严格升序，下标即 OpIdx（前道、种子、底盘候选、结果、失败、预隔离与过程共用）。
 // RefRank 是工序公开编号（operation_ref）字典序名次，OrderRank 是 (批次号, 工序序号, OpID) 名次，两者都是 [0, 工序数) 的排列。
 // Role：Inactive 是活跃批次内待料或跳过的工序（只进未裁剪工艺关系与急单完整度，不进解码目标）；Pending 是本次待排工序；HardSeed
-// 是硬底种子工序（安排在 SolveSeeds）。PointEligible 是自制工序按原目标数量的准备与单件工时都为 0。工种、外协、合并外协组与分件是
-// 全部行共有的身份：HasExtGroup 时 ExtGroupIdx 是本行所在合并外协组（只给外协行），HasPiece 时 PieceIdx 是分件身份。
+// 是硬底种子工序（安排在 SolveSeeds）。PointEligible 是自制工序按原目标数量的准备与单件工时都为 0。工种、外协与合并外协组是
+// 全部行共有的身份：HasExtGroup 时 ExtGroupIdx 是本行所在合并外协组（只给外协行）。
 // HasMachine/HasOperator 是活动自制行（Pending、HardSeed）宿主已按资源缺口单边清空后的有效预设，外协行与 Inactive 行没有预设。
 // WorkUs 是活动自制行的必需标准工时（暂停工序是剩余工时，0 是零工时点事件）或活动单道外协周期（≥ 1）；合并外协组成员（周期读
 // SolveExtGroups）与 Inactive 行恒为 0。HasMaterialDay 时 MaterialDay 是物料到齐日；HasExecRelease 时 ExecReleaseUs 是暂停工序的
@@ -2027,8 +2033,6 @@ var solveOpRow = &message{name: "SolveOpRow", fields: []field{
 	{name: "WorkTypeIdx", kind: kindU32},
 	{name: "HasExtGroup", kind: kindBool},
 	{name: "ExtGroupIdx", kind: kindU32},
-	{name: "HasPiece", kind: kindBool},
-	{name: "PieceIdx", kind: kindU32},
 	{name: "HasMachine", kind: kindBool, resource: true},
 	{name: "MachineIdx", kind: kindU32, resource: true},
 	{name: "HasOperator", kind: kindBool, resource: true},
@@ -2118,7 +2122,7 @@ var solveChangeoverBgRow = &message{name: "SolveChangeoverBgRow", fields: []fiel
 }}
 
 // 请求标量：AlgoMode 与 SearchDepthTier 定搜索深度（贪心只做配置的单趟构造）；Objective 是主目标，搜索方向按主目标的目标序展开；
-// GraphSearchEnabled 只表达配置启用工艺图搜索，活动分件工艺图由 Go 按活跃工序推导。DispatchMode/SortStrategy/DispatchRule 是配置的
+// GraphSearchEnabled 表达配置启用工艺图搜索。DispatchMode/SortStrategy/DispatchRule 是配置的
 // 构造方式；PriorityWeight/DueWeight 是宿主把加权策略权重严格保序量化成的 (T, 160)（DueWeight 为 0 时 PriorityWeight ∈ {0, 1}），
 // 每次都下发供搜索探索加权策略；AutoAssign 是缺资源按自动派工。WindowStartUs 是排产起点，WindowEndExclUs 是排产止日次日零点。
 var solveRequest = &message{name: "SolveRequest", fields: []field{
@@ -2175,22 +2179,11 @@ var solveFillIssueRow = &message{name: "SolveFillIssueRow", fields: []field{
 	{name: "UntilUs", kind: kindI64},
 }}
 
-// 卡头：按卡序（有底盘时 A、B、C；无底盘时各业务代表），各卡子表按卡序连续铺满（FillCount 条 SolveCardFills、RushCount 条
-// SolveCardRushBatches、ResultCount 条 SolveResults、FailureCount 条 SolveFailures、PreExcludedCount 条 SolveCardPreExclusions；
-// HasRejection 时 1 条 SolveCardRejections）。Rejected 卡零底盘：没有底盘、急单、结果行与资源事实（FillCount、RushCount、ResultCount
-// 与 7 项内部资源事实都为 0），失败、预隔离与拒绝行是它的诊断依据；没有拒绝行的 Rejected 卡是本卡不可用。HasReusedFrom 时本卡直接复用卡 ReusedFrom 的安排。CutStatus 只在 RushMinimalShift 卡非 SolveCutNone。
-// FirstFoundSeq 是产出本卡安排的那一次解码的序号（解码序号从 1 起），0 表示本卡没有解码（不可用卡：来源元数据取配置决策、
-// CompletionKind 为 SolvePartialUnknown，其余指标为 0）；来源元数据是那一次解码的决策，HasProfile 时 ProfileIdx 是工艺图就绪档案。9 项目标标量口径同单趟评估：CompletionKind
-// 区分全部完工、缺口全有失败证据（指标只覆盖已完工批次）与缺口无证据；FailedOps 含预隔离与连带跳过、不含固定后继顺序冲突；总拖期与
-// 加权拖期（拖期微秒 × 优先级权重 3/2/1）各是 Hi·2^64 + Lo；MakespanUs 是全部结果（含种子）的最早开工到最晚完工。7 项内部资源事实
-// 只计本卡新排的正长自制结果、自制种子正长实际分段与本卡结果工序的范围外历史段。
-var solveCardRow = &message{name: "SolveCardRow", fields: []field{
-	{name: "Role", kind: kindU8, named: "SolveCardRole"},
-	{name: "PubStatus", kind: kindU8, named: "SolvePubStatus"},
-	{name: "HasReusedFrom", kind: kindBool},
-	{name: "ReusedFrom", kind: kindU8, named: "SolveCardRole"},
-	{name: "CutStatus", kind: kindU8, named: "SolveCutStatus"},
-	{name: "Relaxed", kind: kindBool},
+// 有效方案：按唯一有效安排去重，下标即 PlanIdx，复用卡共享同一方案。各方案子表按方案顺序连续铺满（FillCount 条 SolveCardFills、
+// ResultCount 条 SolveResults；SolveFailures 与 SolveCardPreExclusions 先按全部 SolvePlans 顺序铺满，再按全部 SolveCardRejections
+// 顺序铺满）。FirstFoundSeq 是产出本方案的那一次解码序号（从 1 起）；来源元数据是那一次解码的决策；ScopeIdx 指向共享的 ProcScopes
+// 评分范围；指标与 7 项内部资源事实口径同单趟评估与卡级资源统计。
+var solvePlanRow = &message{name: "SolvePlanRow", fields: []field{
 	{name: "FirstFoundSeq", kind: kindU32},
 	{name: "OriginStage", kind: kindU8, named: "SolveStage"},
 	{name: "OriginObjective", kind: kindU8, named: "SolveObjective"},
@@ -2199,9 +2192,8 @@ var solveCardRow = &message{name: "SolveCardRow", fields: []field{
 	{name: "DispatchRule", kind: kindU8, named: "SolveDispatchRule"},
 	{name: "AtcKNum", kind: kindU32},
 	{name: "AtcKDen", kind: kindU32},
-	{name: "HasProfile", kind: kindBool},
-	{name: "ProfileIdx", kind: kindU16},
 	{name: "CompletionKind", kind: kindU8, named: "SolveCompletionKind"},
+	{name: "ScopeIdx", kind: kindU32},
 	{name: "FailedOps", kind: kindU32},
 	{name: "OverdueCount", kind: kindU32},
 	{name: "TotalTardinessHi", kind: kindU64},
@@ -2210,8 +2202,6 @@ var solveCardRow = &message{name: "SolveCardRow", fields: []field{
 	{name: "WeightedTardinessLo", kind: kindU64},
 	{name: "MakespanUs", kind: kindI64},
 	{name: "ChangeoverCount", kind: kindU32},
-	{name: "CompletedBatches", kind: kindU32},
-	{name: "UnscheduledBatches", kind: kindU32},
 	{name: "MakespanInternalUs", kind: kindI64},
 	{name: "MachineUsedCount", kind: kindU32},
 	{name: "OperatorUsedCount", kind: kindU32},
@@ -2220,10 +2210,24 @@ var solveCardRow = &message{name: "SolveCardRow", fields: []field{
 	{name: "OperatorBusyUsTotal", kind: kindI64},
 	{name: "OperatorEffectiveBusyUsTotal", kind: kindI64},
 	{name: "FillCount", kind: kindU32},
-	{name: "RushCount", kind: kindU32},
 	{name: "ResultCount", kind: kindU32},
 	{name: "FailureCount", kind: kindU32},
 	{name: "PreExcludedCount", kind: kindU32},
+}}
+
+// 卡头：按卡序（有底盘时 A、B、C；无底盘时各业务代表）。HasPlan 为真时 PlanIdx 指向 SolvePlans 中的共享有效方案（Valid 卡）；
+// HasReusedFrom 时本卡直接复用卡 ReusedFrom 的安排；CutStatus 只在 RushMinimalShift 卡非 SolveCutNone；RushCount 条
+// SolveCardRushBatches 按卡序连续铺满（B 卡可复用 A 方案同时携带专属未达急单）。HasRejection 为真时按卡序在 SolveCardRejections 中
+// 对应 1 条拒绝行（其 FailureCount/PreExcludedCount 承接被拒卡诊断）；HasPlan=false 且 HasRejection=false 是不可用卡（恒 0 诊断）。
+var solveCardRow = &message{name: "SolveCardRow", fields: []field{
+	{name: "Role", kind: kindU8, named: "SolveCardRole"},
+	{name: "PubStatus", kind: kindU8, named: "SolvePubStatus"},
+	{name: "HasPlan", kind: kindBool},
+	{name: "PlanIdx", kind: kindU32},
+	{name: "HasReusedFrom", kind: kindBool},
+	{name: "ReusedFrom", kind: kindU8, named: "SolveCardRole"},
+	{name: "CutStatus", kind: kindU8, named: "SolveCutStatus"},
+	{name: "RushCount", kind: kindU32},
 	{name: "HasRejection", kind: kindBool},
 }}
 
@@ -2249,8 +2253,7 @@ var solveResultRow = &message{name: "SolveResultRow", fields: []field{
 	{name: "EndUs", kind: kindI64},
 }}
 
-// 失败：按记账顺序。HasEstimatedEnd 时 EstimatedEndUs 是已证的估算完工；HasSourceOp 时 SourceOpIdx 是触发本条连带失败的失败工序；
-// ConflictCount 条固定后继（升序去重，至多 20 条）顺序铺满 SolveFailureConflicts，只在固定后继顺序冲突时非 0。
+// 失败：按记账顺序。HasEstimatedEnd 时 EstimatedEndUs 是已证的估算完工；HasSourceOp 时 SourceOpIdx 是触发本条连带失败的失败工序。
 var solveFailureRow = &message{name: "SolveFailureRow", fields: []field{
 	{name: "OpIdx", kind: kindU32},
 	{name: "Code", kind: kindU8, named: "SolveFailCode"},
@@ -2258,11 +2261,6 @@ var solveFailureRow = &message{name: "SolveFailureRow", fields: []field{
 	{name: "EstimatedEndUs", kind: kindI64},
 	{name: "HasSourceOp", kind: kindBool},
 	{name: "SourceOpIdx", kind: kindU32},
-	{name: "ConflictCount", kind: kindU32},
-}}
-
-var solveFailureConflictRow = &message{name: "SolveFailureConflictRow", fields: []field{
-	{name: "FixedOpIdx", kind: kindU32},
 }}
 
 // 求解前日历可达证明隔离的工序：按证明的拓扑推进顺序。HasDeadline 时 DeadlineUs 是可达固定后道的闭截止；HasEstimatedEnd 时
@@ -2279,13 +2277,16 @@ var solveCardPreExclusionRow = &message{name: "SolveCardPreExclusionRow", fields
 }}
 
 // 发布拒绝：PointDurationNonzero 时 OpIdx 是排成零时长点却有原定额的工序；PredBlockedByFixed 时 OpIdx 是未排入的待排前道，
-// SuccOpIdx 是它可达的固定后继，SuccStartUs 与 SuccBasis 是该后继的有效开工与依据；EmptyPlan 时其余字段为 0。
+// SuccOpIdx 是它可达的固定后继，SuccStartUs 与 SuccBasis 是该后继的有效开工与依据；EmptyPlan 时其余字段为 0。FailureCount 与
+// PreExcludedCount 承接本被拒卡的诊断计数（紧接全部 SolvePlans 之后顺序铺满 SolveFailures 与 SolveCardPreExclusions）。
 var solveCardRejectionRow = &message{name: "SolveCardRejectionRow", fields: []field{
 	{name: "Code", kind: kindU8, named: "SolveRejectCode"},
 	{name: "OpIdx", kind: kindU32},
 	{name: "SuccOpIdx", kind: kindU32},
 	{name: "SuccStartUs", kind: kindI64},
 	{name: "SuccBasis", kind: kindU8, named: "FixedBasis"},
+	{name: "FailureCount", kind: kindU32},
+	{name: "PreExcludedCount", kind: kindU32},
 }}
 
 // 搜索方向：与主目标的目标序一致。AllottedDecodes/ConsumedDecodes 是本方向分到与实际用掉的逻辑解码数；HasImprovement 时
@@ -2316,7 +2317,7 @@ var procStageRow = &message{name: "ProcStageRow", fields: []field{
 	{name: "Improvements", kind: kindU32},
 }}
 
-// 评分范围：按首次被过程点引用的顺序，下标即 ScopeIdx。OpCount 条 ProcScopeOps、BatchCount 条 ProcScopeBatches 按范围顺序连续铺满
+// 评分范围：按首次被方案或过程点引用的顺序，下标即 ScopeIdx。OpCount 条 ProcScopeOps、BatchCount 条 ProcScopeBatches 按范围顺序连续铺满
 // （工序与批次各升序）。
 var procScopeRow = &message{name: "ProcScopeRow", fields: []field{
 	{name: "ObjectiveScope", kind: kindU8, named: "SolveCompletionKind"},
@@ -2365,12 +2366,12 @@ var solveResponse = &message{name: "SolveResponse", fields: []field{
 	{name: "ProcFirstCompleteSeq", kind: kindU32},
 	{name: "HeldIssues", kind: kindList, row: heldIssueRow},
 	{name: "SolveFillIssues", kind: kindList, row: solveFillIssueRow},
+	{name: "SolvePlans", kind: kindList, row: solvePlanRow},
 	{name: "SolveCards", kind: kindList, row: solveCardRow},
 	{name: "SolveCardFills", kind: kindList, row: solveCardFillRow},
 	{name: "SolveCardRushBatches", kind: kindList, row: solveCardRushBatchRow},
 	{name: "SolveResults", kind: kindList, row: solveResultRow},
 	{name: "SolveFailures", kind: kindList, row: solveFailureRow},
-	{name: "SolveFailureConflicts", kind: kindList, row: solveFailureConflictRow},
 	{name: "SolveCardPreExclusions", kind: kindList, row: solveCardPreExclusionRow},
 	{name: "SolveCardRejections", kind: kindList, row: solveCardRejectionRow},
 	{name: "ProcDirections", kind: kindList, row: procDirectionRow},
@@ -2389,6 +2390,57 @@ var solveProgress = &message{name: "SolveProgress", fields: []field{
 	{name: "Stage", kind: kindU8, named: "SolveStage"},
 	{name: "Pad", kind: kindPad3},
 }}
+
+type objectiveSpecDef struct {
+	goName  string
+	pyKey   string
+	targets [3]string // SolveObjective Go 常量名
+	metrics []string  // SolveMetric Go 常量名
+}
+
+var objectivePyKeys = map[string]string{
+	"SolveObjMinOverdue":           "min_overdue",
+	"SolveObjMinTardiness":         "min_tardiness",
+	"SolveObjMinWeightedTardiness": "min_weighted_tardiness",
+	"SolveObjMinChangeover":        "min_changeover",
+}
+
+var metricPyKeys = map[string]string{
+	"SolveMetricOverdue":           "overdue_count",
+	"SolveMetricTotalTardiness":    "total_tardiness_hours",
+	"SolveMetricWeightedTardiness": "weighted_tardiness_hours",
+	"SolveMetricMakespan":          "makespan_hours",
+	"SolveMetricChangeover":        "changeover_count",
+}
+
+// solveObjectiveSpecs 是 4 个优化目标的探索方向序与评分指标序的唯一事实源，同时生成 Go wire.ObjectiveSpecOf 与 Python
+// core/models/wire_objectives_gen.py 的 SOLVE_OBJECTIVE_{TARGETS,METRICS}，并纳入协议指纹。
+var solveObjectiveSpecs = []objectiveSpecDef{
+	{
+		goName:  "SolveObjMinOverdue",
+		pyKey:   "min_overdue",
+		targets: [3]string{"SolveObjMinOverdue", "SolveObjMinTardiness", "SolveObjMinChangeover"},
+		metrics: []string{"SolveMetricOverdue", "SolveMetricWeightedTardiness", "SolveMetricTotalTardiness", "SolveMetricMakespan", "SolveMetricChangeover"},
+	},
+	{
+		goName:  "SolveObjMinTardiness",
+		pyKey:   "min_tardiness",
+		targets: [3]string{"SolveObjMinTardiness", "SolveObjMinOverdue", "SolveObjMinChangeover"},
+		metrics: []string{"SolveMetricTotalTardiness", "SolveMetricOverdue", "SolveMetricWeightedTardiness", "SolveMetricMakespan", "SolveMetricChangeover"},
+	},
+	{
+		goName:  "SolveObjMinWeightedTardiness",
+		pyKey:   "min_weighted_tardiness",
+		targets: [3]string{"SolveObjMinWeightedTardiness", "SolveObjMinOverdue", "SolveObjMinChangeover"},
+		metrics: []string{"SolveMetricWeightedTardiness", "SolveMetricTotalTardiness", "SolveMetricMakespan", "SolveMetricChangeover"},
+	},
+	{
+		goName:  "SolveObjMinChangeover",
+		pyKey:   "min_changeover",
+		targets: [3]string{"SolveObjMinChangeover", "SolveObjMinOverdue", "SolveObjMinTardiness"},
+		metrics: []string{"SolveMetricChangeover", "SolveMetricOverdue", "SolveMetricTotalTardiness", "SolveMetricWeightedTardiness", "SolveMetricMakespan"},
+	},
+}
 
 // commands 是宿主命令的唯一清单：命令号枚举、帧头命令准入与每条命令的请求、响应表都从这里生成。
 var commands = []command{
@@ -2531,6 +2583,10 @@ func canonicalSchema() string {
 	}
 	for _, c := range plainConsts {
 		fmt.Fprintf(&b, "const %s %s=%d\n", c.goName, c.goType, c.value)
+	}
+	for _, spec := range solveObjectiveSpecs {
+		fmt.Fprintf(&b, "objective_spec %s %s targets=%s metrics=%s\n",
+			spec.goName, spec.pyKey, strings.Join(spec.targets[:], ","), strings.Join(spec.metrics, ","))
 	}
 	seen := map[string]bool{}
 	var writeMessage func(m *message)
@@ -2902,6 +2958,27 @@ func generateWireGo(hash uint64, rows []*message) ([]byte, error) {
 		g.p("const %s %s = %d", c.goName, c.goType, c.value)
 		g.p("")
 	}
+	g.p("// SolveObjectiveSpec 是一个优化目标的规格：Targets 是它作主目标时的搜索方向（目标序），Metrics 是它作方向时的评分指标序。")
+	g.p("type SolveObjectiveSpec struct {")
+	g.p("Targets [3]SolveObjective")
+	g.p("Metrics []SolveMetric")
+	g.p("}")
+	g.p("")
+	g.p("// ObjectiveSpecOf 是优化目标规格的唯一常量表，与 Python core/models/wire_objectives_gen.py 同源。")
+	g.p("func ObjectiveSpecOf(obj SolveObjective) SolveObjectiveSpec {")
+	g.p("var s SolveObjectiveSpec")
+	g.p("switch obj {")
+	for _, spec := range solveObjectiveSpecs {
+		g.p("case %s:", spec.goName)
+		g.p("s = SolveObjectiveSpec{")
+		g.p("Targets: [3]SolveObjective{%s},", strings.Join(spec.targets[:], ", "))
+		g.p("Metrics: []SolveMetric{%s},", strings.Join(spec.metrics, ", "))
+		g.p("}")
+	}
+	g.p("}")
+	g.p("return s")
+	g.p("}")
+	g.p("")
 	g.p("const (")
 	for _, r := range rows {
 		g.p("%s = %d", rowSizeConst(r), scalarSize(r.fields))
@@ -3306,6 +3383,56 @@ func generatePython(hash uint64, rows []*message) []byte {
 	return e.b.Bytes()
 }
 
+func generatePythonObjectives() []byte {
+	e := &pyEmitter{}
+	e.p(`"""排产优化目标探索方向与评分指标顺序常量（与 Go internal/wire.ObjectiveSpecOf 同源）。`)
+	e.p("")
+	e.p("由 solver_go/cmd/wiregen 按唯一一张协议表生成，不要手改；改目标规格改 wiregen，在 solver_go 目录运行")
+	e.p("``go run ./cmd/wiregen`` 重新生成，``go run ./cmd/wiregen --check`` 核对生成物与协议表一致。")
+	e.p(`"""`)
+	e.p("")
+	e.p("from __future__ import annotations")
+	e.p("")
+	e.p("from types import MappingProxyType")
+	e.p("from typing import Mapping, Tuple")
+	e.p("")
+	e.p("SOLVE_OBJECTIVE_TARGETS: Mapping[str, Tuple[str, ...]] = MappingProxyType(")
+	e.p("    {")
+	for _, spec := range solveObjectiveSpecs {
+		items := make([]string, len(spec.targets))
+		for i, t := range spec.targets {
+			items[i] = fmt.Sprintf("%q", objectivePyKeys[t])
+		}
+		e.p("        %q: (%s),", spec.pyKey, strings.Join(items, ", "))
+	}
+	e.p("    }")
+	e.p(")")
+	e.p("")
+	e.p("SOLVE_OBJECTIVE_METRICS: Mapping[str, Tuple[str, ...]] = MappingProxyType(")
+	e.p("    {")
+	for _, spec := range solveObjectiveSpecs {
+		items := make([]string, len(spec.metrics))
+		for i, m := range spec.metrics {
+			items[i] = fmt.Sprintf("%q", metricPyKeys[m])
+		}
+		line := fmt.Sprintf("        %q: (%s),", spec.pyKey, strings.Join(items, ", "))
+		if len(line) <= 120 {
+			e.p("%s", line)
+		} else {
+			e.p("        %q: (", spec.pyKey)
+			for _, item := range items {
+				e.p("            %s,", item)
+			}
+			e.p("        ),")
+		}
+	}
+	e.p("    }")
+	e.p(")")
+	e.p("")
+	e.p(`__all__ = ["SOLVE_OBJECTIVE_METRICS", "SOLVE_OBJECTIVE_TARGETS"]`)
+	return e.b.Bytes()
+}
+
 func (e *pyEmitter) messageClasses(rows []*message) {
 	for _, r := range rows {
 		e.namedTuple(r)
@@ -3402,6 +3529,7 @@ func outputs(moduleRoot string, hash uint64) ([]output, error) {
 		{filepath.Join(moduleRoot, "internal", "wire", "wire_gen.go"), wireGo},
 		{filepath.Join(moduleRoot, "cmd", "aps-solver", "wire_mirror_gen_test.go"), mirrorGo},
 		{filepath.Join(moduleRoot, "..", "core", "infrastructure", "wire_codec.py"), generatePython(hash, rows)},
+		{filepath.Join(moduleRoot, "..", "core", "models", "wire_objectives_gen.py"), generatePythonObjectives()},
 		{filepath.Join(moduleRoot, "cmd", "gatecheck", "wire_resources_gen.go"), gatecheckResourcesGo},
 	}, nil
 }

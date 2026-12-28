@@ -58,7 +58,7 @@ func FuzzDecodeInvariants(f *testing.F) {
 }
 
 // decodeFuzzSeeds 是 FuzzDecodeInvariants 的种子语料。
-var decodeFuzzSeeds = []uint64{2, 314159, 7, 11, 216, 271828, 2186, 104, 69, 232, 179, 74}
+var decodeFuzzSeeds = []uint64{2, 314159, 7, 11, 216, 271828, 2186, 104, 69, 232, 179, 74, 32, 40}
 
 // decodeFuzzCoverage 是种子语料的覆盖面：checkDecodeSeed 按 propertyCoverage 记派工路径、钉选、失败、预隔离、种子分段、同窗的合并
 // 外协组与换型，另记被非同组已排前道推迟开工（开工恰是前道完工、晚于放行下界）的建组块成员。
@@ -67,7 +67,7 @@ type decodeFuzzCoverage struct {
 	delayedBuilders int
 }
 
-// TestDecodeFuzzSeedsCover：FuzzDecodeInvariants 的种子语料覆盖批次序、线性 SGS、分件图与带秩图四种派工路径，自动派工选槽、钉选、
+// TestDecodeFuzzSeedsCover：FuzzDecodeInvariants 的种子语料覆盖批次序、线性 SGS 与带秩图三种派工路径，自动派工选槽、钉选、
 // 失败、图阻塞、求解前隔离、种子分段、同窗的合并外协组与非零换型，并确有建组块的合并外协组首个成员被非同组已排前道推迟开工。
 func TestDecodeFuzzSeedsCover(t *testing.T) {
 	var cov decodeFuzzCoverage
@@ -76,7 +76,7 @@ func TestDecodeFuzzSeedsCover(t *testing.T) {
 	}
 	t.Logf("覆盖 %+v", cov)
 	p := &cov.propertyCoverage
-	if p.batchOrder == 0 || p.linearSgs == 0 || p.pieceGraph == 0 || p.rankedGraph == 0 || p.autoFilled == 0 || p.pinned == 0 ||
+	if p.batchOrder == 0 || p.linearSgs == 0 || p.rankedGraph == 0 || p.autoFilled == 0 || p.pinned == 0 ||
 		p.failures == 0 || p.graphBlocked == 0 || p.preExcluded == 0 || p.segmentedSeeds == 0 || p.sharedGroups == 0 ||
 		p.changeovers == 0 || cov.delayedBuilders == 0 {
 		t.Fatalf("种子语料覆盖不全：%+v", cov)

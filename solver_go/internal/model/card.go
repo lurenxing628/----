@@ -225,13 +225,13 @@ func (c *CardEnv) IsSeed(i int) bool { return c.windows.rows[i].seeded }
 // PreExclusions 是本卡求解前日历可达证明隔离的工序，按证明推进顺序（松弛卡在原卡之后接新增）。
 func (c *CardEnv) PreExclusions() []wire.SolveCardPreExclusionRow { return c.proof.rows }
 
-// GraphMode 是本卡有工艺图就绪派工图：活动分件工艺图（强制按图就绪 SGS），或配置启用了工艺图搜索（GraphSearchEnabled）。某次解码
-// 是否按图就绪派工由决策定：分件图下每次都按图（构造不评分），非分件只有带图优先秩的解码按图。
-func (c *CardEnv) GraphMode() bool { return c.pieceGraph || c.req.GraphSearchEnabled }
+// GraphMode 是本卡有工艺图就绪派工图：配置启用了工艺图搜索（GraphSearchEnabled）。某次解码是否按图就绪派工由决策定：
+// 只有带图优先秩的解码按图。
+func (c *CardEnv) GraphMode() bool { return c.req.GraphSearchEnabled }
 
 // DispatchPreds 是工序行 i 在本卡工艺图就绪派工图上的直接前道（OpIdx 升序），只在 GraphMode 下可调用。图的节点是本卡活动行（Seeds
-// 与 PendingOps：不含待料、跳过与预隔离的工序）：分件图的边是未裁剪前道在活动行上的导出子图（只滤不越过），非分件图把每批活动行按
-// (Seq, OpIdx) 首尾串成链（越过不在场的行）。解码与图特征共用这一份。
+// 与 PendingOps：不含待料、跳过与预隔离的工序），把每批活动行按 (Seq, OpIdx) 首尾串成链（越过不在场的行），可移动合并外协组
+// 成员共享组外前驱、不含组内边。解码与图特征共用这一份。
 func (c *CardEnv) DispatchPreds(i int) []uint32 { return c.dispatchPreds[i] }
 
 // DispatchSuccs 是工序行 i 在本卡工艺图就绪派工图上的直接后道（OpIdx 升序），只在 GraphMode 下可调用。

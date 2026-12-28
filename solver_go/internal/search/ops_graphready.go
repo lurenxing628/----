@@ -14,11 +14,11 @@ type graphReady struct {
 	sgs   decode.Decision
 }
 
-// proposal 是档案 p 在批次次序 order 上的候选（order 只读共享）。
-func (g *graphReady) proposal(p uint16, order []uint32) proposal {
+// decision 是档案 p 在批次次序 order 上的候选决策（order 只读共享）。
+func (g *graphReady) decision(p uint16, order []uint32) decode.Decision {
 	d := g.sgs
 	d.BatchOrder, d.GraphRanks = order, g.ranks[p]
-	return proposal{dec: d, hasProfile: true, profile: p}
+	return d
 }
 
 // feature 是 GraphReady v2 的一个特征（公共秩特征加图加分与扰动）。除 featJitter 取原值外，键里的特征一律取等价类秩 index+end
@@ -108,7 +108,7 @@ var v2Ordering = [...]v2Formula{
 	{terms: formulaAtcLike}, {terms: formulaSaveability}, {terms: formulaSacrifice}, {terms: formulaHybrid}, {terms: formulaGated},
 }
 
-// profileSpecs 是全局档案表，下标即协议的 ProfileIdx：
+// profileSpecs 是全局档案表：
 //
 //	0–8   v1 权重网格：balanced、critical_path_first、successor_fanout_first、downstream_work_first、bottleneck_relief、
 //	      critical_bottleneck、fanout_downstream、bottleneck_downstream、graph_neutral
@@ -161,7 +161,7 @@ func poolOf(dir wire.SolveObjective) []uint16 {
 
 func (o *ops) activePool(dir wire.SolveObjective) []uint16 {
 	pool := poolOf(dir)
-	if !o.card.PieceGraph() && o.card.Request().Objective != wire.SolveObjMinChangeover && dir != wire.SolveObjMinChangeover {
+	if o.card.Request().Objective != wire.SolveObjMinChangeover && dir != wire.SolveObjMinChangeover {
 		return pool[:4]
 	}
 	return pool

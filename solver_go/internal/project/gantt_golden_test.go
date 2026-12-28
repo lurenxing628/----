@@ -37,18 +37,19 @@ func TestGanttGoldenChains(t *testing.T) {
 	}{
 		{"空图没有链", nil, nil, `chain:`},
 		{
-			"显式分件汇合走较晚的分支，首、中、末点阶段都留在链上",
+			"线性工艺链上的首、中、末点阶段都留在链上",
 			[]gtask{
-				gt("start", hm(8, 0), hm(8, 0), "", ""), gt("fast", hm(8, 0), hm(9, 0), "", "", "start"),
-				gt("slow", hm(8, 0), hm(10, 0), "", "", "start"), gt("join", hm(10, 0), hm(10, 0), "", "", "fast", "slow"),
-				gt("finish", hm(10, 0), hm(10, 0), "", "", "join"),
+				gt("start", hm(8, 0), hm(8, 0), "", ""),
+				gt("work", hm(8, 0), hm(10, 0), "", "", "start"),
+				gt("mid", hm(10, 0), hm(10, 0), "", "", "work"),
+				gt("finish", hm(10, 0), hm(10, 0), "", "", "mid"),
 			},
 			nil,
 			`
-chain: start slow join finish
-start -> slow process
-slow -> join process
-join -> finish process`,
+chain: start work mid finish
+start -> work process
+work -> mid process
+mid -> finish process`,
 		},
 		{
 			"工艺前驱早已结束时，同设备上晚释放的任务控制后道",
@@ -88,11 +89,11 @@ resource -> target operator`,
 }
 
 func TestGanttGoldenRejections(t *testing.T) {
-	// 基准请求：a、b 各两段，c 以 a、b 为工艺前驱，d 以 c 为工艺前驱；两台设备、两位人员都用到。
+	// 基准请求：a、b 各两段，线性工艺链 a → c → d（b 为另一批任务）；两台设备、两位人员都用到。
 	base := []gtask{
 		multi("a", hm(8, 0), hm(10, 0), []gseg{on(hm(8, 0), hm(9, 0), "M1", "O1"), on(hm(9, 0), hm(10, 0), "M2", "")}),
 		multi("b", hm(8, 0), hm(9, 0), []gseg{on(hm(8, 0), hm(8, 30), "", "O2"), on(hm(8, 30), hm(9, 0), "M1", "O2")}),
-		gt("c", hm(10, 0), hm(11, 0), "M2", "O1", "a", "b"),
+		gt("c", hm(10, 0), hm(11, 0), "M2", "O1", "a"),
 		gt("d", hm(11, 0), hm(11, 0), "", "", "c"),
 	}
 	with := func(mutate func(*wire.ProjectRequest)) wire.ProjectRequest {
@@ -110,8 +111,7 @@ chain: a c d
 a -> c machine from=1
 c -> d process`},
 		{"甘特输出位配停机模式", with(func(r *wire.ProjectRequest) { r.Mode = wire.ProjectModeTaskIntersectionScan }), "reject invalid_mode subject=0"},
-		{"模式与停机字段都错时先报模式", with(func(r *wire.ProjectRequest) { r.Mode, r.NeedHitDetails = wire.ProjectModeMachineWindowSummary, true }), "reject invalid_mode subject=0"},
-		{"带命中明细开关", with(func(r *wire.ProjectRequest) { r.NeedHitDetails = true }), "reject malformed_body subject=0"},
+		{"模式与停机字段都错时先报模式", with(func(r *wire.ProjectRequest) { r.Mode, r.MaxIntersections = wire.ProjectModeMachineWindowSummary, 1 }), "reject invalid_mode subject=0"},
 		{"带相交上限", with(func(r *wire.ProjectRequest) { r.MaxIntersections = 1 }), "reject malformed_body subject=0"},
 		{"带窗口起点", with(func(r *wire.ProjectRequest) { r.WindowStartUs = hm(8, 0) }), "reject malformed_body subject=0"},
 		{"带窗口终点", with(func(r *wire.ProjectRequest) { r.WindowEndExclUs = hm(9, 0) }), "reject malformed_body subject=0"},
@@ -149,9 +149,9 @@ c -> d process`},
 		}), "reject invalid_gantt_task subject=3"},
 		{"前驱下标等于任务数", with(func(r *wire.ProjectRequest) { r.GanttPredecessors[1].PredTaskIdx = 4 }), "reject invalid_gantt_predecessor subject=1"},
 		{"前驱与段都错时先报前驱", with(func(r *wire.ProjectRequest) {
-			r.GanttPredecessors[2].PredTaskIdx = 7
+			r.GanttPredecessors[1].PredTaskIdx = 7
 			r.GanttSegments[0].EndUs = r.GanttSegments[0].StartUs
-		}), "reject invalid_gantt_predecessor subject=2"},
+		}), "reject invalid_gantt_predecessor subject=1"},
 		{"段零时长", with(func(r *wire.ProjectRequest) { r.GanttSegments[2].EndUs = r.GanttSegments[2].StartUs }), "reject invalid_gantt_segment subject=2"},
 		{"段终点早于起点", with(func(r *wire.ProjectRequest) { r.GanttSegments[1].EndUs = r.GanttSegments[1].StartUs - 1 }), "reject invalid_gantt_segment subject=1"},
 		{"段不占设备却带设备下标", with(func(r *wire.ProjectRequest) { r.GanttSegments[2].MachineIdx = 1 }), "reject invalid_gantt_segment subject=2"},
@@ -159,12 +159,12 @@ c -> d process`},
 		{"段不占人员却带人员下标", with(func(r *wire.ProjectRequest) { r.GanttSegments[1].OperatorIdx = 1 }), "reject invalid_gantt_segment subject=1"},
 		{"段人员下标等于人员数", with(func(r *wire.ProjectRequest) { r.GanttSegments[3].OperatorIdx = 2 }), "reject invalid_gantt_segment subject=3"},
 		{"段与成环都错时先报段", with(func(r *wire.ProjectRequest) {
-			r.GanttPredecessors[2].PredTaskIdx = 3
+			r.GanttPredecessors[1].PredTaskIdx = 3
 			r.GanttSegments[0].MachineIdx = 5
 		}), "reject invalid_gantt_segment subject=0"},
-		{"自环", with(func(r *wire.ProjectRequest) { r.GanttPredecessors[2].PredTaskIdx = 3 }), "reject cyclic_gantt_dependencies subject=3"},
+		{"自环", with(func(r *wire.ProjectRequest) { r.GanttPredecessors[1].PredTaskIdx = 3 }), "reject cyclic_gantt_dependencies subject=3"},
 		{"多节点环报剩余入度不为 0 的最小任务下标，下游任务一并困在环后", with(func(r *wire.ProjectRequest) {
-			r.GanttPredecessors[1].PredTaskIdx = 3 // c 的第二个前驱改成 d：c 等 d、d 等 c，a、b 照常出队
+			r.GanttPredecessors[0].PredTaskIdx = 3 // c 的前驱改成 d：c 等 d、d 等 c，a、b 照常出队
 		}), "reject cyclic_gantt_dependencies subject=2"},
 		{"环在下标 0 上", with(func(r *wire.ProjectRequest) {
 			r.GanttTasks = []wire.GanttTaskInputRow{

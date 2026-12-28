@@ -12,8 +12,8 @@ func TestAdmitFrameAcceptsFixture(t *testing.T) {
 	if f.OpCount() != 7 || f.Request().OperatorCount != 3 {
 		t.Fatalf("工序数 %d、人员数 %d", f.OpCount(), f.Request().OperatorCount)
 	}
-	if f.StrategyCards() || f.PieceGraph() {
-		t.Fatal("夹具没有底盘批次、没有分件")
+	if f.StrategyCards() {
+		t.Fatal("夹具没有底盘批次")
 	}
 }
 

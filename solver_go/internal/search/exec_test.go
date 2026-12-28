@@ -125,8 +125,8 @@ func TestMixedCardKeyIgnoresIdleBatches(t *testing.T) {
 	}
 	o := newOps(&card, byPriority)
 	g := gather{seen: map[string]bool{}, n: 2}
-	o.offer(&g, proposal{dec: byPriority})
-	o.offer(&g, proposal{dec: byDue})
+	o.offer(&g, byPriority)
+	o.offer(&g, byDue)
 	if len(g.props) != 1 || g.reused != 1 {
 		t.Fatalf("同键的第二个决策应计复用：收 %d 个、复用 %d 次", len(g.props), g.reused)
 	}
@@ -153,7 +153,7 @@ func TestGatherCountsReuse(t *testing.T) {
 	var reused uint32
 	cur := fxAttempt(&card, base, 1)
 	starts := fxPropose(&o, seen, &reused, improveProfiles, wire.SolveObjMinOverdue, &cur, 0, len(o.starts))
-	if reused != 1 || !slices.EqualFunc(proposalDecisions(starts), o.starts[1:], sameDecision) {
+	if reused != 1 || !slices.EqualFunc(starts, o.starts[1:], sameDecision) {
 		t.Fatalf("多起点首条就是构造决策：得 %d 个新决策、复用 %d 次", len(starts), reused)
 	}
 	rep1 := fxPropose(&o, seen, &reused, improveRepair, wire.SolveObjMinOverdue, &cur, 1, 4)
@@ -165,25 +165,16 @@ func TestGatherCountsReuse(t *testing.T) {
 	slices.Reverse(moved.BatchOrder)
 	g := gather{seen: seen, n: 2}
 	for _, d := range []decode.Decision{moved, moved, base, o.starts[1]} {
-		o.offer(&g, proposal{dec: d})
+		o.offer(&g, d)
 	}
 	if len(g.props) != 1 || g.full() || g.reused != 3 {
 		t.Fatalf("本代重复与历史决策都应计复用：收 %d 个、复用 %d 次", len(g.props), g.reused)
 	}
 	next := gather{seen: seen, n: 1}
-	o.offer(&next, proposal{dec: moved})
+	o.offer(&next, moved)
 	if len(next.props) != 0 || next.reused != 1 {
 		t.Fatalf("上一代收下的决策下一代应算复用：收 %d 个、复用 %d 次", len(next.props), next.reused)
 	}
-}
-
-// proposalDecisions 是候选的决策表。
-func proposalDecisions(ps []proposal) []decode.Decision {
-	out := make([]decode.Decision, len(ps))
-	for i, p := range ps {
-		out[i] = p.dec
-	}
-	return out
 }
 
 // TestImproveZeroPendingShortCircuits：本卡没有待排工序（全是硬底种子）时 improve 只做一次配置构造就以搜索穷尽结束：预算照档位记账，
@@ -221,8 +212,9 @@ func TestImproveZeroPendingShortCircuits(t *testing.T) {
 				t.Fatalf("档 %d 方向 %d：%+v", tier, d, row)
 			}
 		}
-		if len(resp.SolveCards) != 1 || resp.SolveCards[0].PubStatus != wire.SolvePubValid || resp.SolveCards[0].OriginStage != wire.SolveStageConstruct {
-			t.Fatalf("档 %d：应是一张来自构造的有效卡：%+v", tier, resp.SolveCards)
+		if len(resp.SolveCards) != 1 || resp.SolveCards[0].PubStatus != wire.SolvePubValid || !resp.SolveCards[0].HasPlan ||
+			len(resp.SolvePlans) != 1 || resp.SolvePlans[resp.SolveCards[0].PlanIdx].OriginStage != wire.SolveStageConstruct {
+			t.Fatalf("档 %d：应是一张来自构造的有效卡：cards=%+v plans=%+v", tier, resp.SolveCards, resp.SolvePlans)
 		}
 	}
 }
@@ -246,13 +238,13 @@ func TestImproveExhaustsSmallSpace(t *testing.T) {
 	}
 }
 
-// TestImproveIdenticalAcrossProcs：三个算子车间（含 GraphReady、按图迭代贪心与精英修补的资源替换）上 improve 的结果体与进度帧与
+// TestImproveIdenticalAcrossProcs：两个算子车间（含 GraphReady、按图迭代贪心与精英修补的资源替换）上 improve 的结果体与进度帧与
 // GOMAXPROCS 无关（1/2/8/16 逐字节相同）。
 func TestImproveIdenticalAcrossProcs(t *testing.T) {
-	for k, mk := range []func() wire.SolveRequest{fxFlowShop, fxPieceShop, fxCapShop} {
+	for k, mk := range []func() wire.SolveRequest{fxFlowShop, fxCapShop} {
 		req := mk()
 		req.SearchDepthTier = wire.SolveDepthStandard
-		sameAcrossProcs(t, [...]string{"流水车间", "分件车间", "剩余产能车间"}[k], req)
+		sameAcrossProcs(t, [...]string{"流水车间", "剩余产能车间"}[k], req)
 	}
 }
 
@@ -274,7 +266,8 @@ func TestFastProfilesReachEveryStart(t *testing.T) {
 	if !resp.HasSelectedCard {
 		t.Fatal("快速档多起点应有推荐卡")
 	}
-	best := resp.SolveCards[resp.SelectedCardIdx]
+	sel := resp.SolveCards[resp.SelectedCardIdx]
+	best := resp.SolvePlans[sel.PlanIdx]
 	if starts != 27 || profiles != uint32(starts-1) {
 		t.Fatalf("多起点规格 %d 条，解码 %d 次，应为构造之外的每条各一次", starts, profiles)
 	}
@@ -286,7 +279,7 @@ func TestFastProfilesReachEveryStart(t *testing.T) {
 
 // TestImproveDryOnlyTracksLoopStages：Profiles/GraphReady 空批不累计 dry（避免跳过 Repair），Repair 空批才递增 dry。
 func TestImproveDryOnlyTracksLoopStages(t *testing.T) {
-	req := fxPieceShop()
+	req := fxCapShop()
 	frame, _, _ := model.AdmitFrame(&req)
 	card := frame.Card(model.CardSpec{})
 	base := fxConfigured(&card)

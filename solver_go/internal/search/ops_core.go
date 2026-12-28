@@ -57,8 +57,7 @@ const (
 	parentCacheSlots = 8
 )
 
-// newOps 为卡 card 建改进算子：base 是配置的构造决策。本卡有工艺图就绪派工图（card.GraphMode：活动分件工艺图或配置启用工艺图搜
-// 索）时才有 GraphReady 阶段。
+// newOps 为卡 card 建改进算子：base 是配置的构造决策。本卡启用工艺图搜索（card.GraphMode）时才有 GraphReady 阶段。
 func newOps(card *model.CardEnv, base decode.Decision) ops {
 	o := ops{card: *card, base: base}
 	req := card.Request()
@@ -121,7 +120,7 @@ func (o *ops) graphReady(dir wire.SolveObjective, cur *attempt, g *gather) {
 	}
 	pool := o.activePool(dir)
 	for !g.full() && gc.next < len(pool) {
-		o.offer(g, o.graph.proposal(pool[gc.next], gc.order))
+		o.offer(g, o.graph.decision(pool[gc.next], gc.order))
 		gc.next++
 	}
 }

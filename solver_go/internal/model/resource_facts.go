@@ -17,8 +17,8 @@ type ResourceFacts struct {
 	operatorEffectiveBusyUs       int64
 }
 
-// Fill 把 7 项资源事实写进卡头：这 7 个字段只经这里写出。
-func (r *ResourceFacts) Fill(row *wire.SolveCardRow) {
+// Fill 把 7 项资源事实写进有效方案行：这 7 个字段只经这里写出。
+func (r *ResourceFacts) Fill(row *wire.SolvePlanRow) {
 	row.MakespanInternalUs = r.makespanInternalUs
 	row.MachineUsedCount, row.OperatorUsedCount = r.machineUsed, r.operatorUsed
 	row.OperatorUsedCapacityTotal = r.operatorUsedCapacity

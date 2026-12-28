@@ -6,7 +6,7 @@ package wire
 import "encoding/binary"
 
 // SchemaHash 是协议表的 FNV-1a 64 位指纹，请求帧头与响应帧头都以它开头。
-const SchemaHash uint64 = 0x87bc9fc3c07da84a
+const SchemaHash uint64 = 0x6532f01b6335c6bf
 
 const (
 	RequestHeaderSize  = 20
@@ -619,6 +619,16 @@ const (
 	SolveObjMinChangeover        SolveObjective = 4
 )
 
+type SolveMetric uint8
+
+const (
+	SolveMetricOverdue           SolveMetric = 0
+	SolveMetricTotalTardiness    SolveMetric = 1
+	SolveMetricWeightedTardiness SolveMetric = 2
+	SolveMetricMakespan          SolveMetric = 3
+	SolveMetricChangeover        SolveMetric = 4
+)
+
 type SolveOpRole uint8
 
 const (
@@ -841,6 +851,40 @@ const ProcPointStrictImprovement uint8 = 4
 
 const ProcPointFinal uint8 = 8
 
+// SolveObjectiveSpec 是一个优化目标的规格：Targets 是它作主目标时的搜索方向（目标序），Metrics 是它作方向时的评分指标序。
+type SolveObjectiveSpec struct {
+	Targets [3]SolveObjective
+	Metrics []SolveMetric
+}
+
+// ObjectiveSpecOf 是优化目标规格的唯一常量表，与 Python core/models/wire_objectives_gen.py 同源。
+func ObjectiveSpecOf(obj SolveObjective) SolveObjectiveSpec {
+	var s SolveObjectiveSpec
+	switch obj {
+	case SolveObjMinOverdue:
+		s = SolveObjectiveSpec{
+			Targets: [3]SolveObjective{SolveObjMinOverdue, SolveObjMinTardiness, SolveObjMinChangeover},
+			Metrics: []SolveMetric{SolveMetricOverdue, SolveMetricWeightedTardiness, SolveMetricTotalTardiness, SolveMetricMakespan, SolveMetricChangeover},
+		}
+	case SolveObjMinTardiness:
+		s = SolveObjectiveSpec{
+			Targets: [3]SolveObjective{SolveObjMinTardiness, SolveObjMinOverdue, SolveObjMinChangeover},
+			Metrics: []SolveMetric{SolveMetricTotalTardiness, SolveMetricOverdue, SolveMetricWeightedTardiness, SolveMetricMakespan, SolveMetricChangeover},
+		}
+	case SolveObjMinWeightedTardiness:
+		s = SolveObjectiveSpec{
+			Targets: [3]SolveObjective{SolveObjMinWeightedTardiness, SolveObjMinOverdue, SolveObjMinChangeover},
+			Metrics: []SolveMetric{SolveMetricWeightedTardiness, SolveMetricTotalTardiness, SolveMetricMakespan, SolveMetricChangeover},
+		}
+	case SolveObjMinChangeover:
+		s = SolveObjectiveSpec{
+			Targets: [3]SolveObjective{SolveObjMinChangeover, SolveObjMinOverdue, SolveObjMinTardiness},
+			Metrics: []SolveMetric{SolveMetricChangeover, SolveMetricOverdue, SolveMetricTotalTardiness, SolveMetricWeightedTardiness, SolveMetricMakespan},
+		}
+	}
+	return s
+}
+
 const (
 	calPeriodSetRowSize           = 4
 	calPeriodRowSize              = 4
@@ -878,7 +922,7 @@ const (
 	pfHardReasonRowSize           = 5
 	solveAuthorizationRowSize     = 10
 	solveBatchRowSize             = 33
-	solveOpRowSize                = 91
+	solveOpRowSize                = 86
 	solvePredRowSize              = 4
 	solveExtGroupRowSize          = 8
 	solveSeedRowSize              = 35
@@ -888,14 +932,14 @@ const (
 	solveOutsideRowSize           = 37
 	solveChangeoverBgRowSize      = 33
 	solveFillIssueRowSize         = 26
-	solveCardRowSize              = 152
+	solvePlanRowSize              = 134
+	solveCardRowSize              = 15
 	solveCardFillRowSize          = 4
 	solveCardRushBatchRowSize     = 5
 	solveResultRowSize            = 30
-	solveFailureRowSize           = 23
-	solveFailureConflictRowSize   = 4
+	solveFailureRowSize           = 19
 	solveCardPreExclusionRowSize  = 28
-	solveCardRejectionRowSize     = 18
+	solveCardRejectionRowSize     = 26
 	procDirectionRowSize          = 37
 	procStageRowSize              = 17
 	procScopeRowSize              = 11
@@ -1282,8 +1326,6 @@ type SolveOpRow struct {
 	WorkTypeIdx    uint32
 	HasExtGroup    bool
 	ExtGroupIdx    uint32
-	HasPiece       bool
-	PieceIdx       uint32
 	HasMachine     bool
 	MachineIdx     uint32
 	HasOperator    bool
@@ -1368,13 +1410,7 @@ type SolveFillIssueRow struct {
 	UntilUs     int64
 }
 
-type SolveCardRow struct {
-	Role                         SolveCardRole
-	PubStatus                    SolvePubStatus
-	HasReusedFrom                bool
-	ReusedFrom                   SolveCardRole
-	CutStatus                    SolveCutStatus
-	Relaxed                      bool
+type SolvePlanRow struct {
 	FirstFoundSeq                uint32
 	OriginStage                  SolveStage
 	OriginObjective              SolveObjective
@@ -1383,9 +1419,8 @@ type SolveCardRow struct {
 	DispatchRule                 SolveDispatchRule
 	AtcKNum                      uint32
 	AtcKDen                      uint32
-	HasProfile                   bool
-	ProfileIdx                   uint16
 	CompletionKind               SolveCompletionKind
+	ScopeIdx                     uint32
 	FailedOps                    uint32
 	OverdueCount                 uint32
 	TotalTardinessHi             uint64
@@ -1394,8 +1429,6 @@ type SolveCardRow struct {
 	WeightedTardinessLo          uint64
 	MakespanUs                   int64
 	ChangeoverCount              uint32
-	CompletedBatches             uint32
-	UnscheduledBatches           uint32
 	MakespanInternalUs           int64
 	MachineUsedCount             uint32
 	OperatorUsedCount            uint32
@@ -1404,11 +1437,21 @@ type SolveCardRow struct {
 	OperatorBusyUsTotal          int64
 	OperatorEffectiveBusyUsTotal int64
 	FillCount                    uint32
-	RushCount                    uint32
 	ResultCount                  uint32
 	FailureCount                 uint32
 	PreExcludedCount             uint32
-	HasRejection                 bool
+}
+
+type SolveCardRow struct {
+	Role          SolveCardRole
+	PubStatus     SolvePubStatus
+	HasPlan       bool
+	PlanIdx       uint32
+	HasReusedFrom bool
+	ReusedFrom    SolveCardRole
+	CutStatus     SolveCutStatus
+	RushCount     uint32
+	HasRejection  bool
 }
 
 type SolveCardFillRow struct {
@@ -1437,11 +1480,6 @@ type SolveFailureRow struct {
 	EstimatedEndUs  int64
 	HasSourceOp     bool
 	SourceOpIdx     uint32
-	ConflictCount   uint32
-}
-
-type SolveFailureConflictRow struct {
-	FixedOpIdx uint32
 }
 
 type SolveCardPreExclusionRow struct {
@@ -1456,11 +1494,13 @@ type SolveCardPreExclusionRow struct {
 }
 
 type SolveCardRejectionRow struct {
-	Code        SolveRejectCode
-	OpIdx       uint32
-	SuccOpIdx   uint32
-	SuccStartUs int64
-	SuccBasis   FixedBasis
+	Code             SolveRejectCode
+	OpIdx            uint32
+	SuccOpIdx        uint32
+	SuccStartUs      int64
+	SuccBasis        FixedBasis
+	FailureCount     uint32
+	PreExcludedCount uint32
 }
 
 type ProcDirectionRow struct {
@@ -2321,12 +2361,12 @@ type SolveResponse struct {
 	ProcFirstCompleteSeq   uint32
 	HeldIssues             []HeldIssueRow
 	SolveFillIssues        []SolveFillIssueRow
+	SolvePlans             []SolvePlanRow
 	SolveCards             []SolveCardRow
 	SolveCardFills         []SolveCardFillRow
 	SolveCardRushBatches   []SolveCardRushBatchRow
 	SolveResults           []SolveResultRow
 	SolveFailures          []SolveFailureRow
-	SolveFailureConflicts  []SolveFailureConflictRow
 	SolveCardPreExclusions []SolveCardPreExclusionRow
 	SolveCardRejections    []SolveCardRejectionRow
 	ProcDirections         []ProcDirectionRow
@@ -2405,7 +2445,6 @@ type EvalResponse struct {
 type ProjectRequest struct {
 	OutputMask              uint16
 	Mode                    ProjectMode
-	NeedHitDetails          bool
 	MaxIntersections        uint32
 	MachineCount            uint32
 	OperatorCount           uint32
@@ -2470,7 +2509,6 @@ type ProjectRequest struct {
 
 type ProjectResponse struct {
 	LimitExceeded         bool
-	OverlappedTaskCount   uint32
 	MachineImpacts        []MachineDowntimeImpactRow
 	TaskOverlaps          []TaskDowntimeOverlapRow
 	TaskHits              []TaskDowntimeHitRow
@@ -3489,16 +3527,13 @@ func DecodeSolveRequest(b []byte) (SolveRequest, bool) {
 		if row[46] > 1 {
 			return m, false
 		}
-		if row[51] > 1 {
+		if row[59] > 1 {
 			return m, false
 		}
 		if row[64] > 1 {
 			return m, false
 		}
-		if row[69] > 1 {
-			return m, false
-		}
-		if row[78] > 1 {
+		if row[73] > 1 {
 			return m, false
 		}
 		if row[28] > byte(SolveOpHardSeed) {
@@ -3517,20 +3552,18 @@ func DecodeSolveRequest(b []byte) (SolveRequest, bool) {
 			WorkTypeIdx:    binary.LittleEndian.Uint32(row[32:]),
 			HasExtGroup:    row[36] == 1,
 			ExtGroupIdx:    binary.LittleEndian.Uint32(row[37:]),
-			HasPiece:       row[41] == 1,
-			PieceIdx:       binary.LittleEndian.Uint32(row[42:]),
-			HasMachine:     row[46] == 1,
-			MachineIdx:     binary.LittleEndian.Uint32(row[47:]),
-			HasOperator:    row[51] == 1,
-			OperatorIdx:    binary.LittleEndian.Uint32(row[52:]),
-			WorkUs:         int64(binary.LittleEndian.Uint64(row[56:])),
-			HasMaterialDay: row[64] == 1,
-			MaterialDay:    int32(binary.LittleEndian.Uint32(row[65:])),
-			HasExecRelease: row[69] == 1,
-			ExecReleaseUs:  int64(binary.LittleEndian.Uint64(row[70:])),
-			HasFirstStart:  row[78] == 1,
-			FirstStartUs:   int64(binary.LittleEndian.Uint64(row[79:])),
-			PredCount:      binary.LittleEndian.Uint32(row[87:]),
+			HasMachine:     row[41] == 1,
+			MachineIdx:     binary.LittleEndian.Uint32(row[42:]),
+			HasOperator:    row[46] == 1,
+			OperatorIdx:    binary.LittleEndian.Uint32(row[47:]),
+			WorkUs:         int64(binary.LittleEndian.Uint64(row[51:])),
+			HasMaterialDay: row[59] == 1,
+			MaterialDay:    int32(binary.LittleEndian.Uint32(row[60:])),
+			HasExecRelease: row[64] == 1,
+			ExecReleaseUs:  int64(binary.LittleEndian.Uint64(row[65:])),
+			HasFirstStart:  row[73] == 1,
+			FirstStartUs:   int64(binary.LittleEndian.Uint64(row[74:])),
+			PredCount:      binary.LittleEndian.Uint32(row[82:]),
 		}
 	}
 	b = b[n*solveOpRowSize:]
@@ -3687,7 +3720,7 @@ func DecodeSolveRequest(b []byte) (SolveRequest, bool) {
 }
 
 func EncodeSolveResponse(m SolveResponse) []byte {
-	b := make([]byte, 0, 23+4+len(m.HeldIssues)*heldIssueRowSize+4+len(m.SolveFillIssues)*solveFillIssueRowSize+4+len(m.SolveCards)*solveCardRowSize+4+len(m.SolveCardFills)*solveCardFillRowSize+4+len(m.SolveCardRushBatches)*solveCardRushBatchRowSize+4+len(m.SolveResults)*solveResultRowSize+4+len(m.SolveFailures)*solveFailureRowSize+4+len(m.SolveFailureConflicts)*solveFailureConflictRowSize+4+len(m.SolveCardPreExclusions)*solveCardPreExclusionRowSize+4+len(m.SolveCardRejections)*solveCardRejectionRowSize+4+len(m.ProcDirections)*procDirectionRowSize+4+len(m.ProcStages)*procStageRowSize+4+len(m.ProcScopes)*procScopeRowSize+4+len(m.ProcScopeOps)*procScopeOpRowSize+4+len(m.ProcScopeBatches)*procScopeBatchRowSize+4+len(m.ProcPoints)*procPointRowSize+4+len(m.ProcPointScores)*procPointScoreRowSize)
+	b := make([]byte, 0, 23+4+len(m.HeldIssues)*heldIssueRowSize+4+len(m.SolveFillIssues)*solveFillIssueRowSize+4+len(m.SolvePlans)*solvePlanRowSize+4+len(m.SolveCards)*solveCardRowSize+4+len(m.SolveCardFills)*solveCardFillRowSize+4+len(m.SolveCardRushBatches)*solveCardRushBatchRowSize+4+len(m.SolveResults)*solveResultRowSize+4+len(m.SolveFailures)*solveFailureRowSize+4+len(m.SolveCardPreExclusions)*solveCardPreExclusionRowSize+4+len(m.SolveCardRejections)*solveCardRejectionRowSize+4+len(m.ProcDirections)*procDirectionRowSize+4+len(m.ProcStages)*procStageRowSize+4+len(m.ProcScopes)*procScopeRowSize+4+len(m.ProcScopeOps)*procScopeOpRowSize+4+len(m.ProcScopeBatches)*procScopeBatchRowSize+4+len(m.ProcPoints)*procPointRowSize+4+len(m.ProcPointScores)*procPointScoreRowSize)
 	b = appendBool(b, m.HasSelectedCard)
 	b = binary.LittleEndian.AppendUint32(b, m.SelectedCardIdx)
 	b = binary.LittleEndian.AppendUint32(b, m.ProcBudgetDecodes)
@@ -3715,14 +3748,8 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.AtUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.UntilUs))
 	}
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.SolveCards)))
-	for _, row := range m.SolveCards {
-		b = append(b, byte(row.Role))
-		b = append(b, byte(row.PubStatus))
-		b = appendBool(b, row.HasReusedFrom)
-		b = append(b, byte(row.ReusedFrom))
-		b = append(b, byte(row.CutStatus))
-		b = appendBool(b, row.Relaxed)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.SolvePlans)))
+	for _, row := range m.SolvePlans {
 		b = binary.LittleEndian.AppendUint32(b, row.FirstFoundSeq)
 		b = append(b, byte(row.OriginStage))
 		b = append(b, byte(row.OriginObjective))
@@ -3731,9 +3758,8 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = append(b, byte(row.DispatchRule))
 		b = binary.LittleEndian.AppendUint32(b, row.AtcKNum)
 		b = binary.LittleEndian.AppendUint32(b, row.AtcKDen)
-		b = appendBool(b, row.HasProfile)
-		b = binary.LittleEndian.AppendUint16(b, row.ProfileIdx)
 		b = append(b, byte(row.CompletionKind))
+		b = binary.LittleEndian.AppendUint32(b, row.ScopeIdx)
 		b = binary.LittleEndian.AppendUint32(b, row.FailedOps)
 		b = binary.LittleEndian.AppendUint32(b, row.OverdueCount)
 		b = binary.LittleEndian.AppendUint64(b, row.TotalTardinessHi)
@@ -3742,8 +3768,6 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, row.WeightedTardinessLo)
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.MakespanUs))
 		b = binary.LittleEndian.AppendUint32(b, row.ChangeoverCount)
-		b = binary.LittleEndian.AppendUint32(b, row.CompletedBatches)
-		b = binary.LittleEndian.AppendUint32(b, row.UnscheduledBatches)
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.MakespanInternalUs))
 		b = binary.LittleEndian.AppendUint32(b, row.MachineUsedCount)
 		b = binary.LittleEndian.AppendUint32(b, row.OperatorUsedCount)
@@ -3752,10 +3776,20 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.OperatorBusyUsTotal))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.OperatorEffectiveBusyUsTotal))
 		b = binary.LittleEndian.AppendUint32(b, row.FillCount)
-		b = binary.LittleEndian.AppendUint32(b, row.RushCount)
 		b = binary.LittleEndian.AppendUint32(b, row.ResultCount)
 		b = binary.LittleEndian.AppendUint32(b, row.FailureCount)
 		b = binary.LittleEndian.AppendUint32(b, row.PreExcludedCount)
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.SolveCards)))
+	for _, row := range m.SolveCards {
+		b = append(b, byte(row.Role))
+		b = append(b, byte(row.PubStatus))
+		b = appendBool(b, row.HasPlan)
+		b = binary.LittleEndian.AppendUint32(b, row.PlanIdx)
+		b = appendBool(b, row.HasReusedFrom)
+		b = append(b, byte(row.ReusedFrom))
+		b = append(b, byte(row.CutStatus))
+		b = binary.LittleEndian.AppendUint32(b, row.RushCount)
 		b = appendBool(b, row.HasRejection)
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.SolveCardFills)))
@@ -3785,11 +3819,6 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.EstimatedEndUs))
 		b = appendBool(b, row.HasSourceOp)
 		b = binary.LittleEndian.AppendUint32(b, row.SourceOpIdx)
-		b = binary.LittleEndian.AppendUint32(b, row.ConflictCount)
-	}
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.SolveFailureConflicts)))
-	for _, row := range m.SolveFailureConflicts {
-		b = binary.LittleEndian.AppendUint32(b, row.FixedOpIdx)
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.SolveCardPreExclusions)))
 	for _, row := range m.SolveCardPreExclusions {
@@ -3809,6 +3838,8 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = binary.LittleEndian.AppendUint32(b, row.SuccOpIdx)
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.SuccStartUs))
 		b = append(b, byte(row.SuccBasis))
+		b = binary.LittleEndian.AppendUint32(b, row.FailureCount)
+		b = binary.LittleEndian.AppendUint32(b, row.PreExcludedCount)
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.ProcDirections)))
 	for _, row := range m.ProcDirections {
@@ -4502,10 +4533,7 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 	var m ProjectRequest
 	var n int
 	var ok bool
-	if len(b) < 32 {
-		return m, false
-	}
-	if b[3] > 1 {
+	if len(b) < 31 {
 		return m, false
 	}
 	if b[2] > byte(ProjectModeGanttCriticalChain) {
@@ -4513,13 +4541,12 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 	}
 	m.OutputMask = binary.LittleEndian.Uint16(b[0:])
 	m.Mode = ProjectMode(b[2])
-	m.NeedHitDetails = b[3] == 1
-	m.MaxIntersections = binary.LittleEndian.Uint32(b[4:])
-	m.MachineCount = binary.LittleEndian.Uint32(b[8:])
-	m.OperatorCount = binary.LittleEndian.Uint32(b[12:])
-	m.WindowStartUs = int64(binary.LittleEndian.Uint64(b[16:]))
-	m.WindowEndExclUs = int64(binary.LittleEndian.Uint64(b[24:]))
-	b = b[32:]
+	m.MaxIntersections = binary.LittleEndian.Uint32(b[3:])
+	m.MachineCount = binary.LittleEndian.Uint32(b[7:])
+	m.OperatorCount = binary.LittleEndian.Uint32(b[11:])
+	m.WindowStartUs = int64(binary.LittleEndian.Uint64(b[15:]))
+	m.WindowEndExclUs = int64(binary.LittleEndian.Uint64(b[23:]))
+	b = b[31:]
 	n, b, ok = listRows(b, downtimeInputRowSize)
 	if !ok {
 		return m, false
@@ -5358,9 +5385,8 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 }
 
 func EncodeProjectResponse(m ProjectResponse) []byte {
-	b := make([]byte, 0, 5+4+len(m.MachineImpacts)*machineDowntimeImpactRowSize+4+len(m.TaskOverlaps)*taskDowntimeOverlapRowSize+4+len(m.TaskHits)*taskDowntimeHitRowSize+4+len(m.GanttCriticalTasks)*ganttCriticalTaskRowSize+4+len(m.GanttCriticalEdges)*ganttCriticalEdgeRowSize+4+len(m.CalDayPolicies)*calDayPolicyRowSize+4+len(m.CalDayPolicyWindows)*calDaySpanRowSize+4+len(m.CalDayOwned)*calDayOwnedRowSize+4+len(m.CalDayNaturalDays)*calDayNaturalDayRowSize+4+len(m.CalDayPieces)*calDayPieceRowSize+4+len(m.CalDayDowntimes)*calDaySpanRowSize+4+len(m.RcIssueCounts)*rcIssueCountRowSize+4+len(m.OccSubjectFacts)*occSubjectRowSize+4+len(m.OccQueryFacts)*occQueryRowSize+4+len(m.OccBuckets)*occBucketRowSize+4+len(m.OccCells)*occCellRowSize+4+len(m.OccDayCells)*occDayCellRowSize+4+len(m.OccDetails)*occDetailRowSize+4+len(m.OccSpans)*occSpanRowSize+4+len(m.OccSpanOps)*occOpRowSize+4+len(m.OccSpanRowRanks)*occRowRankRowSize+4+len(m.OccSegments)*occSegmentRowSize+4+len(m.OccConflictSegments)*occConflictSegmentRowSize+4+len(m.OccConflictSegmentOps)*occOpRowSize+4+len(m.ChgScanResults)*chgScanResultRowSize+4+len(m.ChgCovered)*chgCoveredRowSize+4+len(m.ChgEvents)*chgEventRowSize+4+len(m.ChgGaps)*chgGapRowSize+4+len(m.ChgConflicts)*chgConflictRowSize+4+len(m.ChgConsulted)*chgConsultedRowSize+4+len(m.DlvVerdicts)*dlvVerdictRowSize+4+len(m.DlvSummaries)*dlvSummaryRowSize+4+len(m.DlvPairDeltas)*dlvPairDeltaRowSize+4+len(m.DlvOverdueItems)*dlvOverdueItemRowSize+4+len(m.DelayResults)*delayResultRowSize+4+len(m.DelayBuckets)*delayBucketRowSize+4+len(m.DelayProofs)*delayProofRowSize+4+len(m.DelayFocuses)*delayFocusRowSize+4+len(m.DelayFocusMembers)*delayFocusMemberRowSize)
+	b := make([]byte, 0, 1+4+len(m.MachineImpacts)*machineDowntimeImpactRowSize+4+len(m.TaskOverlaps)*taskDowntimeOverlapRowSize+4+len(m.TaskHits)*taskDowntimeHitRowSize+4+len(m.GanttCriticalTasks)*ganttCriticalTaskRowSize+4+len(m.GanttCriticalEdges)*ganttCriticalEdgeRowSize+4+len(m.CalDayPolicies)*calDayPolicyRowSize+4+len(m.CalDayPolicyWindows)*calDaySpanRowSize+4+len(m.CalDayOwned)*calDayOwnedRowSize+4+len(m.CalDayNaturalDays)*calDayNaturalDayRowSize+4+len(m.CalDayPieces)*calDayPieceRowSize+4+len(m.CalDayDowntimes)*calDaySpanRowSize+4+len(m.RcIssueCounts)*rcIssueCountRowSize+4+len(m.OccSubjectFacts)*occSubjectRowSize+4+len(m.OccQueryFacts)*occQueryRowSize+4+len(m.OccBuckets)*occBucketRowSize+4+len(m.OccCells)*occCellRowSize+4+len(m.OccDayCells)*occDayCellRowSize+4+len(m.OccDetails)*occDetailRowSize+4+len(m.OccSpans)*occSpanRowSize+4+len(m.OccSpanOps)*occOpRowSize+4+len(m.OccSpanRowRanks)*occRowRankRowSize+4+len(m.OccSegments)*occSegmentRowSize+4+len(m.OccConflictSegments)*occConflictSegmentRowSize+4+len(m.OccConflictSegmentOps)*occOpRowSize+4+len(m.ChgScanResults)*chgScanResultRowSize+4+len(m.ChgCovered)*chgCoveredRowSize+4+len(m.ChgEvents)*chgEventRowSize+4+len(m.ChgGaps)*chgGapRowSize+4+len(m.ChgConflicts)*chgConflictRowSize+4+len(m.ChgConsulted)*chgConsultedRowSize+4+len(m.DlvVerdicts)*dlvVerdictRowSize+4+len(m.DlvSummaries)*dlvSummaryRowSize+4+len(m.DlvPairDeltas)*dlvPairDeltaRowSize+4+len(m.DlvOverdueItems)*dlvOverdueItemRowSize+4+len(m.DelayResults)*delayResultRowSize+4+len(m.DelayBuckets)*delayBucketRowSize+4+len(m.DelayProofs)*delayProofRowSize+4+len(m.DelayFocuses)*delayFocusRowSize+4+len(m.DelayFocusMembers)*delayFocusMemberRowSize)
 	b = appendBool(b, m.LimitExceeded)
-	b = binary.LittleEndian.AppendUint32(b, m.OverlappedTaskCount)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.MachineImpacts)))
 	for _, row := range m.MachineImpacts {
 		b = binary.LittleEndian.AppendUint32(b, row.MachineIdx)

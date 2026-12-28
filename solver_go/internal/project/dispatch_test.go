@@ -113,7 +113,6 @@ func TestUnclaimedInputsMustBeEmpty(t *testing.T) {
 		want string
 	}{
 		{"模式", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) { r.Mode = wire.ProjectModeTaskIntersectionScan }, "malformed_body"},
-		{"命中明细开关", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) { r.NeedHitDetails = true }, "malformed_body"},
 		{"相交上限", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) { r.MaxIntersections = 1 }, "malformed_body"},
 		{"旧统计窗口起点", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) { r.WindowStartUs = 1 }, "malformed_body"},
 		{"旧统计窗口终点", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) { r.WindowEndExclUs = 1 }, "malformed_body"},

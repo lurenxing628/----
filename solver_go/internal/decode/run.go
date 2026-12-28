@@ -88,7 +88,7 @@ func (d *decoder) drainLinearPenaltyTail() {
 // initReady 建首轮候选集：线性模式是各批的首道待排工序（批次序只含可移动批次，各批都有）；图模式的候选是派工图
 // （CardEnv.DispatchPreds）上待排前道数为 0 的工序。
 func (d *decoder) initReady() {
-	if !d.ranked {
+	if !d.graph {
 		for i := range d.readyPos {
 			d.readyPos[i] = -1
 		}
@@ -121,7 +121,7 @@ func (d *decoder) initReady() {
 func (d *decoder) pickCandidate() candidate {
 	best := d.scoreCandidate(d.ready[0])
 	for _, op := range d.ready[1:] {
-		if d.ranked && !best.key.penalty && d.dec.GraphRanks[op] != best.key.graphRank {
+		if d.graph && !best.key.penalty && d.dec.GraphRanks[op] != best.key.graphRank {
 			break
 		}
 		if c := d.scoreCandidate(op); d.compareKeys(&c.key, &best.key) == -1 { // 派键末项是 OpIdx，两个候选恒不相等
@@ -139,7 +139,7 @@ func (d *decoder) compareRanked(a, b uint32) int {
 
 // addReady 把工序加入候选集：有图优先秩时按 (秩, OpIdx) 有序插入，否则追加在末位。
 func (d *decoder) addReady(op uint32) {
-	if d.ranked {
+	if d.graph {
 		k, _ := slices.BinarySearchFunc(d.ready, op, d.compareRanked)
 		d.ready = slices.Insert(d.ready, k, op)
 		return
@@ -154,7 +154,7 @@ func (d *decoder) removeReady(op uint32) {
 		d.memoOf[op] = 0
 		d.freeSlots = append(d.freeSlots, ref-1)
 	}
-	if d.ranked {
+	if d.graph {
 		if k, found := slices.BinarySearchFunc(d.ready, op, d.compareRanked); found {
 			d.ready = slices.Delete(d.ready, k, k+1)
 		}
@@ -272,8 +272,9 @@ func (d *decoder) fail(op uint32, code wire.SolveFailCode, hasEstEnd bool, estEn
 // 本批的是图阻塞，在本批的就是连带跳过的工序本身或它的同批后继（它们未阻塞时都已列入连带跳过）。
 func (d *decoder) failGraph(op, b uint32) []uint32 {
 	ops := d.c.Request().SolveOps
-	var newlyBlocked, conflicts, skipped []uint32
-	newlyBlocked, conflicts = d.propagate(op, newlyBlocked, conflicts)
+	var newlyBlocked, skipped []uint32
+	var hasConflict bool
+	newlyBlocked, hasConflict = d.propagate(op, newlyBlocked, hasConflict)
 	firstLen := len(newlyBlocked)
 	for _, s := range d.c.PendingOps(b) {
 		if !d.done[s] && !d.blocked[s] {
@@ -281,7 +282,7 @@ func (d *decoder) failGraph(op, b uint32) []uint32 {
 		}
 	}
 	for _, s := range skipped {
-		newlyBlocked, conflicts = d.propagate(s, newlyBlocked, conflicts)
+		newlyBlocked, hasConflict = d.propagate(s, newlyBlocked, hasConflict)
 	}
 	for _, g := range newlyBlocked {
 		d.removeReady(g)
@@ -297,25 +298,15 @@ func (d *decoder) failGraph(op, b uint32) []uint32 {
 		d.failedOps++
 		d.recordFailure(g, wire.SolveFailGraphBlockedAfterFailure, false, 0, true, op)
 	}
-	if len(conflicts) > 0 {
-		slices.Sort(conflicts)
-		conflicts = slices.Compact(conflicts)
-		conflicts = conflicts[:min(len(conflicts), maxConflicts)]
+	if hasConflict {
 		d.recordFailure(op, wire.SolveFailGraphFixedSuccessorOrderConflict, false, 0, false, 0)
-		d.failures[len(d.failures)-1].ConflictCount = uint32(len(conflicts))
-		for _, f := range conflicts {
-			d.conflicts = append(d.conflicts, wire.SolveFailureConflictRow{FixedOpIdx: f})
-		}
 	}
 	return skipped
 }
 
-// maxConflicts 是顺序冲突明细至多列出的固定后继数。
-const maxConflicts = 20
-
 // propagate 从工序 from 起沿派工图的后继深度优先阻塞尚未阻塞的待排工序：撞到本卡固定安排（输入即固定的后继）记顺序冲突、不再往下
 // 传播。新阻塞的工序（含 from 自己）追加进 newlyBlocked。
-func (d *decoder) propagate(from uint32, newlyBlocked, conflicts []uint32) ([]uint32, []uint32) {
+func (d *decoder) propagate(from uint32, newlyBlocked []uint32, hasConflict bool) ([]uint32, bool) {
 	stack := []uint32{from}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
@@ -323,14 +314,14 @@ func (d *decoder) propagate(from uint32, newlyBlocked, conflicts []uint32) ([]ui
 		switch {
 		case d.blocked[cur]:
 		case d.c.IsSeed(int(cur)):
-			conflicts = append(conflicts, cur)
+			hasConflict = true
 		default:
 			d.blocked[cur] = true
 			newlyBlocked = append(newlyBlocked, cur)
 			stack = append(stack, d.c.DispatchSuccs(int(cur))...)
 		}
 	}
-	return newlyBlocked, conflicts
+	return newlyBlocked, hasConflict
 }
 
 // recordFailure 追加一条失败明细。

@@ -10,13 +10,11 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// checkProposal 核一个候选的合法性：批次次序是本卡可移动批次的排列；图优先秩只出在有派工图的卡上、长度是工序行数且只配 SGS；分件卡
-// 没有批次序模式；钉选按工序严格升序、只钉自动派工的本卡待排自制工序、配对是本卡候选里的一对（设备与它的合格人员）；决策已规范化；
-// 来自档案的候选带秩。
-func checkProposal(t *testing.T, card *model.CardEnv, p proposal, where string) {
+// checkProposal 核一个候选的合法性：批次次序是本卡可移动批次的排列；图优先秩只出在有派工图的卡上、长度是工序行数且只配 SGS；
+// 钉选按工序严格升序、只钉自动派工的本卡待排自制工序、配对是本卡候选里的一对（设备与它的合格人员）；决策已规范化。
+func checkProposal(t *testing.T, card *model.CardEnv, d decode.Decision, where string) {
 	t.Helper()
 	req := card.Request()
-	d := p.dec
 	if d.BatchOrder != nil {
 		if got := slices.Sorted(slices.Values(d.BatchOrder)); !slices.Equal(got, card.MovableBatches()) {
 			t.Fatalf("%s：批次次序 %v 不是可移动批次 %v 的排列", where, d.BatchOrder, card.MovableBatches())
@@ -24,9 +22,6 @@ func checkProposal(t *testing.T, card *model.CardEnv, p proposal, where string) 
 	}
 	if d.GraphRanks != nil && (!card.GraphMode() || len(d.GraphRanks) != card.OpCount() || d.Mode != wire.SolveDispatchSgs) {
 		t.Fatalf("%s：图优先秩不合法（GraphMode %v，长度 %d，模式 %d）", where, card.GraphMode(), len(d.GraphRanks), d.Mode)
-	}
-	if card.PieceGraph() && d.Mode != wire.SolveDispatchSgs {
-		t.Fatalf("%s：分件卡出现批次序模式", where)
 	}
 	for i, pin := range d.Pins {
 		op := &req.SolveOps[pin.Op]
@@ -50,9 +45,6 @@ func checkProposal(t *testing.T, card *model.CardEnv, p proposal, where string) 
 	}
 	if d.Mode == wire.SolveDispatchBatchOrder && d.Rule != wire.SolveRuleSlack {
 		t.Fatalf("%s：批次序模式的规则 %d 不是 SLACK", where, d.Rule)
-	}
-	if p.hasProfile && d.GraphRanks == nil {
-		t.Fatalf("%s：来自档案的候选没有图优先秩", where)
 	}
 }
 
@@ -83,27 +75,22 @@ func checkWaveOrder(t *testing.T, o *ops, ranks []uint32, where string) {
 	}
 }
 
-// TestProposalsAreValid：三个车间与两张混合卡（逾期最重的批次或中间批次没有待排工序，可移动批次下标不连续）、全部改进阶段与主目标的三个搜索方向、
+// TestProposalsAreValid：两个车间与两张混合卡（逾期最重的批次或中间批次没有待排工序，可移动批次下标不连续）、全部改进阶段与主目标的三个搜索方向、
 // 线性与带秩（及批次序）当前解上，连续三代收集的每个候选都合法、能解码，且一代不超过槽数。每个阶段都至少收到过候选。
 func TestProposalsAreValid(t *testing.T) {
 	mixed := fxMixedCapShop()
 	mixed.Objective = wire.SolveObjMinWeightedTardiness
-	for _, req := range []wire.SolveRequest{fxFlowShop(), fxPieceShop(), fxCapShop(), fxMixedFlowShop(), mixed} {
+	for _, req := range []wire.SolveRequest{fxFlowShop(), fxCapShop(), fxMixedFlowShop(), mixed} {
 		card := fxCard(t, &req)
 		base := fxConfigured(&card)
-		curs := []attempt{fxAttempt(&card, base, 1)}
-		if !card.PieceGraph() {
-			bo := base
-			bo.Mode = wire.SolveDispatchBatchOrder
-			curs = append(curs, fxAttempt(&card, bo, 2))
-		}
+		bo := base
+		bo.Mode = wire.SolveDispatchBatchOrder
+		curs := []attempt{fxAttempt(&card, base, 1), fxAttempt(&card, bo, 2)}
 		if card.GraphMode() {
 			o := newOps(&card, base)
 			var none uint32
 			for i, p := range fxPropose(&o, fxSeen(&card, base), &none, improveGraphReady, wire.SolveObjMinOverdue, &curs[0], 0, 3) {
-				a := fxAttempt(&card, p.dec, uint32(3+i))
-				a.hasProfile, a.profile = p.hasProfile, p.profile
-				curs = append(curs, a)
+				curs = append(curs, fxAttempt(&card, p, uint32(3+i)))
 			}
 		}
 		ws := decode.NewWorkspace(&card)
@@ -114,7 +101,7 @@ func TestProposalsAreValid(t *testing.T) {
 		for ci := range curs {
 			cur := &curs[ci]
 			for _, stage := range o.stages() {
-				for _, dir := range specOf(req.Objective).targets {
+				for _, dir := range wire.ObjectiveSpecOf(req.Objective).Targets {
 					for gen := range uint32(3) {
 						n := 5 + int(gen)*5
 						ps := fxPropose(&o, seen, &reused, stage, dir, cur, gen, n)
@@ -125,7 +112,7 @@ func TestProposalsAreValid(t *testing.T) {
 						for _, p := range ps {
 							where := fmt.Sprintf("阶段 %d 方向 %d 当前解 %d", stage, dir, ci)
 							checkProposal(t, &card, p, where)
-							d := p.dec
+							d := p
 							out := decode.Decode(&card, &d, &ws)
 							if stage == improveIteratedGreedy && d.GraphRanks != nil {
 								checkWaveOrder(t, &o, d.GraphRanks, where)
@@ -176,8 +163,8 @@ func TestProposalsAreValid(t *testing.T) {
 	}
 	sgsMoves := twoOps.repairMoves(wire.SolveObjMinOverdue, &twoSgs)
 	boMoves := twoOps.repairMoves(wire.SolveObjMinOverdue, &twoBo)
-	hasOrder := func(moves []proposal, want []uint32) bool {
-		return slices.ContainsFunc(moves, func(p proposal) bool { return slices.Equal(p.dec.BatchOrder, want) })
+	hasOrder := func(moves []decode.Decision, want []uint32) bool {
+		return slices.ContainsFunc(moves, func(d decode.Decision) bool { return slices.Equal(d.BatchOrder, want) })
 	}
 	if !hasOrder(sgsMoves, []uint32{0, 1}) || !hasOrder(boMoves, []uint32{0, 1}) {
 		t.Fatalf("两批修补应分别产出 SGS 投影 [0 1] 与批次序交换 [0 1]：sgs=%+v bo=%+v", sgsMoves, boMoves)
@@ -227,28 +214,46 @@ func TestProposalsAreValid(t *testing.T) {
 	chgOps := newOps(&chgCard, chgDec)
 	chgCur := fxAttempt(&chgCard, chgDec, 1)
 	if len(chgOps.activePool(wire.SolveObjMinOverdue)) != len(poolOf(wire.SolveObjMinOverdue)) {
-		t.Fatalf("换型主目标的非分件卡在全部方向都应保留完整档案池")
+		t.Fatalf("换型主目标的卡在全部方向都应保留完整档案池")
 	}
 	chgMoves := chgOps.repairMoves(wire.SolveObjMinChangeover, &chgCur)
-	if slices.ContainsFunc(chgMoves, func(p proposal) bool { return len(p.dec.Pins) > 0 }) {
+	if slices.ContainsFunc(chgMoves, func(d decode.Decision) bool { return len(d.Pins) > 0 }) {
 		t.Fatalf("仅有一对合格机人时不应产生换型资源钉选，得 %+v", chgMoves)
 	}
 	if !hasOrder(chgMoves, []uint32{1, 2, 5, 3, 4, 6}) || hasOrder(chgMoves, []uint32{3, 1, 2, 4, 5, 6}) {
 		t.Fatalf("换型修补应聚合同工种异批 [1 2 5 3 4 6] 且不以固定批为锚点，得 %+v", chgMoves)
 	}
 
-	// 工序空间（分件卡）：非换型方向产出图级拓扑前移（带 GraphRanks），换型方向不产出图级拓扑前移；tardyPick 精确抽取目标数。
-	pReq := fxPieceShop()
-	pReq.SolveBatches[2].DueDay = fxMonday
+	// 工序空间（GraphMode + SGS）：非换型方向产出图级拓扑前移（带 GraphRanks），换型方向不产出图级拓扑前移；tardyPick 精确抽取目标数。
+	pReq := fxCapShop()
 	pCard := fxCard(t, &pReq)
 	pBase := fxConfigured(&pCard)
 	pOps := newOps(&pCard, pBase)
 	pCur := fxAttempt(&pCard, pBase, 1)
-	hasRanks := func(moves []proposal) bool {
-		return slices.ContainsFunc(moves, func(p proposal) bool { return p.dec.GraphRanks != nil })
+	hasRanks := func(moves []decode.Decision) bool {
+		return slices.ContainsFunc(moves, func(d decode.Decision) bool { return d.GraphRanks != nil })
 	}
 	if !hasRanks(pOps.repairMoves(wire.SolveObjMinOverdue, &pCur)) || hasRanks(pOps.repairMoves(wire.SolveObjMinChangeover, &pCur)) {
-		t.Fatalf("分件卡仅应在非换型方向产出图级拓扑前移")
+		t.Fatalf("工序空间仅应在非换型方向产出图级拓扑前移")
+	}
+	// 恰 2 道待排工序边界（len(pending) == 2）：工序空间仍须产出图级拓扑前移。
+	twoGraphReq := twoShop.request()
+	twoGraphReq.GraphSearchEnabled = true
+	twoGraphReq.SolveBatches = []wire.SolveBatchRow{
+		fxBatch(wire.SolvePriorityNormal, fxMonday),
+		fxBatch(wire.SolvePriorityNormal, fxMonday),
+	}
+	twoGraphReq.SolveOps = []wire.SolveOpRow{
+		fxInternal(0, 10, 1, 1, 8*fxHour),
+		fxInternal(1, 20, 1, 1, 2*fxHour),
+	}
+	fxFinalize(&twoGraphReq, nil)
+	twoGraphCard := fxCard(t, &twoGraphReq)
+	twoGraphBase := fxConfigured(&twoGraphCard)
+	twoGraphOps := newOps(&twoGraphCard, twoGraphBase)
+	twoGraphCur := fxAttempt(&twoGraphCard, twoGraphBase, 1)
+	if len(twoGraphOps.pending) != 2 || !hasRanks(twoGraphOps.repairMoves(wire.SolveObjMinOverdue, &twoGraphCur)) {
+		t.Fatalf("恰 2 道待排工序的工序空间应产出图级拓扑前移（pending=%d）", len(twoGraphOps.pending))
 	}
 	pCrit := pOps.critical(wire.SolveObjMinOverdue, &pCur)
 	if picked := pCrit.tardyPick(&rng{state: 1}, 4); len(picked) != 4 {
@@ -270,7 +275,7 @@ func TestProposalsAreValid(t *testing.T) {
 	ruinProps := fxPropose(&pOps, fxSeen(&pCard, pBase), &ruinReused, improveIteratedGreedy, wire.SolveObjMinOverdue, &pCur, 0, 4)
 	distinctRuns := 0
 	for _, prop := range ruinProps {
-		if distinctCount(prop.dec.GraphRanks) == len(pOps.pending) {
+		if distinctCount(prop.GraphRanks) == len(pOps.pending) {
 			distinctRuns++
 		}
 	}
@@ -287,8 +292,8 @@ func TestProposalsAreValid(t *testing.T) {
 	if d, ok := ex.pick(); !ok || d != 0 {
 		t.Fatalf("平局时 explorer.pick 应取方向 0，得 (%d, %t)", d, ok)
 	}
-	// 无资源替代的分件卡（仅图前移非空）交错归并不得因 a/c 为空而越界，非分件多批批次序修补总条数不得突破 batchRepairCap。
-	if merged := interleave3(nil, []proposal{{dec: pBase}}, nil); len(merged) != 1 {
+	// 仅中间切片非空的交错归并不得因 a/c 为空而越界，多批批次序修补总条数不得突破 batchRepairCap。
+	if merged := interleave3(nil, []decode.Decision{pBase}, nil); len(merged) != 1 {
 		t.Fatalf("仅中间切片非空的交错结果应为 1 条，得 %d", len(merged))
 	}
 	capReq := twoShop.request()
@@ -342,7 +347,7 @@ func TestOpsStructuralInvariants(t *testing.T) {
 	}
 	// 后继视图松弛：工序行 2（剩余 26h、交期预算 15h、负松弛）必比工序行 1（剩余 3h、正松弛）更紧迫；
 	// 整批视图与后继视图的剩余工作量应区分批内后续工序（批 1 的 op2 2h→op3 24h：整批视图同为 26h，后继视图 op3 < op2）；
-	// 非分件非换型主目标在非换型方向按精简 4 档运行。
+	// 非换型主目标在非换型方向按精简 4 档运行。
 	gf := o.graphFeatures()
 	if gf.ranks[basisSuccessor][featSlack][1] >= gf.ranks[basisSuccessor][featSlack][0] {
 		t.Fatalf("负松弛工序应比正松弛工序更紧迫：op2 rank=%d >= op1 rank=%d",
@@ -357,7 +362,7 @@ func TestOpsStructuralInvariants(t *testing.T) {
 		t.Fatalf("v1 图加分应正向计入瓶颈机分：bott=%d bonus=%d", gf.bott[0], gf.bonus([4]int64{0, 0, 0, 1}, 0))
 	}
 	if len(o.activePool(wire.SolveObjMinOverdue)) != 4 {
-		t.Fatalf("非分件非换型卡在逾期方向应使用 4 档档案池，得 %d", len(o.activePool(wire.SolveObjMinOverdue)))
+		t.Fatalf("非换型卡在逾期方向应使用 4 档档案池，得 %d", len(o.activePool(wire.SolveObjMinOverdue)))
 	}
 	rc := residualCapacity{internal: true, has: true, window: 4 * featureHourUs * model.FullEffBp, rest: 4 * featureHourUs * model.FullEffBp}
 	if df := o.dueFeatureOf(rc, 0, 0, featureHourUs, 4*featureHourUs, true); df.gate.Hi != 0 || df.gate.Lo != 0 {
@@ -432,9 +437,9 @@ func TestOpsStructuralInvariants(t *testing.T) {
 		t.Fatalf("同资源双侧阻塞应只保留一条阻塞边 0→1 并合并掩码：edges=%+v sides=%v", crit.edges, crit.sides)
 	}
 	pins := cOps.tardyResourceMoves(wire.SolveObjMinOverdue, &cCur)
-	if len(pins) != resourceRepairDefault || pins[0].dec.Pins[0] == cBase.Pins[0] || pins[1].dec.Pins[0] == cBase.Pins[0] ||
-		(pins[2].dec.Pins[1] == cBase.Pins[1] && pins[2].dec.Pins[4] == cBase.Pins[4]) ||
-		(pins[3].dec.Pins[1] == cBase.Pins[1] && pins[3].dec.Pins[4] == cBase.Pins[4]) {
+	if len(pins) != resourceRepairDefault || pins[0].Pins[0] == cBase.Pins[0] || pins[1].Pins[0] == cBase.Pins[0] ||
+		(pins[2].Pins[1] == cBase.Pins[1] && pins[2].Pins[4] == cBase.Pins[4]) ||
+		(pins[3].Pins[1] == cBase.Pins[1] && pins[3].Pins[4] == cBase.Pins[4]) {
 		t.Fatalf("因果阻塞锚点 op0 应先出 2 条、补齐优先逾期批 op1/op4 且总计 %d 条，得 %+v", resourceRepairDefault, pins)
 	}
 	ptReq := fxFlowShop()
@@ -467,7 +472,7 @@ func TestOpsStructuralInvariants(t *testing.T) {
 		}
 	}
 
-	// 非分件卡换型资源修补：不带图优先秩上限为 resourceRepairChangeover(6)，带图优先秩收紧为 resourceRepairRanked(2)。
+	// 换型资源修补：不带图优先秩上限为 resourceRepairChangeover(6)，带图优先秩收紧为 resourceRepairRanked(2)。
 	rkShop := fxShop{
 		machines: 2, operators: 2,
 		types: [][2]uint32{{0, 1}, {0, 2}, {1, 1}, {1, 2}},
@@ -497,7 +502,7 @@ func TestOpsStructuralInvariants(t *testing.T) {
 	rkRankedView := rkOps.machineView(&rkRanked)
 	if unrankedN, rankedN := len(rkOps.changeoverResourceMoves(&rkUnranked, &rkUnrankedView)),
 		len(rkOps.changeoverResourceMoves(&rkRanked, &rkRankedView)); unrankedN <= resourceRepairRanked || rankedN != resourceRepairRanked {
-		t.Fatalf("非分件换型资源修补带秩应限 %d 条、不带秩应超 %d 条：unranked=%d ranked=%d",
+		t.Fatalf("换型资源修补带秩应限 %d 条、不带秩应超 %d 条：unranked=%d ranked=%d",
 			resourceRepairRanked, resourceRepairRanked, unrankedN, rankedN)
 	}
 }

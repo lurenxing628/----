@@ -11,7 +11,6 @@ class BatchOperation:
     id: int
     op_code: str
     batch_id: str
-    piece_id: Optional[str]
     seq: int
     op_type_id: Optional[str]
     op_type_name: str

@@ -46,7 +46,7 @@ func (o *ops) ruins(dir wire.SolveObjective, cur *attempt, r *rng, g *gather) {
 				dual := dir != wire.SolveObjMinChangeover && chain.risky && wave%2 == 0
 				dec = o.waveDecision(withRule(cur.dec, rules[wave%len(rules)]), chain, at, at+width, dual)
 			}
-			o.offer(g, proposal{dec: dec})
+			o.offer(g, dec)
 		}
 		return
 	}
@@ -55,7 +55,7 @@ func (o *ops) ruins(dir wire.SolveObjective, cur *attempt, r *rng, g *gather) {
 		return
 	}
 	for j := range g.n {
-		o.offer(g, proposal{dec: o.batchRuin(cur, order, r, destroySizes[j%len(destroySizes)])})
+		o.offer(g, o.batchRuin(cur, order, r, destroySizes[j%len(destroySizes)]))
 	}
 }
 

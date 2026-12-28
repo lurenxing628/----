@@ -113,8 +113,8 @@ func sameArrangement(a, b *cardOut) bool {
 		a.facts == b.facts
 }
 
-// TestReuseKeepsArrangement 核复用卡：复用卡沿用来源卡的安排、出处、保留集、预隔离与（非零的）资源事实；B 卡专属的切点结论、松弛
-// 与未达标急单不随复用转移（C 复用松弛后的 B、C 复用带未达标急单的 B），B 复用 A 时切点结论是 B 自己的。
+// TestReuseKeepsArrangement 核复用卡：复用卡沿用来源卡的安排、出处、保留集、预隔离与（非零的）资源事实；B 卡专属的切点结论与未达标急
+// 单不随复用转移（C 复用松弛后的 B、C 复用带未达标急单的 B），B 复用 A 时切点结论是 B 自己的。
 func TestReuseKeepsArrangement(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -138,14 +138,14 @@ func TestReuseKeepsArrangement(t *testing.T) {
 		if !sameArrangement(src, dst) {
 			t.Errorf("%s：复用卡 %+v 没沿用来源卡 %+v", c.name, *dst, *src)
 		}
-		if dst.cut != c.dstCut || dst.relaxed || dst.rush != nil {
-			t.Errorf("%s：复用卡的切点结论 %d、松弛 %t、未达标急单 %v", c.name, dst.cut, dst.relaxed, dst.rush)
+		if dst.cut != c.dstCut || dst.rush != nil {
+			t.Errorf("%s：复用卡的切点结论 %d、未达标急单 %v", c.name, dst.cut, dst.rush)
 		}
 	}
 	relaxed, _, _ := strategyCardsOf(t, "松弛")
 	unmet, _, _ := strategyCardsOf(t, "急单全不达标")
-	if !relaxed[1].relaxed || len(unmet[1].rush) == 0 {
-		t.Fatalf("样例应让 B 卡松弛（%t）、带未达标急单（%v）", relaxed[1].relaxed, unmet[1].rush)
+	if relaxed[1].cut != wire.SolveCutRelaxedFeasible || len(unmet[1].rush) == 0 {
+		t.Fatalf("样例应让 B 卡松弛（cut=%d）、带未达标急单（%v）", relaxed[1].cut, unmet[1].rush)
 	}
 }
 
@@ -217,8 +217,8 @@ func TestDirectionWinners(t *testing.T) {
 	byTardiness := decodeOrder(&st, &rt, 3, 2, 1, 0)
 	byChangeover := decodeOrder(&st, &rt, 1, 0, 3, 2)
 	tie := out(&rt, byOverdue, byOverdue)
-	unavailable := st.unavailable(wire.SolveCardInsertOnly, wire.SolveSortPriority, wire.SolveStageInsertOnly)
-	tie = []cardOut{unavailable, tie[1], reuse(tie[1], wire.SolveCardGlobalReoptimize, wire.SolveCardRushMinimalShift)}
+	unavail := unavailable(wire.SolveCardInsertOnly)
+	tie = []cardOut{unavail, tie[1], reuse(tie[1], wire.SolveCardGlobalReoptimize, wire.SolveCardRushMinimalShift)}
 
 	sp, rp := chassisSolver(t, partialShop())
 	five := decodeOrder(&sp, &rp, 4, 1, 0, 3, 2)
@@ -274,9 +274,9 @@ func TestDirectionWinners(t *testing.T) {
 		{"只看最高覆盖层", out(&rp, fast, six, third), chosen(1, 1, 1)},
 		{"工序数相同比完整批次数", out(&rp, fourThree, fourFour), chosen(1, 1, 1)},
 		{"完整胜过不完整", out(&rc, part, whole), chosen(1, 1, 1)},
-		{"层内评分范围不同", append(out(&rp, five, other), unavailable), none(wire.SolveWinnerPartialScopesIncomparable)},
-		{"层内分量未知", append(out(&ru, unknownFive, unknownOther), unavailable), none(wire.SolveWinnerScoreComponentsUnavailable)},
-		{"没有有效卡", append(out(&rz, rejected, rejectedToo), unavailable), none(wire.SolveWinnerScoreComponentsUnavailable)},
+		{"层内评分范围不同", append(out(&rp, five, other), unavail), none(wire.SolveWinnerPartialScopesIncomparable)},
+		{"层内分量未知", append(out(&ru, unknownFive, unknownOther), unavail), none(wire.SolveWinnerScoreComponentsUnavailable)},
+		{"没有有效卡", append(out(&rz, rejected, rejectedToo), unavail), none(wire.SolveWinnerScoreComponentsUnavailable)},
 	}
 	for _, c := range cases {
 		if got := directionWinners(c.cards); got != c.want {

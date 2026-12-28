@@ -170,7 +170,7 @@ func cardOf(t *testing.T, req *wire.SolveRequest) model.CardEnv {
 // configured 是请求配置的构造决策（派工模式取请求的配置）。
 func configured(req *wire.SolveRequest) Decision { return decisionFor(req, req.DispatchMode) }
 
-// decisionFor 是请求在派工模式 mode 下的构造决策（口径同 search.configured；活动分件图强制 SGS 要看卡，由调用方给 mode）：批次序
+// decisionFor 是请求在派工模式 mode 下的构造决策（口径同 search.configured）：批次序
 // 不读派工规则，取 SLACK、k 为 0；SGS + ATC 的 k 默认 2/1；Weighted 带请求的量化权重。
 func decisionFor(req *wire.SolveRequest, mode wire.SolveDispatchMode) Decision {
 	d := Decision{Mode: mode, Sort: req.SortStrategy, Rule: req.DispatchRule}
@@ -226,7 +226,7 @@ var completionNames = map[wire.SolveCompletionKind]string{
 	wire.SolveComplete: "完整", wire.SolvePartialKnown: "部分已知", wire.SolvePartialUnknown: "部分未知",
 }
 
-// render 把一趟解码写成可读文本：求解前隔离、结果、失败、冲突按各自顺序，OpID 取请求工序行，时刻按周几写，时长按小时或分钟写；
+// render 把一趟解码写成可读文本：求解前隔离、结果、失败按各自顺序，OpID 取请求工序行，时刻按周几写，时长按小时或分钟写；
 // 最后是指标与评分范围（有结果的工序 OpID 与完工批次下标）。
 func render(req *wire.SolveRequest, c *model.CardEnv, out Outcome) string {
 	var lines []string
@@ -259,13 +259,7 @@ func render(req *wire.SolveRequest, c *model.CardEnv, out Outcome) string {
 		if f.HasSourceOp {
 			line += fmt.Sprintf(" 源%d", id(f.SourceOpIdx))
 		}
-		if f.ConflictCount > 0 {
-			line += fmt.Sprintf(" 冲突%d", f.ConflictCount)
-		}
 		lines = append(lines, line)
-	}
-	for _, x := range out.Conflicts {
-		lines = append(lines, fmt.Sprintf("冲突固定 %d", id(x.FixedOpIdx)))
 	}
 	m := out.Metrics
 	tardiness := func(v num.U128) string {
@@ -274,8 +268,8 @@ func render(req *wire.SolveRequest, c *model.CardEnv, out Outcome) string {
 		}
 		return durationText(int64(v.Lo))
 	}
-	lines = append(lines, fmt.Sprintf("指标 %s 完工批%d 未排批%d 失败%d 超期%d 拖期%s 加权%s 跨度%s 换型%d",
-		completionNames[m.CompletionKind], m.CompletedBatches, m.UnscheduledBatches, m.FailedOps, m.OverdueCount,
+	lines = append(lines, fmt.Sprintf("指标 %s 失败%d 超期%d 拖期%s 加权%s 跨度%s 换型%d",
+		completionNames[m.CompletionKind], m.FailedOps, m.OverdueCount,
 		tardiness(m.TotalTardiness), tardiness(m.WeightedTardiness), durationText(m.MakespanUs), m.ChangeoverCount))
 	var scheduled []string
 	for _, op := range out.Scope.ScheduledOps {

@@ -218,11 +218,13 @@ func TestSeedRunStartBySource(t *testing.T) {
 	}
 }
 
-// TestSeedPredecessorBoundTopTwo：前道完工下界沿工艺图取可达的最晚完工（(完工, 工序序号) 更大者），同刻同序号时先汇入的前道胜。
+// TestSeedPredecessorBoundTopTwo：线性工艺链上前道完工下界取可达异组最晚完工（(完工, 工序序号) 更大者），同组前道跳过并改取
+// 次晚异组端点，同刻完工时工序序号大者胜（同组合并周期破平见 TestSeedPredecessorMergedExternalGroup）。
 func TestSeedPredecessorBoundTopTwo(t *testing.T) {
 	w := newWorld(wire.PreflightModeEvaluate, 1, 1)
-	a, b := w.op(), w.op()
-	c := w.op(a, b)
+	a := w.op()
+	b := w.op(a)
+	c := w.op(b)
 	d := w.op(c)
 	for _, row := range []int{a, b} {
 		w.internal(row, hourUs, 0, 0)
@@ -247,11 +249,30 @@ func TestSeedPredecessorBoundTopTwo(t *testing.T) {
 	if got := run(t, w).SeedIssues; !slices.Equal(got, want) {
 		t.Fatalf("同刻完工 %+v，期望 %+v", got, want)
 	}
-	// 同刻且同序号（分件的并行支路）时先汇入的前道胜：c 的前道按 a、b 先后汇入。
-	w.req.PfOps[b].Seq = w.req.PfOps[a].Seq
-	want[0].RelatedOpIdx = uint32(a)
+	// 异组 TopTwo：线性链 a(无组 11:00) → b(组 7 正工时同刻确认完工、重排处置未证 12:00，宿主不给同组未报工成员派生组周期) →
+	// c(组 7 种子 09:00–13:00，与 b 共享组周期 4h) → d(无组 种子 10:00–11:00)；c 跳过同组 b 取异组次槽 a(11:00)，d 取首槽 b(12:00)。
+	w = newWorld(wire.PreflightModeEvaluate, 1, 1)
+	a = w.op()
+	b = w.op(a)
+	c = w.op(b)
+	d = w.op(c)
+	w.internal(a, hourUs, 0, 0)
+	w.mandatory(a)
+	w.ledger(a, wire.PfLedgerCompleted, at(monday, 8), at(monday, 11), 0, 0)
+	w.external(b, 4*hourUs)
+	w.group(b, 7)
+	w.unresolved(b, wire.PfLedgerConfirmedUnresolved, at(monday, 12), at(monday, 12))
+	w.external(c, 4*hourUs)
+	w.group(c, 7)
+	w.externalSeed(w.seed(c, wire.PfSeedFreezeWindow, at(monday, 9), at(monday, 13), 0, 0, 0), 4*hourUs)
+	w.internal(d, hourUs, 0, 0)
+	w.seed(d, wire.PfSeedFreezeWindow, at(monday, 10), at(monday, 11), hourUs, 0, 0)
+	want = []wire.HeldIssueRow{
+		{HeldIdx: 0, Code: wire.PfSeedPredecessorFinish, RelatedOpIdx: uint32(a), AtUs: at(monday, 11), PredBasis: wire.PfFinishCompleted},
+		{HeldIdx: 1, Code: wire.PfSeedPredecessorFinish, RelatedOpIdx: uint32(b), AtUs: at(monday, 12), PredBasis: wire.PfFinishCompleted},
+	}
 	if got := run(t, w).SeedIssues; !slices.Equal(got, want) {
-		t.Fatalf("同刻同序号 %+v，期望 %+v", got, want)
+		t.Fatalf("异组较晚端点 %+v，期望 %+v", got, want)
 	}
 }
 

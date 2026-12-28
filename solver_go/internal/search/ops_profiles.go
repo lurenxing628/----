@@ -86,10 +86,7 @@ func (o *ops) multiStarts() []decode.Decision {
 			orders = append(orders, order)
 		}
 	}
-	modes := []wire.SolveDispatchMode{o.base.Mode}
-	if !o.card.PieceGraph() {
-		modes = append(modes, otherMode(o.base.Mode))
-	}
+	modes := []wire.SolveDispatchMode{o.base.Mode, otherMode(o.base.Mode)}
 	var out []decode.Decision
 	for _, m := range modes {
 		rules := []ruleSpec{{rule: wire.SolveRuleSlack}}
@@ -110,7 +107,7 @@ func (o *ops) multiStarts() []decode.Decision {
 // profiles 是多起点的一代：规格表与方向无关，全卡共用游标 profileNext 逐条推进，收满本代或表尽为止。
 func (o *ops) profiles(g *gather) {
 	for !g.full() && o.profileNext < len(o.starts) {
-		o.offer(g, proposal{dec: o.starts[o.profileNext]})
+		o.offer(g, o.starts[o.profileNext])
 		o.profileNext++
 	}
 }

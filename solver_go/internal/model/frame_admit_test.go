@@ -198,7 +198,6 @@ func TestAdmitFrameOpRows(t *testing.T) {
 		{"同序号按 OpIdx 排名次", func(r *wire.SolveRequest) { r.SolveOps[2].Seq = 2 }, 0, 0},
 		{"序号跳跃不改名次序", func(r *wire.SolveRequest) { r.SolveOps[2].Seq = 100 }, 0, 0},
 		{"无工种带工种号", func(r *wire.SolveRequest) { r.SolveOps[1].WorkTypeIdx = 1 }, bad, 1},
-		{"无分件带分件号", func(r *wire.SolveRequest) { r.SolveOps[1].PieceIdx = 1 }, bad, 1},
 		{"组号越界", func(r *wire.SolveRequest) { r.SolveOps[4].ExtGroupIdx = 1 }, bad, 4},
 		{"无组带组号", func(r *wire.SolveRequest) { r.SolveOps[1].ExtGroupIdx = 1 }, bad, 1},
 		{"自制带组", func(r *wire.SolveRequest) { r.SolveOps[0].HasExtGroup = true }, bad, 0},

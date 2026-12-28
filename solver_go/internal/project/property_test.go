@@ -53,8 +53,8 @@ func (sc scenario) summary() wire.ProjectRequest {
 	return req
 }
 
-func (sc scenario) scan(details bool, limit uint32) wire.ProjectRequest {
-	return scanRequest(sc.machines, details, limit, sc.dts, sc.tasks)
+func (sc scenario) scan(limit uint32) wire.ProjectRequest {
+	return scanRequest(sc.machines, limit, sc.dts, sc.tasks)
 }
 
 // randomScenario 在 dayBase 起 24µs 的小范围里造停机与任务，端点一半概率吸附到已有端点 ±1µs，
@@ -114,7 +114,7 @@ func randomScenario(r *splitMix) scenario {
 	return sc
 }
 
-// verifyScenario 跑模式 0、模式 1 明细与计数，逐表对拍并核对不变量；模式 1 先不设上限核一遍，
+// verifyScenario 跑模式 0 与模式 1，逐表对拍并核对不变量；模式 1 先不设上限核一遍，
 // 给定的上限另有取值时再核一遍。返回不设上限时的全表命中条数。
 func verifyScenario(t *testing.T, label string, sc scenario, limit uint32) int {
 	t.Helper()
@@ -134,21 +134,15 @@ func verifyScenario(t *testing.T, label string, sc scenario, limit uint32) int {
 	return len(unlimited.TaskHits)
 }
 
-// verifyScan 在上限 limit 下跑模式 1 明细与计数并逐表对拍；两种子模式的计数与超限必须一致，没超限时核对明细不变量。
-// 返回已与对拍器一致的明细结果。
+// verifyScan 在上限 limit 下跑模式 1 并逐表对拍；没超限时核对明细不变量，返回已与对拍器一致的结果。
 func verifyScan(t *testing.T, label string, sc scenario, limit uint32) wire.ProjectResponse {
 	t.Helper()
-	detailedReq, countedReq := sc.scan(true, limit), sc.scan(false, limit)
-	detailed := requireOracle(t, label+" 模式1明细", detailedReq, expectScan(detailedReq))
-	counted := requireOracle(t, label+" 模式1计数", countedReq, expectScan(countedReq))
-	if detailed.OverlappedTaskCount != counted.OverlappedTaskCount || detailed.LimitExceeded != counted.LimitExceeded {
-		t.Fatalf("%s 上限 %d: 明细与计数口径不一致 overlapped %d/%d limit %t/%t", label, limit,
-			detailed.OverlappedTaskCount, counted.OverlappedTaskCount, detailed.LimitExceeded, counted.LimitExceeded)
+	req := sc.scan(limit)
+	got := requireOracle(t, label+" 模式1", req, expectScan(req))
+	if !got.LimitExceeded {
+		checkScanInvariants(t, label, req, got)
 	}
-	if !detailed.LimitExceeded {
-		checkScanInvariants(t, label, detailedReq, detailed)
-	}
-	return detailed
+	return got
 }
 
 func checkSummaryInvariants(t *testing.T, label string, req wire.ProjectRequest, resp wire.ProjectResponse) {
@@ -353,13 +347,11 @@ func TestProjectMatchesBruteForce(t *testing.T) {
 				cov.add(step.name, false)
 				continue
 			}
-			for _, details := range []bool{true, false} {
-				got, _, ok := Run(sc.scan(details, uint32(step.limit)))
-				if !ok || got.LimitExceeded != (step.limit < k) {
-					t.Fatalf("%s: 命中 %d 条、上限 %d 时准入 ok=%t、LimitExceeded=%t", label, k, step.limit, ok, got.LimitExceeded)
-				}
-				cov.add(step.name, k > 0)
+			got, _, ok := Run(sc.scan(uint32(step.limit)))
+			if !ok || got.LimitExceeded != (step.limit < k) {
+				t.Fatalf("%s: 命中 %d 条、上限 %d 时准入 ok=%t、LimitExceeded=%t", label, k, step.limit, ok, got.LimitExceeded)
 			}
+			cov.add(step.name, k > 0)
 		}
 		cov.observe(sc)
 		cov.observeTrees(t, sc)

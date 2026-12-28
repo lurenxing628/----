@@ -41,9 +41,9 @@ func summaryRequest(machines uint32, ws, we int64, dts []wire.DowntimeInputRow, 
 	}
 }
 
-func scanRequest(machines uint32, details bool, limit uint32, dts []wire.DowntimeInputRow, tasks []wire.TaskInputRow) wire.ProjectRequest {
+func scanRequest(machines uint32, limit uint32, dts []wire.DowntimeInputRow, tasks []wire.TaskInputRow) wire.ProjectRequest {
 	return wire.ProjectRequest{
-		OutputMask: wire.BitDowntimeOverlap, Mode: wire.ProjectModeTaskIntersectionScan, NeedHitDetails: details,
+		OutputMask: wire.BitDowntimeOverlap, Mode: wire.ProjectModeTaskIntersectionScan,
 		MaxIntersections: limit, MachineCount: machines, Downtimes: dts, Tasks: tasks,
 	}
 }
@@ -131,13 +131,13 @@ func clock(us int64) string {
 	return text
 }
 
-// render 把响应写成逐行可读文本；明细模式下每条任务后面紧跟它在 TaskHits 里的那一段命中。
+// render 把响应写成逐行可读文本；每条任务后面紧跟它在 TaskHits 里的那一段命中。
 func render(resp wire.ProjectResponse) string {
 	var b strings.Builder
 	if resp.LimitExceeded {
 		b.WriteString("limit_exceeded\n")
 	}
-	fmt.Fprintf(&b, "overlapped=%d tables=%d/%d/%d\n", resp.OverlappedTaskCount, len(resp.MachineImpacts), len(resp.TaskOverlaps), len(resp.TaskHits))
+	fmt.Fprintf(&b, "tables=%d/%d/%d\n", len(resp.MachineImpacts), len(resp.TaskOverlaps), len(resp.TaskHits))
 	for _, m := range resp.MachineImpacts {
 		fmt.Fprintf(&b, "machine %d raw=%d merged=%s overlap=%s pairs=%d\n", m.MachineIdx, m.RawCount, dur(m.MergedWindowUs), dur(m.OverlapUs), m.OverlapPairCount)
 	}
@@ -165,7 +165,7 @@ func outcome(req wire.ProjectRequest) string {
 
 // sameResponse 逐字段比较两份完整响应，停机投影与甘特关键链的表都在内。
 func sameResponse(a, b wire.ProjectResponse) bool {
-	return a.LimitExceeded == b.LimitExceeded && a.OverlappedTaskCount == b.OverlappedTaskCount &&
+	return a.LimitExceeded == b.LimitExceeded &&
 		slices.Equal(a.MachineImpacts, b.MachineImpacts) && slices.Equal(a.TaskOverlaps, b.TaskOverlaps) &&
 		slices.Equal(a.TaskHits, b.TaskHits) &&
 		slices.Equal(a.GanttCriticalTasks, b.GanttCriticalTasks) && slices.Equal(a.GanttCriticalEdges, b.GanttCriticalEdges)
@@ -324,17 +324,14 @@ func expectScan(req wire.ProjectRequest) wire.ProjectResponse {
 			return wire.ProjectResponse{LimitExceeded: true}
 		}
 		if len(hits) > 0 {
-			resp.OverlappedTaskCount++
 			var parts []span
 			for _, h := range hits {
 				parts = append(parts, span{h.OverlapStartUs, h.OverlapEndUs})
 			}
 			row.UnionOverlapUs = unionLength(parts)
 		}
-		if req.NeedHitDetails {
-			resp.TaskOverlaps = append(resp.TaskOverlaps, row)
-			resp.TaskHits = append(resp.TaskHits, hits...)
-		}
+		resp.TaskOverlaps = append(resp.TaskOverlaps, row)
+		resp.TaskHits = append(resp.TaskHits, hits...)
 	}
 	return resp
 }

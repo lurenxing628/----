@@ -46,12 +46,15 @@ type delayResIndex struct {
 	operators [][]*delayResTimeline // [sourceIdx][operatorIdx]
 }
 
-func buildDelayResIndex(req *wire.ProjectRequest, in delayInput, cal calendar.Calendar) delayResIndex {
+func buildDelayResIndex(req *wire.ProjectRequest, in delayInput, cal calendar.Calendar, neededSources []bool) delayResIndex {
 	nSrc := len(req.DelaySources)
 	machines := make([][]*delayResTimeline, nSrc)
 	operators := make([][]*delayResTimeline, nSrc)
 
 	for si := 0; si < nSrc; si++ {
+		if !neededSources[si] {
+			continue
+		}
 		srcMembers := req.DelaySourceMembers[in.sourceMemberOff[si]:in.sourceMemberOff[si+1]]
 		if len(srcMembers) == 0 {
 			continue
@@ -120,7 +123,7 @@ func newDelayResTimeline(cap uint8, members []delayResMember) *delayResTimeline 
 		for ; i < len(byOp) && byOp[i].opIdx == op; i++ {
 			scratch = append(scratch, calendar.Span{StartUs: byOp[i].lo, EndUs: byOp[i].hi})
 		}
-		for _, m := range occUnion(scratch) {
+		for _, m := range occUnionOrdered(scratch) {
 			opSpans = append(opSpans, delayOpSpan{opIdx: op, lo: m.StartUs, hi: m.EndUs})
 		}
 	}

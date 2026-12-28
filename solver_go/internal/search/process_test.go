@@ -21,7 +21,7 @@ func TestScoreOfFollowsObjectiveSpecs(t *testing.T) {
 		Scope: decode.Scope{ScheduledOps: []uint32{0, 1, 2}, CompleteBatches: []uint32{0}, ComponentsKnown: true},
 		Metrics: decode.Metrics{
 			CompletionKind: wire.SolvePartialKnown, FailedOps: 4, OverdueCount: 1, TotalTardiness: h(3), WeightedTardiness: h(9),
-			MakespanUs: 26 * hourUs, ChangeoverCount: 2, CompletedBatches: 1, UnscheduledBatches: 1,
+			MakespanUs: 26 * hourUs, ChangeoverCount: 2,
 		},
 	}
 	cases := []struct {
@@ -42,7 +42,7 @@ func TestScoreOfFollowsObjectiveSpecs(t *testing.T) {
 	unknown := out
 	unknown.Scope.ComponentsKnown, unknown.Metrics.CompletionKind = false, wire.SolvePartialUnknown
 	for _, c := range cases {
-		if got := specOf(c.obj).targets; got != c.targets {
+		if got := wire.ObjectiveSpecOf(c.obj).Targets; got != c.targets {
 			t.Fatalf("目标 %d 的方向序 %v，期望 %v", c.obj, got, c.targets)
 		}
 		sc := scoreOf(&out, c.obj)
@@ -218,7 +218,8 @@ func TestProcessGolden(t *testing.T) {
 	}
 	cards := []cardOut{{status: wire.SolvePubValid, found: found[7]}, {status: wire.SolvePubValid, found: found[5]}}
 	var resp wire.SolveResponse
-	s.process(&resp, cards, directionWinners(cards))
+	scopes := scopeTable{index: map[string]uint32{}}
+	s.process(&resp, cards, directionWinners(cards), &scopes)
 	want := `dir obj=1 status=1 allot=61 used=8 imp=true:4..8 win=true:0:0 events=6
   stage 1 seq=1..1 n=1 imp=0
   stage 5 seq=2..4 n=3 imp=1
@@ -274,7 +275,8 @@ func TestProcessUnknownComponentsWithoutWinner(t *testing.T) {
 	commitOn(&s, &r, wire.SolveStageIteratedGreedy, main, orderDecision(3, 1, 0, 4, 2))
 	cards := []cardOut{{status: wire.SolvePubValid, found: wider}}
 	var resp wire.SolveResponse
-	s.process(&resp, cards, directionWinners(cards))
+	scopes := scopeTable{index: map[string]uint32{}}
+	s.process(&resp, cards, directionWinners(cards), &scopes)
 	want := `dir obj=2 status=1 allot=61 used=4 imp=false:0..0 win=false:0:1 events=2
   stage 5 seq=1..2 n=2 imp=0
   stage 7 seq=3..3 n=1 imp=0

@@ -8,8 +8,8 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// randomGantt 在 dayBase 起几十微秒的小范围里按排产安排的形态造一张甘特请求：1～9 条任务，工艺前驱沿一个随机拓扑序
-// 从前面的任务里挑。五分之一的有前驱任务是合并外协组的后道：不占资源，起止与第一个前驱相同。其余任务有 0～3 段资源
+// randomGantt 在 dayBase 起几十微秒的小范围里按排产安排的形态造一张甘特请求：1～12 条任务，沿一个随机拓扑排列拆成若干线性
+// 工艺链（每条任务至多一个直接工艺前驱与一个直接工艺后继）。五分之一的有前驱任务是合并外协组的后道：不占资源，起止与前驱相同。其余任务有 0～3 段资源
 // 占用，同一任务的段按先后排、首尾相接或留空档，段上设备与人员各有五分之一不占，不同任务的段在同一资源上照常重叠；
 // 有段的任务区间取执行种子的首段起点到末段终点、续作或暂停余量的末段，或末段终点上的零时长余量，没有段的是点事件或
 // 正时长外协任务。cyclic 为真时再让两条任务互为前驱（或一条任务以自己为前驱），使前驱关系成环。
@@ -43,12 +43,15 @@ func randomGantt(r *splitMix, cyclic bool) wire.ProjectRequest {
 		ranks[i], ranks[k] = ranks[k], i
 	}
 	preds := make([][]uint32, n)
-	for k, task := range perm {
-		for _, p := range perm[:k] {
-			if len(preds[task]) < 3 && r.intn(3) == 0 {
-				preds[task] = append(preds[task], uint32(p))
-			}
+	var tails []int
+	for _, task := range perm {
+		if len(tails) == 0 || r.intn(3) == 0 {
+			tails = append(tails, task)
+			continue
 		}
+		ci := r.intn(len(tails))
+		preds[task] = []uint32{uint32(tails[ci])}
+		tails[ci] = task
 	}
 	intervals := make([][2]int64, n)
 	segs := make([][]wire.GanttSegmentInputRow, n)

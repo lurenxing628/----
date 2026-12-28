@@ -82,7 +82,7 @@ func bruteDowntimeCovers(dts []wire.DowntimeInputRow, machIdx uint32, lo, hi int
 
 const (
 	propOfficialArchiveMissing = wire.DelayMissingCalendar | wire.DelayMissingDowntime | wire.DelayMissingCapacity | wire.DelayMissingRelease
-	propOptionalMissingBits    = wire.DelayMissingTopology | wire.DelayMissingOccupancy | wire.DelayMissingEffort | wire.DelayMissingExecution
+	propOptionalMissingBits    = wire.DelayMissingOccupancy | wire.DelayMissingEffort | wire.DelayMissingExecution
 )
 
 func genRandomDelayMissing(rng *rand.Rand) uint16 {
@@ -231,40 +231,28 @@ func genRandomDelayRequest(rng *rand.Rand) wire.ProjectRequest {
 			tb.preds = []wire.DelayPredecessorInputRow{{PredNodeIdx: 0}, {PredNodeIdx: 1}, {PredNodeIdx: 2}}
 			tb.gates = []wire.DelayGateInputRow{{Kind: wire.DelayGateReady, ReleaseUs: s}}
 		case 1:
-			// 双串联菱形分件汇合（7 节点）
+			// 长线性工艺链（5 节点，轮换机台/人员以覆盖资源争用与工艺前驱）
 			t0 := hm(int64(8+rng.IntN(4)), 0)
 			baseArr := uint32(len(req.Arrangements))
-			times := [][2]int64{
-				{t0, t0 + hourUs},
-				{t0 + hourUs, t0 + 2*hourUs},
-				{t0 + hourUs, t0 + 2*hourUs},
-				{t0 + 2*hourUs, t0 + 3*hourUs},
-				{t0 + 3*hourUs, t0 + 4*hourUs},
-				{t0 + 3*hourUs, t0 + 4*hourUs},
-				{t0 + 4*hourUs, t0 + 5*hourUs},
-			}
-			for i, tm := range times {
+			const chainLen = 5
+			for i := 0; i < chainLen; i++ {
+				s := t0 + int64(i)*hourUs
+				e := s + hourUs
 				req.Arrangements = append(req.Arrangements, wire.ArrangementInputRow{
-					StartUs: tm[0], EndUs: tm[1], OpIdx: baseArr + uint32(i),
+					StartUs: s, EndUs: e, OpIdx: baseArr + uint32(i),
 					HasMachine: true, MachineIdx: uint32(i % nMachines),
 					HasOperator: true, OperatorIdx: uint32(i % nOps),
 				})
-			}
-			maxEnd = times[6][1]
-			tb.nodes = []wire.DelayNodeInputRow{
-				{ArrangementIdx: baseArr, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-				{ArrangementIdx: baseArr + 1, PredCount: 1, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-				{ArrangementIdx: baseArr + 2, PredCount: 1, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-				{ArrangementIdx: baseArr + 3, PredCount: 2, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-				{ArrangementIdx: baseArr + 4, PredCount: 1, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-				{ArrangementIdx: baseArr + 5, PredCount: 1, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-				{ArrangementIdx: baseArr + 6, PredCount: 2, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
-			}
-			tb.preds = []wire.DelayPredecessorInputRow{
-				{PredNodeIdx: 0}, {PredNodeIdx: 0},
-				{PredNodeIdx: 1}, {PredNodeIdx: 2},
-				{PredNodeIdx: 3}, {PredNodeIdx: 3},
-				{PredNodeIdx: 4}, {PredNodeIdx: 5},
+				var predCnt uint32
+				if i > 0 {
+					predCnt = 1
+					tb.preds = append(tb.preds, wire.DelayPredecessorInputRow{PredNodeIdx: uint32(i - 1)})
+				}
+				tb.nodes = append(tb.nodes, wire.DelayNodeInputRow{
+					ArrangementIdx: baseArr + uint32(i), PredCount: predCnt,
+					Role: wire.DelayRolePlanned, Urgent: batchUrgent,
+				})
+				maxEnd = e
 			}
 		case 2:
 			// 带历史实绩段 + 自由间隔 + 计划余段的 DelayRolePaused（覆盖转机 M2/O2 -> M1/O1 与跨段齐套门控）
@@ -304,25 +292,29 @@ func genRandomDelayRequest(rng *rand.Rand) wire.ProjectRequest {
 				{Kind: wire.DelayGateReady, ReleaseUs: readyAt},
 			}
 		case 3:
-			// 最晚代表路径为单道 DelayRoleExternalActual（配更早完工的独立计划分件，使整批合法属 DlvSourcePlanned）或无实绩单计划段续占
+			// 线性链：前序计划工序 → 末序 DelayRoleExternalActual（使整批合法属 DlvSourcePlanned 且末序实绩带门控）或无实绩单计划段续占
 			baseArr := uint32(len(req.Arrangements))
 			s := hm(int64(8+rng.IntN(6)), 0)
-			e := s + 4*hourUs
-			maxEnd = e
 			if rng.IntN(2) == 0 {
+				extStart := s + hourUs
+				extEnd := extStart + 4*hourUs
+				maxEnd = extEnd
 				req.Arrangements = append(req.Arrangements,
-					wire.ArrangementInputRow{StartUs: s, EndUs: e, OpIdx: baseArr},
 					wire.ArrangementInputRow{
-						StartUs: s, EndUs: s + hourUs, OpIdx: baseArr + 1,
+						StartUs: s, EndUs: extStart, OpIdx: baseArr,
 						HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0,
 					},
+					wire.ArrangementInputRow{StartUs: extStart, EndUs: extEnd, OpIdx: baseArr + 1},
 				)
 				tb.nodes = []wire.DelayNodeInputRow{
-					{ArrangementIdx: baseArr, GateCount: 1, Role: wire.DelayRoleExternalActual, Urgent: batchUrgent},
-					{ArrangementIdx: baseArr + 1, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
+					{ArrangementIdx: baseArr, Role: wire.DelayRolePlanned, Urgent: batchUrgent},
+					{ArrangementIdx: baseArr + 1, PredCount: 1, GateCount: 1, Role: wire.DelayRoleExternalActual, Urgent: batchUrgent},
 				}
-				tb.gates = []wire.DelayGateInputRow{{Kind: wire.DelayGateReady, ReleaseUs: s}}
+				tb.preds = []wire.DelayPredecessorInputRow{{PredNodeIdx: 0}}
+				tb.gates = []wire.DelayGateInputRow{{Kind: wire.DelayGateReady, ReleaseUs: extStart}}
 			} else {
+				e := s + 4*hourUs
+				maxEnd = e
 				req.Arrangements = append(req.Arrangements, wire.ArrangementInputRow{
 					StartUs: s, EndUs: e, OpIdx: baseArr, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0,
 				})
@@ -397,9 +389,8 @@ func genRandomDelayRequest(rng *rand.Rand) wire.ProjectRequest {
 					firstUs = s - int64(rng.IntN(5))*hourUs
 				}
 				var predCnt, gateCnt, segCnt uint32
-				if ni > 0 && rng.IntN(3) != 0 {
-					p := uint32(rng.IntN(ni))
-					tb.preds = append(tb.preds, wire.DelayPredecessorInputRow{PredNodeIdx: p})
+				if ni > 0 {
+					tb.preds = append(tb.preds, wire.DelayPredecessorInputRow{PredNodeIdx: uint32(ni - 1)})
 					predCnt = 1
 				}
 				if rng.IntN(2) == 0 {
@@ -1047,7 +1038,11 @@ func TestDelayDiagnosisProperties(t *testing.T) {
 			if !ok {
 				t.Fatalf("delay admit 失败")
 			}
-			idx := buildDelayResIndex(&req, in, cal)
+			allSources := make([]bool, len(req.DelaySources))
+			for i := range allSources {
+				allSources[i] = true
+			}
+			idx := buildDelayResIndex(&req, in, cal, allSources)
 			selfOp := req.Arrangements[0].OpIdx
 			lo, hi := hm(-12, 0), hm(60, 0)
 			for si := uint32(0); si < uint32(len(req.DelaySources)); si++ {
@@ -1148,6 +1143,50 @@ func TestDelayDiagnosisProperties(t *testing.T) {
 		if len(f1) != 2 || f1[0].Kind != wire.DelayFocusMachine || f1[1].Kind != wire.DelayFocusOperator ||
 			f1[0].StartUs != hm(10, 0) || f1[0].AtUs != hm(12, 0) || f1[1].StartUs != hm(10, 0) || f1[1].AtUs != hm(12, 0) {
 			t.Fatalf("Source 1 在 [10,12) 满载焦点不符: %+v", f1)
+		}
+
+		// 惰性源构建：仅启用 Source 1 时 Source 0 不建时间轴，Source 1 与全建结果一致。
+		cal, _, ok := calendar.Admit(calendarTables(&req))
+		if !ok {
+			t.Fatalf("cal admit 失败")
+		}
+		in, _, ok := admitDelayDiagnosis(&req)
+		if !ok {
+			t.Fatalf("delay admit 失败")
+		}
+		partial := buildDelayResIndex(&req, in, cal, []bool{false, true})
+		full := buildDelayResIndex(&req, in, cal, []bool{true, true})
+		if partial.machines[0] != nil || partial.operators[0] != nil {
+			t.Fatalf("未启用的 Source 0 不应建资源时间轴: machines=%v operators=%v", partial.machines[0], partial.operators[0])
+		}
+		gotM := partial.resource(1, false, 0).busySpans(hm(0, 0), hm(24, 0), 0)
+		wantM := full.resource(1, false, 0).busySpans(hm(0, 0), hm(24, 0), 0)
+		if !slices.Equal(gotM, wantM) {
+			t.Fatalf("惰性建 Source 1 机台饱和段与全建不一致: got=%+v want=%+v", gotM, wantM)
+		}
+		gotO := partial.resource(1, true, 0).busySpans(hm(0, 0), hm(24, 0), 0)
+		wantO := full.resource(1, true, 0).busySpans(hm(0, 0), hm(24, 0), 0)
+		if !slices.Equal(gotO, wantO) {
+			t.Fatalf("惰性建 Source 1 人员饱和段与全建不一致: got=%+v want=%+v", gotO, wantO)
+		}
+
+		// 单帧部分源跳过与全部非计划超期跳过：Source 0 按期时仅建 Source 1 仍得相同焦点；全按期时结果为空。
+		req.DlvBatches[0].DeadlineUs = hm(24, 0)
+		respPartial, rej, ok := Run(req)
+		if !ok {
+			t.Fatalf("部分按期 Run 失败: %+v", rej)
+		}
+		verifyDelayInvariants(t, req, respPartial, nil)
+		if len(respPartial.DelayResults) != 1 || respPartial.DelayResults[0].TargetIdx != 1 || !slices.Equal(respPartial.DelayFocuses, f1) {
+			t.Fatalf("仅 Source 1 超期时诊断结果不符: results=%+v focuses=%+v", respPartial.DelayResults, respPartial.DelayFocuses)
+		}
+		req.DlvBatches[1].DeadlineUs = hm(24, 0)
+		respNone, rej, ok := Run(req)
+		if !ok {
+			t.Fatalf("全按期 Run 失败: %+v", rej)
+		}
+		if len(respNone.DelayResults) != 0 || len(respNone.DelayFocuses) != 0 {
+			t.Fatalf("全按期时不应产出超期诊断结果: %+v", respNone.DelayResults)
 		}
 	})
 }

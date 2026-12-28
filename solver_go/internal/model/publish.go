@@ -2,7 +2,7 @@ package model
 
 import "aps/solver_go/internal/wire"
 
-// CheckPublication 是本卡一组结果（SolveResultRow，按派工顺序）的三项结果相关发布复核，普通与分件模式同一口径，按下列先后：
+// CheckPublication 是本卡一组结果（SolveResultRow，按派工顺序）的三项结果相关发布复核，按下列先后：
 //   - PointDurationNonzero：首个排成零时长、却不是零工时自制工序（PointEligible 为假）的结果行；
 //   - EmptyPlan：硬底种子、本卡保留底盘与结果三者都空；
 //   - PredBlockedByFixed：按处置行序（未裁剪拓扑序 TopoOrder，即 OrderRank 的 (批次, 序号, OpID)）首个前道悬空的固定安排（硬底种

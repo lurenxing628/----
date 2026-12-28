@@ -23,7 +23,7 @@ func newTally(nb int) tally {
 //     完成。批次未完工：没有期望工序、有期望工序没出结果，或有失败证据（失败明细或求解前隔离）。没有未完工批次是 Complete；未完工
 //     批次都有失败证据是 PartialKnown，否则 PartialUnknown。
 //   - 拖期只算已完工、交期有限的批次：批次完工（结果的最晚完工）不早于交期排他时刻即超期，拖期是两者之差，加权拖期再乘优先级权重。
-//   - 制造跨度是全部结果（含固定安排与外协）的最晚完工减最早开工；失败数含求解前隔离的工序；未排批次是没有任何结果的批次。
+//   - 制造跨度是全部结果（含固定安排与外协）的最晚完工减最早开工；失败数含求解前隔离的工序。
 //   - 评分范围：有结果的工序与完工批次。全部完工时它们就是期望工序与全部批次，范围完整（此时没有缺失与意外结果、失败数为 0）；目
 //     标分量已知当且仅当不是 PartialUnknown。
 func (d *decoder) evaluate() Outcome {
@@ -69,9 +69,6 @@ func (d *decoder) evaluate() Outcome {
 	var scope Scope
 	incomplete, unexplained := 0, false
 	for b, batch := range batches {
-		if t.scheduled[b] == 0 {
-			m.UnscheduledBatches++
-		}
 		if t.expected[b] == 0 || t.scheduled[b] < t.expected[b] || t.evidence[b] {
 			incomplete++
 			unexplained = unexplained || !t.evidence[b]
@@ -88,7 +85,6 @@ func (d *decoder) evaluate() Outcome {
 			m.WeightedTardiness = m.WeightedTardiness.Add(num.Mul64(late, uint64(PriorityWeight(batch.Priority))))
 		}
 	}
-	m.CompletedBatches = uint32(len(batches) - incomplete)
 	switch {
 	case incomplete == 0:
 		m.CompletionKind = wire.SolveComplete
@@ -107,5 +103,5 @@ func (d *decoder) evaluate() Outcome {
 	}
 	scope.IsComplete = m.CompletionKind == wire.SolveComplete
 	scope.ComponentsKnown = m.CompletionKind != wire.SolvePartialUnknown
-	return Outcome{Results: d.results, Failures: d.failures, Conflicts: d.conflicts, Metrics: m, Scope: scope}
+	return Outcome{Results: d.results, Failures: d.failures, Metrics: m, Scope: scope}
 }

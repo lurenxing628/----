@@ -173,6 +173,71 @@ func (s *solver) evalResult(seq uint32) wire.EvalResponse {
 	return resp
 }
 
+func (s *solver) preflightResult(seq uint32) wire.PreflightResponse {
+	s.t.Helper()
+	resp, ok := mirrorDecodePreflightResponse(s.response(wire.CommandPreflight, wire.FrameOK, seq))
+	if !ok {
+		s.t.Fatalf("预检结果体解不开")
+	}
+	return resp
+}
+
+// sameProjectResponse 报告两份投影响应的 1 个标量与 39 张子表逐行相同。
+func sameProjectResponse(a, b wire.ProjectResponse) bool {
+	return a.LimitExceeded == b.LimitExceeded &&
+		slices.Equal(a.MachineImpacts, b.MachineImpacts) && slices.Equal(a.TaskOverlaps, b.TaskOverlaps) &&
+		slices.Equal(a.TaskHits, b.TaskHits) && slices.Equal(a.GanttCriticalTasks, b.GanttCriticalTasks) &&
+		slices.Equal(a.GanttCriticalEdges, b.GanttCriticalEdges) &&
+		slices.Equal(a.CalDayPolicies, b.CalDayPolicies) && slices.Equal(a.CalDayPolicyWindows, b.CalDayPolicyWindows) &&
+		slices.Equal(a.CalDayOwned, b.CalDayOwned) && slices.Equal(a.CalDayNaturalDays, b.CalDayNaturalDays) &&
+		slices.Equal(a.CalDayPieces, b.CalDayPieces) && slices.Equal(a.CalDayDowntimes, b.CalDayDowntimes) &&
+		slices.Equal(a.RcIssueCounts, b.RcIssueCounts) &&
+		slices.Equal(a.OccSubjectFacts, b.OccSubjectFacts) && slices.Equal(a.OccQueryFacts, b.OccQueryFacts) &&
+		slices.Equal(a.OccBuckets, b.OccBuckets) && slices.Equal(a.OccCells, b.OccCells) &&
+		slices.Equal(a.OccDayCells, b.OccDayCells) && slices.Equal(a.OccDetails, b.OccDetails) &&
+		slices.Equal(a.OccSpans, b.OccSpans) && slices.Equal(a.OccSpanOps, b.OccSpanOps) &&
+		slices.Equal(a.OccSpanRowRanks, b.OccSpanRowRanks) && slices.Equal(a.OccSegments, b.OccSegments) &&
+		slices.Equal(a.OccConflictSegments, b.OccConflictSegments) &&
+		slices.Equal(a.OccConflictSegmentOps, b.OccConflictSegmentOps) &&
+		slices.Equal(a.ChgScanResults, b.ChgScanResults) && slices.Equal(a.ChgCovered, b.ChgCovered) &&
+		slices.Equal(a.ChgEvents, b.ChgEvents) && slices.Equal(a.ChgGaps, b.ChgGaps) &&
+		slices.Equal(a.ChgConflicts, b.ChgConflicts) && slices.Equal(a.ChgConsulted, b.ChgConsulted) &&
+		slices.Equal(a.DlvVerdicts, b.DlvVerdicts) && slices.Equal(a.DlvSummaries, b.DlvSummaries) &&
+		slices.Equal(a.DlvPairDeltas, b.DlvPairDeltas) && slices.Equal(a.DlvOverdueItems, b.DlvOverdueItems) &&
+		slices.Equal(a.DelayResults, b.DelayResults) && slices.Equal(a.DelayBuckets, b.DelayBuckets) &&
+		slices.Equal(a.DelayProofs, b.DelayProofs) && slices.Equal(a.DelayFocuses, b.DelayFocuses) &&
+		slices.Equal(a.DelayFocusMembers, b.DelayFocusMembers)
+}
+
+// sameEvalResponse 报告两份评估响应的 5 个标量与 8 张子表逐行相同。
+func sameEvalResponse(a, b wire.EvalResponse) bool {
+	return a.OccLimitExceeded == b.OccLimitExceeded && a.AdoptOverlap == b.AdoptOverlap &&
+		a.CascadeBlocked == b.CascadeBlocked && a.CascadeBlockKind == b.CascadeBlockKind &&
+		a.CascadeBlockIdx == b.CascadeBlockIdx &&
+		slices.Equal(a.QualViolations, b.QualViolations) && slices.Equal(a.DurVerdicts, b.DurVerdicts) &&
+		slices.Equal(a.DowntimeHits, b.DowntimeHits) && slices.Equal(a.BoundViolations, b.BoundViolations) &&
+		slices.Equal(a.PredIssues, b.PredIssues) && slices.Equal(a.OccIssues, b.OccIssues) &&
+		slices.Equal(a.AdjustResults, b.AdjustResults) && slices.Equal(a.CascadeApplied, b.CascadeApplied)
+}
+
+// samePreflightResponse 报告两份预检响应的 19 个标量与 10 张子表逐行相同。
+func samePreflightResponse(a, b wire.PreflightResponse) bool {
+	return a.CapSufficient == b.CapSufficient && a.CapDemandUs == b.CapDemandUs &&
+		a.CapSupplyHi == b.CapSupplyHi && a.CapSupplyLo == b.CapSupplyLo && a.CapMaxExtUs == b.CapMaxExtUs &&
+		a.CapHasLatestReady == b.CapHasLatestReady && a.CapLatestReadyDay == b.CapLatestReadyDay &&
+		a.CapHasBottleneck == b.CapHasBottleneck && a.CapBottleneckWorkType == b.CapBottleneckWorkType &&
+		a.CapHasRecommended == b.CapHasRecommended && a.CapRecommendedDay == b.CapRecommendedDay &&
+		a.CapHasSerialMinEnd == b.CapHasSerialMinEnd && a.CapSerialMinEndDay == b.CapSerialMinEndDay &&
+		a.CapFixedConflict == b.CapFixedConflict && a.CapUnprovable == b.CapUnprovable &&
+		a.CapCapacityShort == b.CapCapacityShort && a.CapExtShort == b.CapExtShort &&
+		a.CapReadyShort == b.CapReadyShort && a.CapSerialShort == b.CapSerialShort &&
+		slices.Equal(a.RowStates, b.RowStates) && slices.Equal(a.AdmitIssues, b.AdmitIssues) &&
+		slices.Equal(a.SeedIssues, b.SeedIssues) && slices.Equal(a.TailDowntimes, b.TailDowntimes) &&
+		slices.Equal(a.ScanConflicts, b.ScanConflicts) && slices.Equal(a.MandatorySkips, b.MandatorySkips) &&
+		slices.Equal(a.OrderViolations, b.OrderViolations) && slices.Equal(a.WindowBlocks, b.WindowBlocks) &&
+		slices.Equal(a.PausedWarnings, b.PausedWarnings) && slices.Equal(a.HardReasons, b.HardReasons)
+}
+
 // expectExit 读完 stdout 剩下的字节后等子进程退出，核对退出码，并要求 stdout 再没有多余字节。
 func (s *solver) expectExit(code int) {
 	s.t.Helper()
@@ -210,9 +275,9 @@ func summaryRequest() wire.ProjectRequest {
 }
 
 // scanRequest 是值班台设计样例：两条首尾相接停机，一条任务跨两条，外加一条无机台任务。
-func scanRequest(details bool) wire.ProjectRequest {
+func scanRequest() wire.ProjectRequest {
 	return wire.ProjectRequest{
-		OutputMask: wire.BitDowntimeOverlap, Mode: wire.ProjectModeTaskIntersectionScan, NeedHitDetails: details,
+		OutputMask: wire.BitDowntimeOverlap, Mode: wire.ProjectModeTaskIntersectionScan,
 		MaxIntersections: 5000, MachineCount: 1,
 		Downtimes: []wire.DowntimeInputRow{
 			{MachineIdx: 0, StartUs: hm(8, 0), EndUs: hm(9, 0), RowID: 12},
@@ -225,8 +290,8 @@ func scanRequest(details bool) wire.ProjectRequest {
 	}
 }
 
-// pipelineRequest 是一台机 20,000 条互不重叠的停机、20,000 条任务的计数请求（约 1 MB）：偶数号任务与同号停机相交，
-// 奇数号任务落在两条停机之间的空档里，重叠任务恰为 10,000 条。
+// pipelineRequest 是一台机 20,000 条互不重叠的停机、20,000 条任务的扫描请求（约 1 MB）：偶数号任务与同号停机相交，
+// 奇数号任务落在两条停机之间的空档里，命中 10,000 条。
 func pipelineRequest() wire.ProjectRequest {
 	const n = 20_000
 	req := wire.ProjectRequest{
@@ -262,9 +327,9 @@ func TestShutdownAtFrameBoundaryExitsZero(t *testing.T) {
 	pipelined.project(1, pipelineRequest())
 	pipelined.write(shutdownFrame(1))
 	pipelined.stdin.Close()
-	if got := pipelined.result(1); got.LimitExceeded || got.OverlappedTaskCount != 10_000 || len(got.TaskOverlaps) != 0 || len(got.TaskHits) != 0 {
-		t.Fatalf("停机前的在途请求结果不对: limit=%t overlapped=%d overlaps=%d hits=%d，期望不超限、重叠任务 10000 条、无明细",
-			got.LimitExceeded, got.OverlappedTaskCount, len(got.TaskOverlaps), len(got.TaskHits))
+	if got := pipelined.result(1); got.LimitExceeded || len(got.TaskOverlaps) != 20_000 || len(got.TaskHits) != 10_000 {
+		t.Fatalf("停机前的在途请求结果不对: limit=%t overlaps=%d hits=%d，期望不超限、任务 20000 条、命中 10000 条",
+			got.LimitExceeded, len(got.TaskOverlaps), len(got.TaskHits))
 	}
 	pipelined.expectExit(0)
 }
@@ -328,7 +393,7 @@ func TestCorruptFramesExit71WithoutOutput(t *testing.T) {
 	t.Run("合法往返之后的坏帧", func(t *testing.T) {
 		t.Parallel()
 		s := startSolver(t)
-		s.project(1, scanRequest(true))
+		s.project(1, scanRequest())
 		s.result(1)
 		s.writeUntilExit(edited(func(h []byte) { h[0] ^= 1 }))
 		s.expectExit(71)
@@ -361,9 +426,9 @@ func TestLargeRejectedBodiesAreDrainedBeforeReply(t *testing.T) {
 	s.project(3, badRow)
 	s.rejection(wire.CommandProject, 3, wire.RejectInvalidDowntimeRow, 1)
 
-	s.project(4, scanRequest(false))
-	if got := s.result(4); len(got.MachineImpacts) != 0 || len(got.TaskOverlaps) != 0 || got.OverlappedTaskCount != 1 {
-		t.Fatalf("拒绝之后的合法请求结果不对: impacts=%d overlaps=%d overlapped=%d", len(got.MachineImpacts), len(got.TaskOverlaps), got.OverlappedTaskCount)
+	s.project(4, scanRequest())
+	if got := s.result(4); len(got.MachineImpacts) != 0 || len(got.TaskOverlaps) != 2 || len(got.TaskHits) != 2 {
+		t.Fatalf("拒绝之后的合法请求结果不对: impacts=%d overlaps=%d hits=%d", len(got.MachineImpacts), len(got.TaskOverlaps), len(got.TaskHits))
 	}
 	s.write(shutdownFrame(4))
 	s.expectExit(0)
@@ -380,38 +445,31 @@ func TestProjectRoundTrip(t *testing.T) {
 		{MachineIdx: 1, RawCount: 2, MergedWindowUs: 3 * hourUs, OverlapUs: hourUs, OverlapPairCount: 1},
 		{MachineIdx: 2, RawCount: 1, MergedWindowUs: hourUs, OverlapUs: 0, OverlapPairCount: 0},
 	}
-	if summary.LimitExceeded || summary.OverlappedTaskCount != 0 || !slices.Equal(summary.MachineImpacts, wantImpacts) ||
+	if summary.LimitExceeded || !slices.Equal(summary.MachineImpacts, wantImpacts) ||
 		len(summary.TaskOverlaps) != 0 || len(summary.TaskHits) != 0 {
 		t.Fatalf("模式 0 结果不对: %d 行机台汇总", len(summary.MachineImpacts))
 	}
 
-	s.project(2, scanRequest(true))
+	s.project(2, scanRequest())
 	detailed := s.result(2)
 	wantOverlaps := []wire.TaskDowntimeOverlapRow{{UnionOverlapUs: hourUs, HitOffset: 0, HitCount: 2}, {HitOffset: 2}}
 	wantHits := []wire.TaskDowntimeHitRow{
 		{DowntimeIdx: 1, OverlapStartUs: hm(9, 0), OverlapEndUs: hm(9, 30)},
 		{DowntimeIdx: 0, OverlapStartUs: hm(8, 30), OverlapEndUs: hm(9, 0)},
 	}
-	if detailed.LimitExceeded || detailed.OverlappedTaskCount != 1 || len(detailed.MachineImpacts) != 0 ||
+	if detailed.LimitExceeded || len(detailed.MachineImpacts) != 0 ||
 		!slices.Equal(detailed.TaskOverlaps, wantOverlaps) || !slices.Equal(detailed.TaskHits, wantHits) {
-		t.Fatalf("模式 1 明细结果不对: overlapped=%d overlaps=%d hits=%d", detailed.OverlappedTaskCount, len(detailed.TaskOverlaps), len(detailed.TaskHits))
+		t.Fatalf("模式 1 明细结果不对: overlaps=%d hits=%d", len(detailed.TaskOverlaps), len(detailed.TaskHits))
 	}
 
-	s.project(3, scanRequest(false))
-	counted := s.result(3)
-	if counted.LimitExceeded || counted.OverlappedTaskCount != 1 || len(counted.MachineImpacts) != 0 ||
-		len(counted.TaskOverlaps) != 0 || len(counted.TaskHits) != 0 {
-		t.Fatalf("模式 1 计数结果不对: overlapped=%d overlaps=%d hits=%d", counted.OverlappedTaskCount, len(counted.TaskOverlaps), len(counted.TaskHits))
-	}
-
-	limited := scanRequest(true)
+	limited := scanRequest()
 	limited.MaxIntersections = 1
-	s.project(4, limited)
-	if got := s.result(4); !got.LimitExceeded || got.OverlappedTaskCount != 0 || len(got.TaskOverlaps) != 0 || len(got.TaskHits) != 0 {
-		t.Fatalf("超限短路结果不对: limit=%t overlapped=%d", got.LimitExceeded, got.OverlappedTaskCount)
+	s.project(3, limited)
+	if got := s.result(3); !got.LimitExceeded || len(got.TaskOverlaps) != 0 || len(got.TaskHits) != 0 {
+		t.Fatalf("超限短路结果不对: limit=%t overlaps=%d hits=%d", got.LimitExceeded, len(got.TaskOverlaps), len(got.TaskHits))
 	}
 
-	s.write(shutdownFrame(4))
+	s.write(shutdownFrame(3))
 	s.expectExit(0)
 }
 
@@ -454,7 +512,7 @@ func TestGanttCriticalChainRoundTrip(t *testing.T) {
 	requireChain := func(seq uint32) {
 		t.Helper()
 		got := s.result(seq)
-		if got.LimitExceeded || got.OverlappedTaskCount != 0 || len(got.MachineImpacts)+len(got.TaskOverlaps)+len(got.TaskHits) != 0 ||
+		if got.LimitExceeded || len(got.MachineImpacts)+len(got.TaskOverlaps)+len(got.TaskHits) != 0 ||
 			!slices.Equal(got.GanttCriticalTasks, wantTasks) || !slices.Equal(got.GanttCriticalEdges, wantEdges) {
 			t.Fatalf("甘特关键链结果不对: 链上任务 %v，边 %v", got.GanttCriticalTasks, got.GanttCriticalEdges)
 		}
@@ -475,22 +533,23 @@ func TestGanttCriticalChainRoundTrip(t *testing.T) {
 
 	s.project(3, ganttRequest())
 	requireChain(3)
-	s.project(4, scanRequest(false))
-	if got := s.result(4); got.OverlappedTaskCount != 1 || len(got.GanttCriticalTasks)+len(got.GanttCriticalEdges) != 0 {
-		t.Fatalf("甘特请求之后的停机请求结果不对: overlapped=%d 甘特表 %d/%d", got.OverlappedTaskCount, len(got.GanttCriticalTasks), len(got.GanttCriticalEdges))
+	s.project(4, scanRequest())
+	if got := s.result(4); len(got.TaskOverlaps) != 2 || len(got.TaskHits) != 2 || len(got.GanttCriticalTasks)+len(got.GanttCriticalEdges) != 0 {
+		t.Fatalf("甘特请求之后的停机请求结果不对: overlaps=%d hits=%d 甘特表 %d/%d", len(got.TaskOverlaps), len(got.TaskHits), len(got.GanttCriticalTasks), len(got.GanttCriticalEdges))
 	}
 	s.write(shutdownFrame(4))
 	s.expectExit(0)
 }
 
-// combinedRequest 是置满五个组合位的一帧：日历视界 09-08 至 09-11，默认时段 08:00-17:00，机台 0 停机 10:00-11:00；
-// 窗口 0 为 09-09 全天，行约束按末端含点核对。安排 0、2 在机台 0 上 08:00-10:00 与 09:00-10:30 重叠，安排 1 在机台 1 上 09:00-12:00；换型来源里
-// 机台 0 的第 2、3 条重叠、第 4 条缺型号。样例让每张新输出表都至少有一行，于是新输入表都经子进程解码、新输出表都经子进程编码。
+// combinedRequest 是置满六个组合位的一帧：日历视界 09-08 至 09-11，默认时段 08:00-17:00，机台 0 停机 10:00-11:00；
+// 窗口 0 为 09-09 全天，行约束按末端含点核对。安排 0、2 在机台 0 上 08:00-10:00 与 09:00-10:30 重叠，安排 1 在机台 1 上 09:00-12:00；
+// 安排 3 在机台 0 上 08:30-10:00 占用且衔接 10:00-11:00 停机，致超期诊断目标安排 4（11:00-12:00，工时 1h）超期 1h 且 08:00-08:30 容不下；
+// 换型来源里机台 0 的第 2、3 条重叠、第 4 条缺型号。样例让每张输出表都至少有一行，于是新输入表都经子进程解码、新输出表都经子进程编码。
 func combinedRequest() wire.ProjectRequest {
 	const day = int32(20705) // 2026-09-09
 	return wire.ProjectRequest{
 		OutputMask: wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy |
-			wire.BitChangeovers | wire.BitDeliveryVerdict,
+			wire.BitChangeovers | wire.BitDeliveryVerdict | wire.BitDelayDiagnosis,
 		MachineCount: 2, OperatorCount: 2,
 		CalFirstDay: day - 1, CalLastDay: day + 2,
 		CalPeriodSets: []wire.CalPeriodSetRow{{Count: 1}},
@@ -506,6 +565,8 @@ func combinedRequest() wire.ProjectRequest {
 			{StartUs: hm(8, 0), EndUs: hm(10, 0), OpIdx: 0, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0},
 			{StartUs: hm(9, 0), EndUs: hm(12, 0), OpIdx: 1, HasMachine: true, MachineIdx: 1, HasOperator: true, OperatorIdx: 1},
 			{StartUs: hm(9, 0), EndUs: hm(10, 30), OpIdx: 2, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0},
+			{StartUs: hm(8, 30), EndUs: hm(10, 0), OpIdx: 3, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0},
+			{StartUs: hm(11, 0), EndUs: hm(12, 0), OpIdx: 4, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0},
 		},
 		CalDayNeedPieces: true, CalDayNeedOwned: true,
 		CalDayPolicyQueries:     []wire.CalDayPolicyQueryRow{{Kind: wire.CalSubjectOperator, Idx: 1, FirstDay: day, DayCount: 2}},
@@ -553,10 +614,16 @@ func combinedRequest() wire.ProjectRequest {
 			{HasTask: true, FinishUs: hm(10, 0)},
 			{HasTask: true, FinishUs: hm(12, 0)},
 		},
-		DlvSummaryGroups:  []wire.DlvSummaryGroupRow{{MemberCount: 2}},
-		DlvSummaryMembers: []wire.DlvBatchRefRow{{BatchIdx: 0}, {BatchIdx: 1}},
-		DlvPairs:          []wire.DlvPairRow{{BeforeIdx: 0, AfterIdx: 1}},
-		DlvOverdueMembers: []wire.DlvBatchRefRow{{BatchIdx: 1}},
+		DlvSummaryGroups:   []wire.DlvSummaryGroupRow{{MemberCount: 2}},
+		DlvSummaryMembers:  []wire.DlvBatchRefRow{{BatchIdx: 0}, {BatchIdx: 1}},
+		DlvPairs:           []wire.DlvPairRow{{BeforeIdx: 0, AfterIdx: 1}},
+		DlvOverdueMembers:  []wire.DlvBatchRefRow{{BatchIdx: 1}},
+		DelaySources:       []wire.DelaySourceInputRow{{AnchorUs: hm(8, 0), MemberCount: 1}},
+		DelaySourceMembers: []wire.DelaySourceMemberInputRow{{ArrangementIdx: 3}},
+		DelayTargets:       []wire.DelayTargetInputRow{{DlvBatchIdx: 1, SourceIdx: 0, NodeCount: 1}},
+		DelayNodes: []wire.DelayNodeInputRow{
+			{ArrangementIdx: 4, Role: wire.DelayRolePlanned, HasWork: true, WorkUs: hourUs},
+		},
 	}
 }
 
@@ -584,21 +651,50 @@ func TestCombinedFrameRoundTrip(t *testing.T) {
 		{"换型缺口", len(want.ChgGaps)}, {"换型冲突", len(want.ChgConflicts)}, {"换型查阅", len(want.ChgConsulted)},
 		{"交期判定", len(want.DlvVerdicts)}, {"交期汇总", len(want.DlvSummaries)}, {"交期配对", len(want.DlvPairDeltas)},
 		{"超期", len(want.DlvOverdueItems)},
+		{"超期诊断结果", len(want.DelayResults)}, {"超期诊断分桶", len(want.DelayBuckets)},
+		{"超期诊断证明", len(want.DelayProofs)}, {"超期诊断焦点", len(want.DelayFocuses)},
+		{"超期诊断焦点成员", len(want.DelayFocusMembers)},
 	} {
 		if table.rows == 0 {
 			t.Errorf("样例的%s输出为空，往返没有覆盖这张表", table.name)
 		}
 	}
+	if !slices.Equal(want.CalDayDowntimes, []wire.CalDaySpanRow{{StartUs: hm(10, 0), EndUs: hm(11, 0)}}) {
+		t.Fatalf("组合帧日历日停机区间不对: %+v", want.CalDayDowntimes)
+	}
+	if !slices.Equal(want.OccConflictSegments, []wire.OccConflictSegmentRow{{StartUs: hm(9, 0), EndUs: hm(10, 0), Layers: 2, OpCount: 2}}) {
+		t.Fatalf("组合帧占用冲突段不对: %+v", want.OccConflictSegments)
+	}
+	if len(want.DlvOverdueItems) != 1 || want.DlvOverdueItems[0].BatchIdx != 1 || want.DlvOverdueItems[0].DelayUs != hourUs {
+		t.Fatalf("组合帧超期微秒时长不对: %+v", want.DlvOverdueItems)
+	}
+	if len(want.DlvPairDeltas) != 1 || !want.DlvPairDeltas[0].HasFinishDelta || want.DlvPairDeltas[0].FinishDeltaUs != 2*hourUs ||
+		!want.DlvPairDeltas[0].HasDelayDelta || want.DlvPairDeltas[0].DelayDeltaUs != hourUs {
+		t.Fatalf("组合帧交期配对微秒差值不对: %+v", want.DlvPairDeltas)
+	}
+	var delayBucketTotalUs int64
+	for _, b := range want.DelayBuckets {
+		delayBucketTotalUs += b.DurationUs
+	}
+	if len(want.DelayResults) != 1 || want.DelayResults[0].DelayBeforeUs != 0 ||
+		want.DelayResults[0].DelayWithinUs != hourUs || want.DelayResults[0].ProvenExplainedGapUs != 30*minuteUs ||
+		delayBucketTotalUs != 4*hourUs {
+		t.Fatalf("组合帧超期诊断微秒时长不对: results=%+v bucketTotalUs=%d", want.DelayResults, delayBucketTotalUs)
+	}
 	s := startSolver(t)
 	s.project(1, req)
-	if got := s.response(wire.CommandProject, wire.FrameOK, 1); !slices.Equal(got, wire.EncodeProjectResponse(want)) {
+	body1 := s.response(wire.CommandProject, wire.FrameOK, 1)
+	if !slices.Equal(body1, wire.EncodeProjectResponse(want)) {
 		t.Fatalf("子进程结果体与进程内计算不同")
+	}
+	if got1, ok := mirrorDecodeProjectResponse(body1); !ok || !sameProjectResponse(got1, want) {
+		t.Fatalf("子进程组合帧经镜像解码与进程内结果不同: ok=%t", ok)
 	}
 	s.project(2, wire.ProjectRequest{OutputMask: wire.BitDowntimeOverlap | wire.BitCalendarDays})
 	s.rejection(wire.CommandProject, 2, wire.RejectInvalidOutputMask, 0)
 	s.project(3, req)
-	if _, ok := mirrorDecodeProjectResponse(s.response(wire.CommandProject, wire.FrameOK, 3)); !ok {
-		t.Fatalf("拒绝之后的组合帧结果体解不开")
+	if got3 := s.result(3); !sameProjectResponse(got3, want) {
+		t.Fatalf("拒绝之后的组合帧经镜像解码与进程内结果不同")
 	}
 	s.write(shutdownFrame(3))
 	s.expectExit(0)
@@ -622,9 +718,9 @@ func TestOutOfRangeEnumBytesAreMalformed(t *testing.T) {
 	if got := s.evalResult(4); len(got.PredIssues) == 0 {
 		t.Fatalf("越界枚举之后的合法评估结果不对: %+v", got)
 	}
-	s.project(5, scanRequest(false))
-	if got := s.result(5); got.OverlappedTaskCount != 1 {
-		t.Fatalf("越界枚举之后的合法 project 结果不对: overlapped=%d", got.OverlappedTaskCount)
+	s.project(5, scanRequest())
+	if got := s.result(5); len(got.TaskOverlaps) != 2 || len(got.TaskHits) != 2 {
+		t.Fatalf("越界枚举之后的合法 project 结果不对: overlaps=%d hits=%d", len(got.TaskOverlaps), len(got.TaskHits))
 	}
 	s.write(shutdownFrame(5))
 	s.expectExit(0)
@@ -781,12 +877,25 @@ func TestEvaluateRoundTrip(t *testing.T) {
 		t.Fatalf("原地不动的被拖行不该顺延: %+v", p)
 	}
 
+	wantCascadeAdjust := []wire.EvalAdjustResultRow{{Outcome: wire.AdjustApplied, EstStartUs: hm(12, 0), EndUs: hm(14, 0)}}
+	wantCascadeApplied := []wire.EvalCascadeAppliedRow{
+		{RowIdx: 1, StartUs: hm(14, 0), EndUs: hm(16, 0)},
+		{RowIdx: 2, StartUs: hm(16, 0), EndUs: hm(33, 0)},
+	}
+	if !slices.Equal(c.AdjustResults, wantCascadeAdjust) || !slices.Equal(c.CascadeApplied, wantCascadeApplied) {
+		t.Fatalf("顺延估时与套用微秒区间不对: adjust=%+v applied=%+v", c.AdjustResults, c.CascadeApplied)
+	}
+
 	s := startSolver(t)
 	for i, req := range frames {
 		seq := uint32(1 + i)
 		s.evaluate(seq, req)
-		if got := s.response(wire.CommandEvaluate, wire.FrameOK, seq); !slices.Equal(got, wire.EncodeEvalResponse(want[i])) {
+		body := s.response(wire.CommandEvaluate, wire.FrameOK, seq)
+		if !slices.Equal(body, wire.EncodeEvalResponse(want[i])) {
 			t.Fatalf("样例 %d 子进程结果体与进程内计算不同", i)
+		}
+		if got, ok := mirrorDecodeEvalResponse(body); !ok || !sameEvalResponse(got, want[i]) {
+			t.Fatalf("样例 %d 子进程评估结果经镜像解码与进程内结果不同: ok=%t", i, ok)
 		}
 	}
 	twoDrags := cascadeRequest()
@@ -798,8 +907,8 @@ func TestEvaluateRoundTrip(t *testing.T) {
 	s.evaluate(7, bothResources)
 	s.rejection(wire.CommandEvaluate, 7, wire.RejectInvalidEvalOccHolder, 2)
 	s.evaluate(8, cascadeRequest())
-	if got := s.evalResult(8); len(got.CascadeApplied) != 2 || got.CascadeBlocked {
-		t.Fatalf("拒绝之后的顺延结果不对: %+v", got)
+	if got := s.evalResult(8); !sameEvalResponse(got, want[1]) {
+		t.Fatalf("拒绝之后的顺延结果经镜像解码与进程内结果不同: %+v", got)
 	}
 	s.write(shutdownFrame(8))
 	s.expectExit(0)
@@ -919,16 +1028,23 @@ func TestPreflightRoundTrip(t *testing.T) {
 			t.Errorf("样例的%s输出为空，往返没有覆盖这张表", table.name)
 		}
 	}
-	if !e.CapHasBottleneck || e.CapDemandUs == 0 || e.CapSupplyLo == 0 || !e.CapFixedConflict {
-		t.Fatalf("样例没有算出产能概览: %+v", e)
+	if !e.CapHasBottleneck || e.CapDemandUs != uint64(hourUs) || e.CapSupplyHi != 0 || e.CapSupplyLo != uint64(9*hourUs*10_000) || !e.CapFixedConflict {
+		t.Fatalf("样例产能概览微秒量纲不对: %+v", e)
+	}
+	if !slices.Equal(e.TailDowntimes, []wire.PfTailDowntimeRow{{RowIdx: 5, StartUs: hm(11, 0), EndUs: hm(11, 30)}}) {
+		t.Fatalf("样例尾段停机微秒区间不对: %+v", e.TailDowntimes)
 	}
 
 	s := startSolver(t)
 	for i, req := range frames {
 		seq := uint32(1 + i)
 		s.preflight(seq, req)
-		if got := s.response(wire.CommandPreflight, wire.FrameOK, seq); !slices.Equal(got, wire.EncodePreflightResponse(want[i])) {
+		body := s.response(wire.CommandPreflight, wire.FrameOK, seq)
+		if !slices.Equal(body, wire.EncodePreflightResponse(want[i])) {
 			t.Fatalf("样例 %d 子进程结果体与进程内计算不同", i)
+		}
+		if got, ok := mirrorDecodePreflightResponse(body); !ok || !samePreflightResponse(got, want[i]) {
+			t.Fatalf("样例 %d 子进程预检结果经镜像解码与进程内结果不同: ok=%t", i, ok)
 		}
 	}
 	withFixed := evaluatePreflightRequest()
@@ -940,9 +1056,8 @@ func TestPreflightRoundTrip(t *testing.T) {
 	s.preflight(5, laterPred)
 	s.rejection(wire.CommandPreflight, 5, wire.RejectInvalidPfPred, 2)
 	s.preflight(6, evaluatePreflightRequest())
-	if got, ok := mirrorDecodePreflightResponse(s.response(wire.CommandPreflight, wire.FrameOK, 6)); !ok ||
-		!slices.Equal(got.SeedIssues, e.SeedIssues) {
-		t.Fatalf("拒绝之后的保留种子复核不对: %v %+v，期望 %+v", ok, got.SeedIssues, e.SeedIssues)
+	if got := s.preflightResult(6); !samePreflightResponse(got, e) {
+		t.Fatalf("拒绝之后的预检结果经镜像解码与进程内结果不同")
 	}
 	s.write(shutdownFrame(6))
 	s.expectExit(0)
@@ -1029,10 +1144,9 @@ func sameSolveResponse(a, b wire.SolveResponse) bool {
 		a.ProcReusedDecodes == b.ProcReusedDecodes && a.ProcStopReason == b.ProcStopReason &&
 		a.ProcHasFirstComplete == b.ProcHasFirstComplete && a.ProcFirstCompleteSeq == b.ProcFirstCompleteSeq &&
 		slices.Equal(a.HeldIssues, b.HeldIssues) && slices.Equal(a.SolveFillIssues, b.SolveFillIssues) &&
-		slices.Equal(a.SolveCards, b.SolveCards) &&
+		slices.Equal(a.SolvePlans, b.SolvePlans) && slices.Equal(a.SolveCards, b.SolveCards) &&
 		slices.Equal(a.SolveCardFills, b.SolveCardFills) && slices.Equal(a.SolveCardRushBatches, b.SolveCardRushBatches) &&
 		slices.Equal(a.SolveResults, b.SolveResults) && slices.Equal(a.SolveFailures, b.SolveFailures) &&
-		slices.Equal(a.SolveFailureConflicts, b.SolveFailureConflicts) &&
 		slices.Equal(a.SolveCardPreExclusions, b.SolveCardPreExclusions) &&
 		slices.Equal(a.SolveCardRejections, b.SolveCardRejections) && slices.Equal(a.ProcDirections, b.ProcDirections) &&
 		slices.Equal(a.ProcStages, b.ProcStages) && slices.Equal(a.ProcScopes, b.ProcScopes) &&
@@ -1104,8 +1218,8 @@ func TestSolveRoundTrip(t *testing.T) {
 		t.Fatalf("有底盘样例应同时有保留原安排问题与底盘问题: %+v %+v", chassis.resp.HeldIssues, chassis.resp.SolveFillIssues)
 	}
 	for _, w := range []solved{greedy, improve, chassis} {
-		if len(w.frames) == 0 || len(w.resp.SolveCards) == 0 || len(w.resp.SolveResults) == 0 || len(w.resp.ProcPoints) == 0 {
-			t.Fatalf("求解没有写进度帧，或响应缺卡、结果行或过程点: frames=%d", len(w.frames))
+		if len(w.frames) == 0 || len(w.resp.SolvePlans) == 0 || len(w.resp.SolveCards) == 0 || len(w.resp.SolveResults) == 0 || len(w.resp.ProcPoints) == 0 {
+			t.Fatalf("求解没有写进度帧，或响应缺方案、卡、结果行或过程点: frames=%d", len(w.frames))
 		}
 		for k, p := range w.frames {
 			if p.CompletedDecodes > p.TotalBudgetDecodes || k > 0 && p.CompletedDecodes <= w.frames[k-1].CompletedDecodes {

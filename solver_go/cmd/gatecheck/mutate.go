@@ -351,3 +351,43 @@ func runTestBinary(bin, dir string, timeout time.Duration, output io.Writer) (ti
 	}
 	return 0, 0, fmt.Errorf("运行测试二进制 %s 失败：%w", bin, err)
 }
+
+// copyModule 仅复制变异检查所需的模块定义与 internal 子树（go.mod、可选 go.sum 与 internal/），避免带入 cmd 与根部本机产物。
+func copyModule(src, dst string) error {
+	if err := copyFile(filepath.Join(src, "go.mod"), filepath.Join(dst, "go.mod")); err != nil {
+		return err
+	}
+	if err := copyFile(filepath.Join(src, "go.sum"), filepath.Join(dst, "go.sum")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	internalSrc := filepath.Join(src, "internal")
+	internalDst := filepath.Join(dst, "internal")
+	return filepath.WalkDir(internalSrc, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(internalSrc, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(internalDst, rel)
+		if d.IsDir() {
+			if rel != "." && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		return copyFile(p, target)
+	})
+}
+
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
+}

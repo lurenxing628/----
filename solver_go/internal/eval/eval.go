@@ -1,6 +1,6 @@
 // Package eval 计算 CMD_EVALUATE 的三种模式：
 //
-// ValidateOnly：试调与候选、分件采用共用的约束核对——下界、直接前序与合并外协组分裂、四类占用角色上的资源占用扫描线与
+// ValidateOnly：试调与候选采用共用的约束核对——下界、直接前序与合并外协组分裂、四类占用角色上的资源占用扫描线与
 // 未证释放、候选采用的资源时间轴重叠（validate.go、occupancy.go）。
 // RebaseReplay：把净调逐条按请求开工估时（estimate.go）；合并外协组整组同进退由宿主在发帧前结算。
 // CascadeDrag：被拖行按请求开工估时，再沿同批单元拓扑序把受推挤的后道按最早可开工顺延（cascade.go）。

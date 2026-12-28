@@ -19,18 +19,18 @@ func preflightCalendar(mode wire.PreflightMode, machines, operators []wire.CalRe
 	}
 }
 
-// preflightOps 是一批分件工序：主线行 0 → 行 1 → 行 2 → 行 3；合并外协组 7 的行 4 → 行 5 是另一支，在行 3 汇合（行 3 的前道是
-// 行 2 与行 5）。排序名次按 (批次, 工序号, 工序主键) 是拓扑序。
+// preflightOps 是一批物理行乱序的线性工序：工艺顺序为行 0 → 行 1 → 行 2 → 行 4 → 行 5 → 行 3（行 4、行 5 为合并外协组 7）。
+// 排序名次按 (批次, 工序号, 工序主键) 是拓扑序。
 func preflightOps(req *wire.PreflightRequest) {
 	req.PfOps = []wire.PfOpRow{
 		{OpID: 10, Seq: 1, RefRank: 0, OrderRank: 0},
 		{OpID: 20, Seq: 2, RefRank: 1, OrderRank: 1, PredCount: 1},
 		{OpID: 30, Seq: 3, RefRank: 2, OrderRank: 2, PredCount: 1},
-		{OpID: 40, Seq: 6, RefRank: 3, OrderRank: 5, PredCount: 2},
-		{OpID: 50, Seq: 4, RefRank: 4, OrderRank: 3, HasGroup: true, GroupIdx: 7},
+		{OpID: 40, Seq: 6, RefRank: 3, OrderRank: 5, PredCount: 1},
+		{OpID: 50, Seq: 4, RefRank: 4, OrderRank: 3, PredCount: 1, HasGroup: true, GroupIdx: 7},
 		{OpID: 60, Seq: 5, RefRank: 5, OrderRank: 4, PredCount: 1, HasGroup: true, GroupIdx: 7},
 	}
-	req.PfPreds = []wire.PfIndexRow{{Idx: 0}, {Idx: 1}, {Idx: 2}, {Idx: 5}, {Idx: 4}}
+	req.PfPreds = []wire.PfIndexRow{{Idx: 0}, {Idx: 1}, {Idx: 5}, {Idx: 2}, {Idx: 4}}
 }
 
 // preflightChain 是排产检查各行的链路行（宿主口径）：行 0 已完工、行 1 在制续占，都受保护必出（宿主对已开工工序不再核资料，行 1
@@ -109,8 +109,8 @@ func evaluateFrame() wire.PreflightRequest {
 	return req
 }
 
-// diagnoseFrame 是一帧合法的跳过硬因诊断请求：这批齐套越窗，待排的行 2、行 3 跳过（行 3 另带前道排除位）、自次日零点放行；已开工
-// 与合并外协组的工序按执行种子定型，待排行的固定放行取可达前道的最晚固定完工；未证集合同排产检查。
+// diagnoseFrame 是一帧合法的跳过硬因诊断请求：这批齐套越窗，待排的行 2、行 3 跳过（行 3 的直接前道是受保护必出的行 5，不带前道
+// 排除位）、自次日零点放行；已开工与合并外协组的工序按执行种子定型，待排行的固定放行取可达前道的最晚固定完工；未证集合同排产检查。
 func diagnoseFrame() wire.PreflightRequest {
 	full := evaluateFrame()
 	req := preflightCalendar(wire.PreflightModeDiagnoseSkipped, catalogMachines, catalogOperators)
@@ -121,7 +121,6 @@ func diagnoseFrame() wire.PreflightRequest {
 		c := &req.PfChain[row]
 		c.Status, c.IssueBits, c.ReleaseUs = wire.PfSkipped, c.IssueBits|wire.PfIssueWindowSkip, at(monday+1, 0)
 	}
-	req.PfChain[3].IssueBits |= wire.PfIssuePredecessorExcluded
 	done, eta, cycleEnd := full.PfLedger[0].EndUs, full.PfLedger[1].EndUs, full.PfCycles[0].EndUs
 	req.PfFixed = []wire.PfFixedRow{
 		{Seeded: true, SeedEndUs: done}, {Seeded: true, SeedEndUs: eta},

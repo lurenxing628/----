@@ -18,7 +18,7 @@ type OpBlocker struct {
 func TraceBlockers(c *model.CardEnv, dec Decision, out *Outcome) []OpBlocker {
 	rows := c.Request().SolveOps
 	d := decoder{
-		c: *c, graph: dec.usesGraph(c), timelines: make([]slot.Timeline, c.ResourceCount()),
+		c: *c, graph: dec.usesGraph(), timelines: make([]slot.Timeline, c.ResourceCount()),
 		groups: make([]groupBlock, len(c.Request().SolveExtGroups)),
 	}
 	for r := range d.timelines {

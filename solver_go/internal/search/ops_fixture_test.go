@@ -75,11 +75,6 @@ func fxMember(batch uint32, opID, seq int64, group uint32) wire.SolveOpRow {
 	return wire.SolveOpRow{BatchIdx: batch, OpID: opID, Seq: seq, Role: wire.SolveOpPending, External: true, HasExtGroup: true, ExtGroupIdx: group}
 }
 
-func fxPiece(op wire.SolveOpRow, piece uint32) wire.SolveOpRow {
-	op.HasPiece, op.PieceIdx = true, piece
-	return op
-}
-
 func fxBatch(priority wire.SolvePriority, dueDay int32) wire.SolveBatchRow {
 	return wire.SolveBatchRow{Priority: priority, HasDueDay: true, DueDay: dueDay, BaseUs: fxAt(fxMonday, 8)}
 }
@@ -153,7 +148,7 @@ func fxAttempt(c *model.CardEnv, d decode.Decision, seq uint32) attempt {
 	return attempt{seq: seq, dec: d, out: decode.Decode(c, &d, &ws)}
 }
 
-// fxFlowShop 是非分件的流水车间：设备 0、1 做工种 1，设备 1、2 做工种 2；人员 0..2 各授权两台设备。六个批次按 Seq 串链：
+// fxFlowShop 是流水车间：设备 0、1 做工种 1，设备 1、2 做工种 2；人员 0..2 各授权两台设备。六个批次按 Seq 串链：
 // 批次 b 有工种 1、工种 2 两道自制（工时随批次变化），批次 1、4 中间夹一道外协，批次 3 的末道是外协合并组 0 的两个成员。交期从
 // 周一到下周二错开，批次 5 没有交期。
 func fxFlowShop() wire.SolveRequest {
@@ -186,40 +181,7 @@ func fxFlowShop() wire.SolveRequest {
 	return req
 }
 
-// fxPieceShop 是分件工艺图车间（GraphMode）：两台设备做工种 1，一台做工种 2；批次 0 是菱形：不分件的共同首道 0 分叉成两件 (0→1,
-// 0→2)，再汇到不分件的共同后道 3；批次 1 是三道链，批次 2 的两件各带一个合并外协组（组身份含分件：件 0 是组 0、件 1 是组 1）后汇到
-// 不分件的共同末道。
-func fxPieceShop() wire.SolveRequest {
-	shop := fxShop{
-		machines: 3, operators: 2,
-		types: [][2]uint32{{0, 1}, {1, 1}, {2, 2}},
-		auths: [][3]int32{{0, 0, 0}, {0, 1, 1}, {1, 1, 0}, {1, 2, 0}, {0, 2, 11}},
-	}
-	req := shop.request()
-	req.SolveBatches = []wire.SolveBatchRow{
-		fxBatch(wire.SolvePriorityUrgent, fxMonday+1), fxBatch(wire.SolvePriorityNormal, fxMonday),
-		fxBatch(wire.SolvePriorityNormal, fxMonday+2),
-	}
-	req.SolveOps = []wire.SolveOpRow{
-		fxInternal(0, 10, 1, 1, 2*fxHour),
-		fxPiece(fxInternal(0, 20, 2, 1, 3*fxHour), 0),
-		fxPiece(fxInternal(0, 30, 2, 2, fxHour), 1),
-		fxInternal(0, 40, 3, 2, 2*fxHour),
-		fxPiece(fxInternal(1, 50, 1, 2, fxHour), 0),
-		fxPiece(fxInternal(1, 60, 2, 1, 4*fxHour), 0),
-		fxPiece(fxExternal(1, 70, 3, fxDay), 0),
-		fxPiece(fxInternal(2, 80, 1, 1, fxHour), 0),
-		fxPiece(fxInternal(2, 90, 1, 1, fxHour), 1),
-		fxPiece(fxMember(2, 100, 2, 0), 0),
-		fxPiece(fxMember(2, 110, 2, 1), 1),
-		fxInternal(2, 120, 3, 2, 3*fxHour),
-	}
-	req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 6 * fxHour}, {TotalUs: 6 * fxHour}}
-	fxFinalize(&req, map[uint32][]uint32{1: {0}, 2: {0}, 3: {1, 2}, 5: {4}, 6: {5}, 9: {7}, 10: {8}, 11: {9, 10}})
-	return req
-}
-
-// fxCapShop 是剩余产能与交期特征的车间（GraphSearchEnabled，非分件）：设备 0、1 都做工种 1；人员 0 只授权设备 0（主），人员 1 授权
+// fxCapShop 是剩余产能与交期特征的车间（GraphSearchEnabled）：设备 0、1 都做工种 1；人员 0 只授权设备 0（主），人员 1 授权
 // 设备 0（非主）与设备 1（主）。设备 0 周一 10:00–12:00 停机；范围外实占设备 1/人员 1 周一 13:00–14:00；硬底种子（工序 0）钉在
 // 设备 0/人员 0 周一 08:00–09:00。批次与工序（工序行 = 下标）：
 //
@@ -308,7 +270,7 @@ func fxSeen(c *model.CardEnv, ds ...decode.Decision) map[string]bool {
 }
 
 // fxPropose 跑算子 o 的一代收集：阶段 stage、方向 dir、当前解 cur、代 gen（随机流的一维）、槽数 n；去重表与复用计数由调用方持有。
-func fxPropose(o *ops, seen map[string]bool, reused *uint32, stage improveStage, dir wire.SolveObjective, cur *attempt, gen uint32, n int) []proposal {
+func fxPropose(o *ops, seen map[string]bool, reused *uint32, stage improveStage, dir wire.SolveObjective, cur *attempt, gen uint32, n int) []decode.Decision {
 	r := igRng(dir, gen)
 	g := gather{seen: seen, n: n}
 	o.propose(stage, dir, cur, &r, &g)

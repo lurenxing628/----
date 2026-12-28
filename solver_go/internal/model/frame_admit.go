@@ -81,9 +81,6 @@ func AdmitFrame(req *wire.SolveRequest) (Frame, wire.AdmissionRejection, bool) {
 	f.buildOutsideOwners()
 	f.buildChangeoverBg()
 	f.strategyCards = slices.ContainsFunc(req.SolveBatches, func(b wire.SolveBatchRow) bool { return b.InChassis })
-	f.pieceGraph = slices.ContainsFunc(req.SolveOps, func(op wire.SolveOpRow) bool {
-		return op.Role != wire.SolveOpInactive && op.HasPiece
-	})
 	f.hard = f.boundWindows(nil)
 	return f, wire.AdmissionRejection{}, true
 }
@@ -194,7 +191,7 @@ func admitSolveBatches(req *wire.SolveRequest) (wire.AdmissionRejection, bool) {
 }
 
 // admitSolveOps：OpID 为正且严格升序；批次下标在表内；RefRank、OrderRank 各是 [0, 工序数) 的排列，OrderRank 恰是 (BatchIdx, Seq,
-// OpIdx) 升序的名次（按 OrderRank 排开的相邻两行逆序时以右侧的工序行拒绝）；工种、分件、物料到齐日、执行放行与执行首次实开缺省时
+// OpIdx) 升序的名次（按 OrderRank 排开的相邻两行逆序时以右侧的工序行拒绝）；工种、物料到齐日、执行放行与执行首次实开缺省时
 // 为 0；合并外协组下标在组表内。交出按 OrderRank 排开的工序行，即未裁剪图的拓扑序。工时、预设与工艺身份各按角色只有一种编码：
 //   - 工时：非活动行（Inactive）与合并外协组成员为 0（组周期读组表），活动单道外协 1..3_153_600_000_000_000 µs，活动自制
 //     0..900_000_000_000_000 µs；
@@ -209,7 +206,7 @@ func admitSolveOps(req *wire.SolveRequest) ([]int, wire.AdmissionRejection, bool
 	for i, op := range ops {
 		identityOK := op.OpID >= 1 && (i == 0 || ops[i-1].OpID < op.OpID) && op.BatchIdx < nBatches &&
 			op.RefRank < n && !refSeen[op.RefRank] && op.OrderRank < n && topo[op.OrderRank] == 0 &&
-			canonical(op.HasWorkType, op.WorkTypeIdx) && canonical(op.HasPiece, op.PieceIdx) &&
+			canonical(op.HasWorkType, op.WorkTypeIdx) &&
 			slotOK(op.HasExtGroup, op.ExtGroupIdx, nGroups) && canonical(op.HasMaterialDay, op.MaterialDay) &&
 			canonical(op.HasExecRelease, op.ExecReleaseUs) && canonical(op.HasFirstStart, op.FirstStartUs)
 		inactive := op.Role == wire.SolveOpInactive

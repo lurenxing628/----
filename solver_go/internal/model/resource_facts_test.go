@@ -8,7 +8,7 @@ import (
 
 // TestResourceFactsGolden 是 7 项资源事实的可读黄金：计入硬底种子的正长自制分段、保留底盘整段、新排的正长自制结果与结果工序的范围外
 // 历史段；点事件（种子与结果）、外协（种子与结果）、未保留的底盘候选与非结果工序的范围外段不计。内部跨度取全部计入段的包络，使用数
-// 按不同资源去重，忙时逐段相加；Fill 只写卡头这 7 列。
+// 按不同资源去重，忙时逐段相加；Fill 只写方案行这 7 列。
 func TestResourceFactsGolden(t *testing.T) {
 	c := newFillCase()
 	c.seed(wire.SolveSeedCompleted, 0, 0, at(monday, 9), at(monday, 12),
@@ -35,9 +35,9 @@ func TestResourceFactsGolden(t *testing.T) {
 		card.BuildSolveResultRow(ext, NoResource, NoResource, at(monday+1, 12), at(monday+1, 13)),
 	}
 	facts := card.ResourceFacts(results)
-	row := wire.SolveCardRow{FailedOps: 7}
+	row := wire.SolvePlanRow{FailedOps: 7}
 	facts.Fill(&row)
-	want := wire.SolveCardRow{
+	want := wire.SolvePlanRow{
 		FailedOps: 7, MakespanInternalUs: at(monday+1, 10) - at(monday, 7), MachineUsedCount: 2, OperatorUsedCount: 2,
 		OperatorUsedCapacityTotal: 2, MachineBusyUsTotal: 7 * hourUs, OperatorBusyUsTotal: 7 * hourUs,
 		OperatorEffectiveBusyUsTotal: 7 * hourUs,
@@ -53,10 +53,10 @@ func TestResourceFactsPointOnly(t *testing.T) {
 	pt := c.point()
 	f := c.frame(t)
 	card := f.Card(CardSpec{})
-	row := wire.SolveCardRow{}
+	row := wire.SolvePlanRow{}
 	facts := card.ResourceFacts([]wire.SolveResultRow{card.BuildSolveResultRow(pt, 0, 3, at(monday, 9), at(monday, 9))})
 	facts.Fill(&row)
-	if row != (wire.SolveCardRow{}) {
+	if row != (wire.SolvePlanRow{}) {
 		t.Errorf("卡头 %+v，期望全 0", row)
 	}
 }
@@ -72,9 +72,9 @@ func TestResourceFactsOutsideOfFirstRow(t *testing.T) {
 	f := c.frame(t)
 	card := f.Card(CardSpec{})
 	facts := card.ResourceFacts([]wire.SolveResultRow{card.BuildSolveResultRow(paused, 1, 3, at(monday+1, 9), at(monday+1, 10))})
-	var row wire.SolveCardRow
+	var row wire.SolvePlanRow
 	facts.Fill(&row)
-	want := wire.SolveCardRow{
+	want := wire.SolvePlanRow{
 		MakespanInternalUs: at(monday+1, 10) - at(monday, 7), MachineUsedCount: 2, OperatorUsedCount: 1,
 		OperatorUsedCapacityTotal: 1, MachineBusyUsTotal: 2 * hourUs, OperatorBusyUsTotal: 2 * hourUs,
 		OperatorEffectiveBusyUsTotal: 2 * hourUs,
@@ -106,10 +106,10 @@ func TestResourceFactsMultiMachineAndOverCapClamp(t *testing.T) {
 		card.BuildSolveResultRow(opC, m1, op0, at(monday, 11), at(monday, 12)),
 		card.BuildSolveResultRow(opD, m2, op1, at(monday, 11), at(monday, 12)),
 	}
-	var row wire.SolveCardRow
+	var row wire.SolvePlanRow
 	facts := card.ResourceFacts(results)
 	facts.Fill(&row)
-	want := wire.SolveCardRow{
+	want := wire.SolvePlanRow{
 		MakespanInternalUs:           3 * hourUs,
 		MachineUsedCount:             3,
 		OperatorUsedCount:            2,

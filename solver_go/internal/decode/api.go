@@ -20,8 +20,7 @@ type Pin struct {
 
 // Decision 是一次解码的决策：构造方式与可选覆盖。Rule 只在 SGS 起作用；AtcKNum/AtcKDen 只在 Rule 为 ATC 时非 0；PriorityWeight/
 // DueWeight 只在 Sort 为 Weighted 时非 0。BatchOrder 非 nil 时是本卡可移动批次（CardEnv.MovableBatches）的一个排列（覆盖 Sort）；GraphRanks 非 nil 时按工序行
-// 给出图优先秩（越小越优先，排在可行惩罚之后、派工主键之前），只用于 SGS 且卡 GraphMode，这趟按工艺图就绪派工（分件卡的 SGS
-// 不带秩也按图）；Pins 按 Op 升序、互不相同。
+// 给出图优先秩（越小越优先，排在可行惩罚之后、派工主键之前），只用于 SGS 且卡 GraphMode，这趟按工艺图就绪派工；Pins 按 Op 升序、互不相同。
 type Decision struct {
 	Mode                      wire.SolveDispatchMode
 	Sort                      wire.SolveSortStrategy
@@ -33,17 +32,15 @@ type Decision struct {
 	Pins                      []Pin
 }
 
-// Metrics 是一趟解码的 9 项精确目标指标（口径见 evaluate）。
+// Metrics 是一趟解码的 7 项精确目标指标（口径见 evaluate）。
 type Metrics struct {
-	CompletionKind     wire.SolveCompletionKind
-	FailedOps          uint32
-	OverdueCount       uint32
-	TotalTardiness     num.U128
-	WeightedTardiness  num.U128
-	MakespanUs         int64
-	ChangeoverCount    uint32
-	CompletedBatches   uint32
-	UnscheduledBatches uint32
+	CompletionKind    wire.SolveCompletionKind
+	FailedOps         uint32
+	OverdueCount      uint32
+	TotalTardiness    num.U128
+	WeightedTardiness num.U128
+	MakespanUs        int64
+	ChangeoverCount   uint32
 }
 
 // Scope 是一趟解码的评分范围：ScheduledOps 是有结果的工序（本卡固定安排与本趟排出，OpIdx 升序），CompleteBatches 是完工批次（批次
@@ -56,14 +53,13 @@ type Scope struct {
 	IsComplete      bool
 }
 
-// Outcome 是一趟解码的结果：Results 按派工顺序只列本趟排出的待排工序；Failures 按记账顺序，Conflicts 按失败行顺序铺满各行的
-// ConflictCount。全部切片归本次调用所有，不与 Workspace 共享。
+// Outcome 是一趟解码的结果：Results 按派工顺序只列本趟排出的待排工序；Failures 按记账顺序。全部切片归本次调用所有，
+// 不与 Workspace 共享。
 type Outcome struct {
-	Results   []wire.SolveResultRow
-	Failures  []wire.SolveFailureRow
-	Conflicts []wire.SolveFailureConflictRow
-	Metrics   Metrics
-	Scope     Scope
+	Results  []wire.SolveResultRow
+	Failures []wire.SolveFailureRow
+	Metrics  Metrics
+	Scope    Scope
 }
 
 // Workspace 是一个并发槽的可复用解码缓冲（时间线、活跃工序记忆槽、就绪集、资源需求与评估的计数），按建它的卡所在 Frame 的维度分配，

@@ -611,8 +611,6 @@ func mirrorEncodeSolveRequest(m wire.SolveRequest) []byte {
 		b = binary.LittleEndian.AppendUint32(b, row.WorkTypeIdx)
 		b = mirrorAppendBool(b, row.HasExtGroup)
 		b = binary.LittleEndian.AppendUint32(b, row.ExtGroupIdx)
-		b = mirrorAppendBool(b, row.HasPiece)
-		b = binary.LittleEndian.AppendUint32(b, row.PieceIdx)
 		b = mirrorAppendBool(b, row.HasMachine)
 		b = binary.LittleEndian.AppendUint32(b, row.MachineIdx)
 		b = mirrorAppendBool(b, row.HasOperator)
@@ -762,6 +760,64 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 		}
 	}
 	b = b[n*solveFillIssueRowSize:]
+	n, b, ok = mirrorListRows(b, solvePlanRowSize)
+	if !ok {
+		return m, false
+	}
+	m.SolvePlans = make([]wire.SolvePlanRow, n)
+	for i := range m.SolvePlans {
+		row := b[i*solvePlanRowSize:]
+		if row[4] < byte(wire.SolveStageConstruct) || row[4] > byte(wire.SolveStageIteratedGreedy) {
+			return m, false
+		}
+		if row[5] < byte(wire.SolveObjMinOverdue) || row[5] > byte(wire.SolveObjMinChangeover) {
+			return m, false
+		}
+		if row[6] < byte(wire.SolveDispatchBatchOrder) || row[6] > byte(wire.SolveDispatchSgs) {
+			return m, false
+		}
+		if row[7] < byte(wire.SolveSortPriority) || row[7] > byte(wire.SolveSortFifo) {
+			return m, false
+		}
+		if row[8] < byte(wire.SolveRuleSlack) || row[8] > byte(wire.SolveRuleAtc) {
+			return m, false
+		}
+		if row[17] < byte(wire.SolveComplete) || row[17] > byte(wire.SolvePartialUnknown) {
+			return m, false
+		}
+		m.SolvePlans[i] = wire.SolvePlanRow{
+			FirstFoundSeq:                binary.LittleEndian.Uint32(row[0:]),
+			OriginStage:                  wire.SolveStage(row[4]),
+			OriginObjective:              wire.SolveObjective(row[5]),
+			DispatchMode:                 wire.SolveDispatchMode(row[6]),
+			SortStrategy:                 wire.SolveSortStrategy(row[7]),
+			DispatchRule:                 wire.SolveDispatchRule(row[8]),
+			AtcKNum:                      binary.LittleEndian.Uint32(row[9:]),
+			AtcKDen:                      binary.LittleEndian.Uint32(row[13:]),
+			CompletionKind:               wire.SolveCompletionKind(row[17]),
+			ScopeIdx:                     binary.LittleEndian.Uint32(row[18:]),
+			FailedOps:                    binary.LittleEndian.Uint32(row[22:]),
+			OverdueCount:                 binary.LittleEndian.Uint32(row[26:]),
+			TotalTardinessHi:             binary.LittleEndian.Uint64(row[30:]),
+			TotalTardinessLo:             binary.LittleEndian.Uint64(row[38:]),
+			WeightedTardinessHi:          binary.LittleEndian.Uint64(row[46:]),
+			WeightedTardinessLo:          binary.LittleEndian.Uint64(row[54:]),
+			MakespanUs:                   int64(binary.LittleEndian.Uint64(row[62:])),
+			ChangeoverCount:              binary.LittleEndian.Uint32(row[70:]),
+			MakespanInternalUs:           int64(binary.LittleEndian.Uint64(row[74:])),
+			MachineUsedCount:             binary.LittleEndian.Uint32(row[82:]),
+			OperatorUsedCount:            binary.LittleEndian.Uint32(row[86:]),
+			OperatorUsedCapacityTotal:    binary.LittleEndian.Uint32(row[90:]),
+			MachineBusyUsTotal:           int64(binary.LittleEndian.Uint64(row[94:])),
+			OperatorBusyUsTotal:          int64(binary.LittleEndian.Uint64(row[102:])),
+			OperatorEffectiveBusyUsTotal: int64(binary.LittleEndian.Uint64(row[110:])),
+			FillCount:                    binary.LittleEndian.Uint32(row[118:]),
+			ResultCount:                  binary.LittleEndian.Uint32(row[122:]),
+			FailureCount:                 binary.LittleEndian.Uint32(row[126:]),
+			PreExcludedCount:             binary.LittleEndian.Uint32(row[130:]),
+		}
+	}
+	b = b[n*solvePlanRowSize:]
 	n, b, ok = mirrorListRows(b, solveCardRowSize)
 	if !ok {
 		return m, false
@@ -772,13 +828,10 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 		if row[2] > 1 {
 			return m, false
 		}
-		if row[5] > 1 {
+		if row[7] > 1 {
 			return m, false
 		}
-		if row[23] > 1 {
-			return m, false
-		}
-		if row[151] > 1 {
+		if row[14] > 1 {
 			return m, false
 		}
 		if row[0] > byte(wire.SolveCardGlobalReoptimize) {
@@ -787,71 +840,22 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 		if row[1] > byte(wire.SolvePubRejected) {
 			return m, false
 		}
-		if row[3] > byte(wire.SolveCardGlobalReoptimize) {
+		if row[8] > byte(wire.SolveCardGlobalReoptimize) {
 			return m, false
 		}
-		if row[4] > byte(wire.SolveCutLatestFeasible) {
-			return m, false
-		}
-		if row[10] < byte(wire.SolveStageConstruct) || row[10] > byte(wire.SolveStageIteratedGreedy) {
-			return m, false
-		}
-		if row[11] < byte(wire.SolveObjMinOverdue) || row[11] > byte(wire.SolveObjMinChangeover) {
-			return m, false
-		}
-		if row[12] < byte(wire.SolveDispatchBatchOrder) || row[12] > byte(wire.SolveDispatchSgs) {
-			return m, false
-		}
-		if row[13] < byte(wire.SolveSortPriority) || row[13] > byte(wire.SolveSortFifo) {
-			return m, false
-		}
-		if row[14] < byte(wire.SolveRuleSlack) || row[14] > byte(wire.SolveRuleAtc) {
-			return m, false
-		}
-		if row[26] < byte(wire.SolveComplete) || row[26] > byte(wire.SolvePartialUnknown) {
+		if row[9] > byte(wire.SolveCutLatestFeasible) {
 			return m, false
 		}
 		m.SolveCards[i] = wire.SolveCardRow{
-			Role:                         wire.SolveCardRole(row[0]),
-			PubStatus:                    wire.SolvePubStatus(row[1]),
-			HasReusedFrom:                row[2] == 1,
-			ReusedFrom:                   wire.SolveCardRole(row[3]),
-			CutStatus:                    wire.SolveCutStatus(row[4]),
-			Relaxed:                      row[5] == 1,
-			FirstFoundSeq:                binary.LittleEndian.Uint32(row[6:]),
-			OriginStage:                  wire.SolveStage(row[10]),
-			OriginObjective:              wire.SolveObjective(row[11]),
-			DispatchMode:                 wire.SolveDispatchMode(row[12]),
-			SortStrategy:                 wire.SolveSortStrategy(row[13]),
-			DispatchRule:                 wire.SolveDispatchRule(row[14]),
-			AtcKNum:                      binary.LittleEndian.Uint32(row[15:]),
-			AtcKDen:                      binary.LittleEndian.Uint32(row[19:]),
-			HasProfile:                   row[23] == 1,
-			ProfileIdx:                   binary.LittleEndian.Uint16(row[24:]),
-			CompletionKind:               wire.SolveCompletionKind(row[26]),
-			FailedOps:                    binary.LittleEndian.Uint32(row[27:]),
-			OverdueCount:                 binary.LittleEndian.Uint32(row[31:]),
-			TotalTardinessHi:             binary.LittleEndian.Uint64(row[35:]),
-			TotalTardinessLo:             binary.LittleEndian.Uint64(row[43:]),
-			WeightedTardinessHi:          binary.LittleEndian.Uint64(row[51:]),
-			WeightedTardinessLo:          binary.LittleEndian.Uint64(row[59:]),
-			MakespanUs:                   int64(binary.LittleEndian.Uint64(row[67:])),
-			ChangeoverCount:              binary.LittleEndian.Uint32(row[75:]),
-			CompletedBatches:             binary.LittleEndian.Uint32(row[79:]),
-			UnscheduledBatches:           binary.LittleEndian.Uint32(row[83:]),
-			MakespanInternalUs:           int64(binary.LittleEndian.Uint64(row[87:])),
-			MachineUsedCount:             binary.LittleEndian.Uint32(row[95:]),
-			OperatorUsedCount:            binary.LittleEndian.Uint32(row[99:]),
-			OperatorUsedCapacityTotal:    binary.LittleEndian.Uint32(row[103:]),
-			MachineBusyUsTotal:           int64(binary.LittleEndian.Uint64(row[107:])),
-			OperatorBusyUsTotal:          int64(binary.LittleEndian.Uint64(row[115:])),
-			OperatorEffectiveBusyUsTotal: int64(binary.LittleEndian.Uint64(row[123:])),
-			FillCount:                    binary.LittleEndian.Uint32(row[131:]),
-			RushCount:                    binary.LittleEndian.Uint32(row[135:]),
-			ResultCount:                  binary.LittleEndian.Uint32(row[139:]),
-			FailureCount:                 binary.LittleEndian.Uint32(row[143:]),
-			PreExcludedCount:             binary.LittleEndian.Uint32(row[147:]),
-			HasRejection:                 row[151] == 1,
+			Role:          wire.SolveCardRole(row[0]),
+			PubStatus:     wire.SolvePubStatus(row[1]),
+			HasPlan:       row[2] == 1,
+			PlanIdx:       binary.LittleEndian.Uint32(row[3:]),
+			HasReusedFrom: row[7] == 1,
+			ReusedFrom:    wire.SolveCardRole(row[8]),
+			CutStatus:     wire.SolveCutStatus(row[9]),
+			RushCount:     binary.LittleEndian.Uint32(row[10:]),
+			HasRejection:  row[14] == 1,
 		}
 	}
 	b = b[n*solveCardRowSize:]
@@ -930,22 +934,9 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 			EstimatedEndUs:  int64(binary.LittleEndian.Uint64(row[6:])),
 			HasSourceOp:     row[14] == 1,
 			SourceOpIdx:     binary.LittleEndian.Uint32(row[15:]),
-			ConflictCount:   binary.LittleEndian.Uint32(row[19:]),
 		}
 	}
 	b = b[n*solveFailureRowSize:]
-	n, b, ok = mirrorListRows(b, solveFailureConflictRowSize)
-	if !ok {
-		return m, false
-	}
-	m.SolveFailureConflicts = make([]wire.SolveFailureConflictRow, n)
-	for i := range m.SolveFailureConflicts {
-		row := b[i*solveFailureConflictRowSize:]
-		m.SolveFailureConflicts[i] = wire.SolveFailureConflictRow{
-			FixedOpIdx: binary.LittleEndian.Uint32(row[0:]),
-		}
-	}
-	b = b[n*solveFailureConflictRowSize:]
 	n, b, ok = mirrorListRows(b, solveCardPreExclusionRowSize)
 	if !ok {
 		return m, false
@@ -991,11 +982,13 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 			return m, false
 		}
 		m.SolveCardRejections[i] = wire.SolveCardRejectionRow{
-			Code:        wire.SolveRejectCode(row[0]),
-			OpIdx:       binary.LittleEndian.Uint32(row[1:]),
-			SuccOpIdx:   binary.LittleEndian.Uint32(row[5:]),
-			SuccStartUs: int64(binary.LittleEndian.Uint64(row[9:])),
-			SuccBasis:   wire.FixedBasis(row[17]),
+			Code:             wire.SolveRejectCode(row[0]),
+			OpIdx:            binary.LittleEndian.Uint32(row[1:]),
+			SuccOpIdx:        binary.LittleEndian.Uint32(row[5:]),
+			SuccStartUs:      int64(binary.LittleEndian.Uint64(row[9:])),
+			SuccBasis:        wire.FixedBasis(row[17]),
+			FailureCount:     binary.LittleEndian.Uint32(row[18:]),
+			PreExcludedCount: binary.LittleEndian.Uint32(row[22:]),
 		}
 	}
 	b = b[n*solveCardRejectionRowSize:]
@@ -1530,10 +1523,9 @@ func mirrorDecodeEvalResponse(b []byte) (wire.EvalResponse, bool) {
 }
 
 func mirrorEncodeProjectRequest(m wire.ProjectRequest) []byte {
-	b := make([]byte, 0, 32+4+len(m.Downtimes)*downtimeInputRowSize+4+len(m.Tasks)*taskInputRowSize+4+len(m.GanttTasks)*ganttTaskInputRowSize+4+len(m.GanttPredecessors)*ganttPredecessorInputRowSize+4+len(m.GanttSegments)*ganttSegmentInputRowSize+32+4+len(m.CalPeriodSets)*calPeriodSetRowSize+4+len(m.CalPeriods)*calPeriodRowSize+4+len(m.CalGlobalDays)*calGlobalDayRowSize+4+len(m.CalPersonalDays)*calPersonalDayRowSize+4+len(m.CalShiftProfiles)*calShiftProfileRowSize+4+len(m.CalShiftDays)*calShiftDayRowSize+4+len(m.CalMachines)*calMachineRowSize+4+len(m.CalOperators)*calOperatorRowSize+4+len(m.Windows)*windowInputRowSize+4+len(m.Arrangements)*arrangementInputRowSize+4+len(m.CalDayPolicyQueries)*calDayPolicyQueryRowSize+4+len(m.CalDayProjectionQueries)*calDayProjectionQueryRowSize+4+len(m.RcRows)*rcRowInputRowSize+4+len(m.RcWorkTypes)*rcWorkTypeInputRowSize+4+len(m.RcMachines)*rcMachineInputRowSize+4+len(m.RcMachineTypes)*rcMachineTypeInputRowSize+4+len(m.RcAuthorizations)*rcAuthorizationInputRowSize+4+len(m.RcOperators)*rcOperatorInputRowSize+4+len(m.RcSkills)*rcSkillInputRowSize+4+len(m.OccSources)*occSourceInputRowSize+4+len(m.OccRows)*occRowInputRowSize+4+len(m.OccSubjects)*occSubjectInputRowSize+4+len(m.OccQueries)*occQueryInputRowSize+4+len(m.ChgSources)*chgSourceRowSize+4+len(m.ChgArrangements)*chgArrangementRowSize+4+len(m.ChgScans)*chgScanRowSize+4+len(m.ChgScopeOperations)*chgScopeOperationRowSize+4+len(m.DlvBatches)*dlvBatchInputRowSize+4+len(m.DlvOperations)*dlvOperationInputRowSize+4+len(m.DlvSummaryGroups)*dlvSummaryGroupRowSize+4+len(m.DlvSummaryMembers)*dlvBatchRefRowSize+4+len(m.DlvPairs)*dlvPairRowSize+4+len(m.DlvOverdueMembers)*dlvBatchRefRowSize+4+len(m.DelaySources)*delaySourceInputRowSize+4+len(m.DelaySourceMembers)*delaySourceMemberInputRowSize+4+len(m.DelayTargets)*delayTargetInputRowSize+4+len(m.DelayNodes)*delayNodeInputRowSize+4+len(m.DelayNodeSegments)*delayNodeSegmentInputRowSize+4+len(m.DelayPredecessors)*delayPredecessorInputRowSize+4+len(m.DelayGates)*delayGateInputRowSize)
+	b := make([]byte, 0, 31+4+len(m.Downtimes)*downtimeInputRowSize+4+len(m.Tasks)*taskInputRowSize+4+len(m.GanttTasks)*ganttTaskInputRowSize+4+len(m.GanttPredecessors)*ganttPredecessorInputRowSize+4+len(m.GanttSegments)*ganttSegmentInputRowSize+32+4+len(m.CalPeriodSets)*calPeriodSetRowSize+4+len(m.CalPeriods)*calPeriodRowSize+4+len(m.CalGlobalDays)*calGlobalDayRowSize+4+len(m.CalPersonalDays)*calPersonalDayRowSize+4+len(m.CalShiftProfiles)*calShiftProfileRowSize+4+len(m.CalShiftDays)*calShiftDayRowSize+4+len(m.CalMachines)*calMachineRowSize+4+len(m.CalOperators)*calOperatorRowSize+4+len(m.Windows)*windowInputRowSize+4+len(m.Arrangements)*arrangementInputRowSize+4+len(m.CalDayPolicyQueries)*calDayPolicyQueryRowSize+4+len(m.CalDayProjectionQueries)*calDayProjectionQueryRowSize+4+len(m.RcRows)*rcRowInputRowSize+4+len(m.RcWorkTypes)*rcWorkTypeInputRowSize+4+len(m.RcMachines)*rcMachineInputRowSize+4+len(m.RcMachineTypes)*rcMachineTypeInputRowSize+4+len(m.RcAuthorizations)*rcAuthorizationInputRowSize+4+len(m.RcOperators)*rcOperatorInputRowSize+4+len(m.RcSkills)*rcSkillInputRowSize+4+len(m.OccSources)*occSourceInputRowSize+4+len(m.OccRows)*occRowInputRowSize+4+len(m.OccSubjects)*occSubjectInputRowSize+4+len(m.OccQueries)*occQueryInputRowSize+4+len(m.ChgSources)*chgSourceRowSize+4+len(m.ChgArrangements)*chgArrangementRowSize+4+len(m.ChgScans)*chgScanRowSize+4+len(m.ChgScopeOperations)*chgScopeOperationRowSize+4+len(m.DlvBatches)*dlvBatchInputRowSize+4+len(m.DlvOperations)*dlvOperationInputRowSize+4+len(m.DlvSummaryGroups)*dlvSummaryGroupRowSize+4+len(m.DlvSummaryMembers)*dlvBatchRefRowSize+4+len(m.DlvPairs)*dlvPairRowSize+4+len(m.DlvOverdueMembers)*dlvBatchRefRowSize+4+len(m.DelaySources)*delaySourceInputRowSize+4+len(m.DelaySourceMembers)*delaySourceMemberInputRowSize+4+len(m.DelayTargets)*delayTargetInputRowSize+4+len(m.DelayNodes)*delayNodeInputRowSize+4+len(m.DelayNodeSegments)*delayNodeSegmentInputRowSize+4+len(m.DelayPredecessors)*delayPredecessorInputRowSize+4+len(m.DelayGates)*delayGateInputRowSize)
 	b = binary.LittleEndian.AppendUint16(b, m.OutputMask)
 	b = append(b, byte(m.Mode))
-	b = mirrorAppendBool(b, m.NeedHitDetails)
 	b = binary.LittleEndian.AppendUint32(b, m.MaxIntersections)
 	b = binary.LittleEndian.AppendUint32(b, m.MachineCount)
 	b = binary.LittleEndian.AppendUint32(b, m.OperatorCount)
@@ -1845,15 +1837,14 @@ func mirrorDecodeProjectResponse(b []byte) (wire.ProjectResponse, bool) {
 	var m wire.ProjectResponse
 	var n int
 	var ok bool
-	if len(b) < 5 {
+	if len(b) < 1 {
 		return m, false
 	}
 	if b[0] > 1 {
 		return m, false
 	}
 	m.LimitExceeded = b[0] == 1
-	m.OverlappedTaskCount = binary.LittleEndian.Uint32(b[1:])
-	b = b[5:]
+	b = b[1:]
 	n, b, ok = mirrorListRows(b, machineDowntimeImpactRowSize)
 	if !ok {
 		return m, false
@@ -2665,7 +2656,7 @@ const (
 	pfHardReasonRowSize           = 5
 	solveAuthorizationRowSize     = 10
 	solveBatchRowSize             = 33
-	solveOpRowSize                = 91
+	solveOpRowSize                = 86
 	solvePredRowSize              = 4
 	solveExtGroupRowSize          = 8
 	solveSeedRowSize              = 35
@@ -2675,14 +2666,14 @@ const (
 	solveOutsideRowSize           = 37
 	solveChangeoverBgRowSize      = 33
 	solveFillIssueRowSize         = 26
-	solveCardRowSize              = 152
+	solvePlanRowSize              = 134
+	solveCardRowSize              = 15
 	solveCardFillRowSize          = 4
 	solveCardRushBatchRowSize     = 5
 	solveResultRowSize            = 30
-	solveFailureRowSize           = 23
-	solveFailureConflictRowSize   = 4
+	solveFailureRowSize           = 19
 	solveCardPreExclusionRowSize  = 28
-	solveCardRejectionRowSize     = 18
+	solveCardRejectionRowSize     = 26
 	procDirectionRowSize          = 37
 	procStageRowSize              = 17
 	procScopeRowSize              = 11
