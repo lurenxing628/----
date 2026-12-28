@@ -24,7 +24,7 @@ def subject_command_body(subject: str) -> Dict[str, Any]:
 
 def policy_capabilities(policy) -> Dict[str, Any]:
     """A subject's action availability without any write token or expiry."""
-    _actions, capabilities, blocked_reasons = policy
+    capabilities, blocked_reasons = policy
     return {"capabilities": capabilities, "blocked_reasons": blocked_reasons}
 
 
@@ -41,6 +41,17 @@ def retain_preview(
         target_identity=target_identity,
         normalized_input=normalized_input,
         preview_output_digest=preview_output_digest,
+    )
+    return get_preview_registry(current_app).register(record)
+
+
+def retain_preview_handle(scope: str, normalized_input: Any) -> str:
+    """Register a self-verifying preview handle in the app's single ``PreviewRegistry`` and return its 32-char ref."""
+    record = PreviewRecord(
+        scope=scope,
+        target_identity=None,
+        normalized_input=normalized_input,
+        preview_output_digest="",
     )
     return get_preview_registry(current_app).register(record)
 
@@ -65,5 +76,6 @@ __all__ = [
     "admit_preview",
     "policy_capabilities",
     "retain_preview",
+    "retain_preview_handle",
     "subject_command_body",
 ]

@@ -27515,10 +27515,6 @@
     const pauseError = mode === "pause" ? formError || ownRejection : null;
     const cancelError = mode === null && openPauseRef !== null ? ownRejection : null;
     const activeFormError = mode === "eta" ? etaError : mode === "pause" ? pauseError : null;
-    react_default.useLayoutEffect(() => {
-      progress.registerHost(activeAction);
-      return () => progress.registerHost(null);
-    }, [progress.registerHost, task.operation_ref, mode, openPauseRef]);
     useFormErrorReveal({
       error: activeFormError,
       scopeRef: formRef,
@@ -28436,10 +28432,6 @@
     const [feedback, setFeedback] = react_default.useState(null);
     const [scopeNotice, setScopeNotice] = react_default.useState(null);
     const [progressRejection, setProgressRejection] = react_default.useState(null);
-    const progressHostRef = react_default.useRef(null);
-    const registerProgressHost = react_default.useCallback((host3) => {
-      progressHostRef.current = host3;
-    }, []);
     const clearProgressRejection = react_default.useCallback((operationRef, action) => {
       setProgressRejection(
         (current2) => current2 && current2.operationRef === operationRef && (action === void 0 || current2.action === action) ? null : current2
@@ -29054,7 +29046,6 @@
       closeDraft: closeProgressDraft,
       submit: submitProgress,
       clearRejection: clearProgressRejection,
-      registerHost: registerProgressHost,
       memory
     };
     const workspaceOwnsCommandFeedback = (!editor || editorInactive) && !files;
@@ -51516,7 +51507,7 @@
       apply(RunHistoryAPI_default.scope({ ...query2, ...patch }));
     }
     function open(run) {
-      onNavigate(run.counts_final ? "analysis" : "run", {
+      onNavigate("analysis", {
         run_ref: run.run_ref,
         return_to: { view: "analysis", context: settled.current }
       });

@@ -111,7 +111,7 @@ def apply_source_updates(conn, updates):
         repo.update_fields_by_id(key, fields)
 
 
-def source_group_changes(changes, operations, groups, *, include_issues: bool):
+def source_group_changes(changes, operations, groups):
     incoming = {row[3]: row[:3] for row in changes}
     affected, updates, by_group, affected_issues = [], [], {}, {}
     for row in operations:
@@ -124,8 +124,7 @@ def source_group_changes(changes, operations, groups, *, include_issues: bool):
         values = [incoming.get(row["id"], (row["source"], row["op_type_id"], row["supplier_id"])) for row in members]
         if any(value[0] != "external" or value[1] != row["op_type_id"] for row, value in zip(members, values)):
             affected.append(group)
-            if include_issues:
-                affected_issues[group["group_id"]] = external_group_issues(group, members)
+            affected_issues[group["group_id"]] = external_group_issues(group, members)
         elif not group_suppliers_consistent(group, (row[2] for row in values)):
             raise WorkbenchCommandRejected(
                 "group_supplier_mismatch",

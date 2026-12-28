@@ -99,7 +99,7 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
     apply(A.scope({ ...query, ...patch }));
   }
   function open(run) {
-    onNavigate(run.counts_final ? 'analysis' : 'run', {
+    onNavigate('analysis', {
       run_ref: run.run_ref,
       return_to: { view: 'analysis', context: settled.current },
     });

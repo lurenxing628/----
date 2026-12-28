@@ -109,7 +109,7 @@ def trial_save(draft_ref):
 @api_endpoint
 def trial_discard(draft_ref):
     value = _command()
-    return json_response(_command_service().discard(draft_ref, value["input"], value["request_key"]))
+    return json_response(_command_service().discard(draft_ref, value["input"]))
 
 
 @api_endpoint

@@ -83,19 +83,18 @@ class WorkbenchSupplierService:
             raise WorkbenchCommandRejected("constraint_conflict", referenced_delete_message("supplier"))
         return _delete_change(identity)
 
-    def action_policies(self, records) -> List[Tuple[List[str], Dict[str, bool], List[Dict[str, str]]]]:
+    def action_policies(self, records) -> List[Tuple[Dict[str, bool], List[Dict[str, str]]]]:
         """列表或详情里每家供应商的操作能力（``resource_action_policy`` 同形）。删除除了看引用，还按删除命令的终态
         判断：删掉它全厂就没有可用供应商时不能删，原因与命令拒绝同一句。全厂可用供应商集合在调用方的读快照里只读一次、
         整页共用；没有一家能按引用删除时不读。"""
         policies = [resource_action_policy("supplier", record.state) for record in records]
-        if not any(capabilities[_DELETE_ACTION] for _actions, capabilities, _blocked in policies):
+        if not any(capabilities[_DELETE_ACTION] for capabilities, _blocked in policies):
             return policies
         available = self._query.active_available_supplier_ids()
-        for record, (actions, capabilities, blocked) in zip(records, policies):
+        for record, (capabilities, blocked) in zip(records, policies):
             if capabilities[_DELETE_ACTION] and exhausts_available_suppliers(
                 available, [_delete_change(record.identity)]
             ):
-                actions.remove(_DELETE_ACTION)
                 capabilities[_DELETE_ACTION] = False
                 blocked.append(
                     {

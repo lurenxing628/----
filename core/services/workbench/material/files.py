@@ -173,7 +173,7 @@ class WorkbenchMaterialFileService:
             return None
         row["changes"] = {key: {"before": raw[key], "after": value} for key, value in diff.items()}
         row["result"] = "update" if diff else "unchanged"
-        _, capabilities, _ = material_action_policy(raw["requirement_count"])
+        capabilities, _ = material_action_policy(raw["requirement_count"])
         affects_readiness = any(key not in _MATERIAL_CONFIRMATION_SKIP_FIELDS for key in diff)
         row["requires_confirmation"] = bool(affects_readiness and not capabilities["material.delete"])
         if row["requires_confirmation"]:

@@ -149,7 +149,6 @@ class _Unsplit(NamedTuple):
     """一次撤销拆批的归并结果，预检据此出页面、确认据此写入。``materials`` 是 ``_merged`` 的各组（``reduce_material_readiness``
     已逐行写上齐套 ``ready_status``），``ready_status`` 是父批归回后要落库的齐套标记。"""
 
-    facts: Dict[str, Any]
     card: Dict[str, Any]
     #: ``index_relations`` 给这张卡的关联。
     own: Dict[str, Any]
@@ -200,49 +199,16 @@ class WorkbenchQuantityUnsplitService:
             for row in facts["WorkbenchEntityRefs"]
             if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_code
         )
-        return _Unsplit(facts, card, own, parent, parent_ref, quantity, merged, ready_status, readiness, unsplit.names)
+        return _Unsplit(card, own, parent, parent_ref, quantity, merged, ready_status, readiness, unsplit.names)
 
-    def plan(self, scope: BatchFactScope, ref):
-        """撤销预检：归回的数量、父批归回后落库的齐套标记 ``parent_ready_status`` 与详情、列表届时显示的有效齐套
-        ``parent_display_ready_status``（与它们同一个计算：按归回后的需求、核对状态与到料），以及逐组物料的父、子、归回后
-        三份对照和是否待复核。"""
+    def prepare_unsplit(self, scope: BatchFactScope, ref) -> Tuple[_Unsplit, Dict[str, Any]]:
+        """撤销预检：一次计算归并结果并产出页面预览，同事务确认直接复用该 ``_Unsplit``。
+        ``parent_ready_status`` 是父批归回后要落库的齐套标记；有待复核需求时页面展示有效齐套
+        ``parent_display_ready_status`` 为 ``None``，其余情况与 ``result.ready_status`` 一致。"""
         result = self._compute(scope, ref)
         card, parent, merged = result.card, result.parent, result.materials
-        day = result.facts["material_day"]
-        after = MaterialReadiness(
-            requirements=[
-                {
-                    "id": index,
-                    "batch_id": parent["batch_id"],
-                    "material_id": row["material_id"],
-                    "required_micro": row["required"].micro,
-                    "required_rem": row["required"].rem,
-                    "required_den": row["required"].den,
-                    "available_micro": row["available"].micro,
-                    "available_rem": row["available"].rem,
-                    "available_den": row["available"].den,
-                    "ready_status": row["ready_status"],
-                    "reviewed_batch_quantity": result.quantity if row["reviewed"] else None,
-                    "quantity_review_required": 0 if row["reviewed"] else 1,
-                }
-                for index, row in enumerate(merged)
-            ],
-            arrivals=[
-                {
-                    "id": arr_index,
-                    "requirement_id": index,
-                    "arrival_date": item["arrival_date"],
-                    "qty_micro": item["qty"].micro,
-                    "qty_rem": item["qty"].rem,
-                    "qty_den": item["qty"].den,
-                    "origin_id": item["origin_id"],
-                }
-                for index, row in enumerate(merged)
-                for arr_index, item in enumerate(row["arrivals"], start=1)
-            ],
-        )
-        display = after.batch_status({**parent, "quantity": result.quantity, "ready_status": result.ready_status}, day)
-        return {
+        display = None if any(not row["reviewed"] for row in merged) else result.ready_status
+        preview = {
             "entity_ref": ref,
             "operation": "batch.unsplit_confirm",
             "child_code": card["batch_id"],
@@ -275,13 +241,13 @@ class WorkbenchQuantityUnsplitService:
             "warnings": [],
             "can_confirm": True,
         }
+        return result, preview
 
-    def apply(self, scope: BatchFactScope, ref):
+    def apply_unsplit(self, ref, result: _Unsplit):
         """写序：父批归并结果（改或新增需求、用料工序、到料）→ 父批数量与齐套 → 拆批关系 → 子卡（经删批同一条路，先清物料
         需求再删批次）。父批改量会把它的工序血缘记为“实例已改”，这是改量的既定含义。"""
         if not self.conn.in_transaction:
             raise RuntimeError("Undoing a quantity split requires the workbench command transaction.")
-        result = self._compute(scope, ref)
         parent_code, card_code, quantity = result.parent["batch_id"], result.card["batch_id"], result.quantity
         repo, stages = BatchMaterialRepository(self.conn), BatchMaterialStageRepository(self.conn)
         for row in result.materials:

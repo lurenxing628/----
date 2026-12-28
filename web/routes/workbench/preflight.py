@@ -19,13 +19,12 @@ from core.services.workbench.run.preferences import SchedulingPreferencesService
 from core.services.workbench.run.preflight import PREFLIGHT_CHANGED, PreflightService, evaluate_preflight
 from core.services.workbench.run.preflight_facts import SelectedBatchMissing
 from core.services.workbench.run.preflight_result import project_preflight_public_data
-from core.shared.refs import new_ref
 from web.api_responses import failure, json_response, query_success
 
 from .api_responses import api_endpoint, domain_failure, rejection_failure
 from .request_json import BodyTexts, command_body, read_json_body
 from .request_params import current_snapshot_time
-from .write_context import admit_preview, retain_preview
+from .write_context import admit_preview, retain_preview_handle
 
 if TYPE_CHECKING:
     from core.services.workbench.run.preflight import LoadedPreflight, PreparedPreflight
@@ -95,14 +94,8 @@ def issue_preflight_input_token(prepared: "PreparedPreflight") -> str:
         "baseline_version": prepared.baseline_version,
         "chassis_batch_refs": prepared.chassis_batch_refs,
         "work_scope": work_scope,
-        "check_ref": new_ref(),
     }
-    return retain_preview(
-        INPUT_SCOPE,
-        target_identity=("preflight", prepared.baseline_version, work_scope),
-        normalized_input=MappingProxyType(binding),
-        preview_output_digest=prepared.fingerprint,
-    )
+    return retain_preview_handle(INPUT_SCOPE, MappingProxyType(binding))
 
 
 def _resolve_preflight_input_token(input_ref):

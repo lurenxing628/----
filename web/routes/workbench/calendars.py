@@ -21,7 +21,6 @@ from core.services.workbench.resource.calendars import WorkbenchCalendarService
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
 from web.api_responses import json_response, query_success
-from web.public_token_registry import preview_digest
 
 from .api_responses import api_endpoint
 from .calendar_defaults import register_calendar_defaults_routes
@@ -29,7 +28,7 @@ from .calendars_projection import calendar_day, calendar_preview, calendar_snaps
 from .request_json import BodyTexts, read_json_body, rejecter, single_value_arguments
 from .request_params import current_snapshot_time
 from .resource_action_context import extract_expected_revision
-from .write_context import admit_preview, retain_preview, subject_command_body
+from .write_context import admit_preview, retain_preview_handle, subject_command_body
 
 RANGE_PREVIEW_SCOPE = "workbench-calendar-range-v1"
 _RANGE_STALE_MESSAGE = "预检结果已失效，日历没有修改。请点「重新预检」。"
@@ -157,20 +156,7 @@ def calendar_range_preview():
 def _build_preview(domain, payload):
     now = current_snapshot_time()
     preview = domain.preview(payload, now=now)
-    digest = preview_digest(
-        {
-            "request": preview.request,
-            "dates": preview.dates,
-            "expected_states": preview.expected_states,
-            "expected_default_periods_json": preview.expected_default_periods_json,
-        }
-    )
-    ref = retain_preview(
-        RANGE_PREVIEW_SCOPE,
-        target_identity=("calendar_range", preview.request["start_date"], preview.request["end_date"]),
-        normalized_input=preview.for_retention(),
-        preview_output_digest=digest,
-    )
+    ref = retain_preview_handle(RANGE_PREVIEW_SCOPE, preview.for_retention())
     data = calendar_preview(preview)
     data["preview_ref"] = ref
     data["capabilities"] = {"calendar.confirm": True}

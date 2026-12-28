@@ -1,14 +1,12 @@
-"""Server-owned report file identity, its one-time decoded rows, and pre-parsed timestamps."""
+"""Server-owned one-time decoded report rows and pre-parsed timestamps."""
 
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Sequence, Tuple
-from uuid import uuid4
 
 
 @dataclass(frozen=True)
 class PreparedFieldReportSource:
-    source_ref: str
     _rows: Tuple[Dict[str, Any], ...]
     _parsed_times: Dict[str, datetime]
 
@@ -19,7 +17,7 @@ class PreparedFieldReportSource:
         parsed_times: Dict[str, datetime],
     ) -> "PreparedFieldReportSource":
         """Take ownership of the rows and parsed timestamps the decoder has just built for this file."""
-        return cls(uuid4().hex, tuple(rows), parsed_times)
+        return cls(tuple(rows), parsed_times)
 
     def parsed(self):
         # Business matching owns its mutable diagnostics; retained source rows stay untouched.

@@ -11,7 +11,6 @@ from core.models.workbench_table_catalog import table_descriptor
 from core.models.workbench_table_descriptor import FILE_FORMATS
 from core.services.workbench.facts.file_issues_csv import ImportIssue, import_issues_csv
 from core.shared.key_sets import keys_conform
-from web.public_token_registry import preview_digest
 
 from .api_responses import worded_read_endpoint
 from .request_json import (
@@ -23,7 +22,7 @@ from .request_json import (
     rejecter,
     single_value_arguments,
 )
-from .write_context import admit_preview, retain_preview
+from .write_context import admit_preview, retain_preview_handle
 
 PREVIEW_SCOPE = "workbench-resource-preview-v1"
 EXPIRED_MESSAGE = "预检结果已失效，请重新预检。"
@@ -68,24 +67,8 @@ def scope_input(kind, body):
     return resource_scope_request(kind, body["scope"])
 
 
-def _action_preview_target_identity(document):
-    action = document["operation"]
-    request = document["request"]
-    if "actual_source_ref" in request:
-        return (action, request["actual_source_ref"])
-    if "refs" in request:
-        return (action, tuple(sorted(request["refs"])))
-    return (action, request["kind"])
-
-
 def retain_action_preview_record(scope, preview):
-    document = preview.as_dict()
-    return retain_preview(
-        scope,
-        target_identity=_action_preview_target_identity(document),
-        normalized_input=preview,
-        preview_output_digest=preview_digest(document),
-    )
+    return retain_preview_handle(scope, preview)
 
 
 def admit_action_preview_record(

@@ -1,6 +1,7 @@
 """Independent batch route registration. Global mounting belongs to the host."""
 
 import getpass
+from typing import Any, Dict, Tuple
 
 from flask import current_app, g
 
@@ -265,14 +266,16 @@ def _batch_target_identity(scope, action, ref, payload):
     return ("batch_bulk", tuple(sorted((r, active_revs.get(r)) for r in payload["refs"])))
 
 
-def _run_batch_preview(scope, action, ref, payload):
+def _prepare_batch_preview(scope, action, ref, payload) -> Tuple[Dict[str, Any], Any]:
     if action == "split_confirm":
-        return WorkbenchQuantitySplitService(g.db, current_app.logger).plan_normalized(scope, ref, payload)
+        split, preview_data = WorkbenchQuantitySplitService(g.db, current_app.logger).prepare_split(scope, ref, payload)
+        return preview_data, split
     if action == "unsplit_confirm":
-        return WorkbenchQuantityUnsplitService(g.db, current_app.logger).plan(scope, ref)
+        unsplit, preview_data = WorkbenchQuantityUnsplitService(g.db, current_app.logger).prepare_unsplit(scope, ref)
+        return preview_data, unsplit
     if action == "sync_confirm":
-        return WorkbenchBatchOperationService(g.db).sync_preview_normalized(scope, ref, payload)
-    return WorkbenchBatchBulkService(g.db, current_app.logger).plan_normalized(scope, payload)
+        return WorkbenchBatchOperationService(g.db).sync_preview_normalized(scope, ref, payload), None
+    return WorkbenchBatchBulkService(g.db, current_app.logger).plan_normalized(scope, payload), None
 
 
 @api_endpoint
@@ -304,7 +307,7 @@ def batch_preview(action, ref=None):
     with reader.facts.detached_read_snapshot(mode=mode, target_ref=ref, target_refs=target_refs) as scope:
         if ref is not None and scope.resolve(ref).revision != expected_revision:
             raise WorkbenchCommandRejected("stale_write", STALE)
-        data = _run_batch_preview(scope, action, ref, payload)
+        data, _ = _prepare_batch_preview(scope, action, ref, payload)
         # 只有能确认的预检才登记执行资格：不能确认的照常给出明细与原因，没有预检编号。
         preview_ref = None
         if data["can_confirm"]:
@@ -359,10 +362,10 @@ def batch_confirm(action, ref=None):
             current_identity = _batch_target_identity(scope, action, ref, payload)
             if current_identity != record.target_identity:
                 raise WorkbenchCommandRejected("stale_write", retry_message(action, "预检之后资料有变化", payload))
-            current_data = _run_batch_preview(scope, action, ref, payload)
+            current_data, prepared = _prepare_batch_preview(scope, action, ref, payload)
             if not current_data["can_confirm"] or preview_digest(current_data) != record.preview_output_digest:
                 raise WorkbenchCommandRejected("stale_write", retry_message(action, "预检之后资料有变化", payload))
-            return payload, scope
+            return payload, scope, prepared
         except WorkbenchCommandRejected as exc:
             scope.clear()
             if exc.code == "entity_not_found":
@@ -375,14 +378,12 @@ def batch_confirm(action, ref=None):
             raise
 
     def mutate(checked):
-        checked_payload, scope = checked
+        checked_payload, scope, prepared = checked
         try:
             if action == "split_confirm":
-                return WorkbenchQuantitySplitService(g.db, current_app.logger).apply_normalized(
-                    scope, ref, checked_payload
-                )
+                return WorkbenchQuantitySplitService(g.db, current_app.logger).apply_split(ref, prepared)
             if action == "unsplit_confirm":
-                return WorkbenchQuantityUnsplitService(g.db, current_app.logger).apply(scope, ref)
+                return WorkbenchQuantityUnsplitService(g.db, current_app.logger).apply_unsplit(ref, prepared)
             if action == "bulk_confirm":
                 return WorkbenchBatchBulkService(g.db, current_app.logger).apply_normalized(scope, checked_payload)
             return WorkbenchBatchOperationService(g.db).sync_normalized(scope, ref, checked_payload)
@@ -410,14 +411,14 @@ def _pin_command_body():
 def batch_pin(ref):
     body = _pin_command_body()
     service = WorkbenchBatchPinService(g.db, current_app.logger)
-    return json_response(service.set_pin(ref, body["input"], request_key=body["request_key"]))
+    return json_response(service.set_pin(ref, body["input"]))
 
 
 @api_endpoint
 def batch_bulk_pin():
     body = _pin_command_body()
     service = WorkbenchBatchPinService(g.db, current_app.logger)
-    return json_response(service.bulk_set_pin(body["input"], request_key=body["request_key"]))
+    return json_response(service.bulk_set_pin(body["input"]))
 
 
 @api_endpoint

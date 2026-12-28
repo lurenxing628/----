@@ -115,7 +115,6 @@ class WorkbenchOutsourcingCommandService:
         parsed_times,
         now: datetime,
         actor: str = "",
-        times=None,
         expected_target_identity=None,
     ):
         """Load the receipt's facts (and, for a synced arrival, its members' ledger facts in the same read), check the
@@ -147,23 +146,22 @@ class WorkbenchOutsourcingCommandService:
                     409,
                 )
             before = None if previous is None else values(previous)
-            if times is None:
-                earliest_arrival = (
-                    self.reader.repo.earliest_arrival_at(payload["outsourcing_ref"])
-                    if before is not None
-                    and "sent" in payload
-                    and payload["sent"] != before["sent"]
-                    and before["returned_quantity"] > 0
-                    and payload.get("returned_quantity") != 0
-                    else None
-                )
-                times = receipt_times(
-                    before,
-                    payload,
-                    now,
-                    parsed_times=parsed_times,
-                    earliest_arrival_at=earliest_arrival,
-                )
+            earliest_arrival = (
+                self.reader.repo.earliest_arrival_at(payload["outsourcing_ref"])
+                if before is not None
+                and "sent" in payload
+                and payload["sent"] != before["sent"]
+                and before["returned_quantity"] > 0
+                and payload.get("returned_quantity") != 0
+                else None
+            )
+            times = receipt_times(
+                before,
+                payload,
+                now,
+                parsed_times=parsed_times,
+                earliest_arrival_at=earliest_arrival,
+            )
             record = receipt_record(before, payload, target_quantity=source["target_quantity"])
             reports = None
             if synced:

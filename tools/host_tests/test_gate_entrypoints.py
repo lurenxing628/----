@@ -135,6 +135,31 @@ def test_daily_gate_scope_zero_miss_for_all_direct_importing_tests(tmp_path):
     assert deleted_plan.impact_plan.target_paths == [deleted_importer_rel]
 
 
+def test_daily_gate_scope_selects_function_body_lazy_direct_import(tmp_path):
+    specs = daily_fast_ratchet_specs()
+    lazy_source = tmp_path / "core" / "services" / "workbench" / "material" / "lazy_only_probe.py"
+    lazy_source.parent.mkdir(parents=True)
+    lazy_source.write_text("VALUE = 1\n", encoding="utf-8")
+    lazy_importer = tmp_path / "tests" / "unit" / "test_lazy_only_probe_consumer.py"
+    lazy_importer.parent.mkdir(parents=True)
+    lazy_importer.write_text(
+        "def test_x():\n"
+        "    from core.services.workbench.material import lazy_only_probe\n"
+        "    assert lazy_only_probe.VALUE == 1\n",
+        encoding="utf-8",
+    )
+    lazy_source_rel = lazy_source.relative_to(tmp_path).as_posix()
+    lazy_importer_rel = lazy_importer.relative_to(tmp_path).as_posix()
+    lazy_plan = scope_mod.plan_daily_gate_scope(
+        str(tmp_path),
+        scope_mod.ChangedPathSet([lazy_source_rel], True, "lazy-only"),
+        specs,
+    )
+    assert lazy_plan.impact_plan.all_required_groups is False
+    assert "direct_import" in lazy_plan.impact_plan.selected_group_ids
+    assert lazy_plan.impact_plan.target_paths == [lazy_importer_rel]
+
+
 def test_daily_gate_scope_covers_all_14_counterexamples_and_zero_pytest_rules():
     root = str(REPO_ROOT)
     specs = daily_fast_ratchet_specs()
@@ -269,6 +294,51 @@ def test_daily_gate_scope_covers_all_14_counterexamples_and_zero_pytest_rules():
     )
     assert ce14.impact_plan.all_required_groups is True
     assert set(ce14.impact_plan.target_paths) == set(all_discovered)
+
+
+def test_daily_gate_scope_backup_recovery_narrow_rule():
+    root = str(REPO_ROOT)
+    specs = daily_fast_ratchet_specs()
+    backup_flow_test = "tests/app_runtime/test_backup_import_and_restart_flow.py"
+
+    for trigger_path in (
+        "web/routes/workbench/system_actions.py",
+        "web/routes/workbench/system_context.py",
+        "web/routes/workbench/system_reads.py",
+        "web/routes/workbench/system_routes.py",
+        "web/routes/workbench/system_runtime.py",
+        "core/services/workbench/system/files.py",
+    ):
+        plan = scope_mod.plan_daily_gate_scope(
+            root, scope_mod.ChangedPathSet([trigger_path], True, "backup-recovery"), specs
+        )
+        assert plan.impact_plan.all_required_groups is False
+        assert "workbench:system_backup_recovery" in plan.impact_plan.selected_group_ids
+        assert backup_flow_test in plan.impact_plan.target_paths, trigger_path
+
+    recovery_plan = scope_mod.plan_daily_gate_scope(
+        root, scope_mod.ChangedPathSet(["templates/workbench/recovery.html"], True, "recovery-html"), specs
+    )
+    assert recovery_plan.impact_plan.all_required_groups is False
+    assert set(recovery_plan.impact_plan.selected_group_ids) == {
+        "workbench:frontend",
+        "workbench:system_backup_recovery",
+    }
+    assert set(recovery_plan.impact_plan.target_paths) == {
+        "tests/workbench/test_pure_js_contracts.py",
+        "tests/app_runtime/test_frontend_offline_static_assets.py",
+        backup_flow_test,
+    }
+
+    for unrelated_path in (
+        "web/routes/workbench/system_log_snapshots.py",
+        "templates/workbench/index.html",
+    ):
+        plan = scope_mod.plan_daily_gate_scope(
+            root, scope_mod.ChangedPathSet([unrelated_path], True, "unrelated"), specs
+        )
+        assert "workbench:system_backup_recovery" not in plan.impact_plan.selected_group_ids
+        assert backup_flow_test not in plan.impact_plan.target_paths, unrelated_path
 
 
 def test_daily_gate_scope_narrows_workbench_subdomains_and_shared_facts_fallback():

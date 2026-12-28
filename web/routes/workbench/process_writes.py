@@ -183,7 +183,7 @@ def process_stage_command(ref, action):
                     != record.preview_output_digest
                 ):
                     raise WorkbenchCommandRejected("stale_write", PROCESS_STALE)
-                return domain.prepare_checked(action, normalized, identity, scope)
+                return domain.admit(prepared, normalized)
 
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
         action="process." + action,

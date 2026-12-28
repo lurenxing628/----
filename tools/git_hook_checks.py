@@ -275,26 +275,6 @@ def run_quality_gate(repo_root: Path, args: argparse.Namespace) -> int:
         return 1
 
 
-def run_final_quality_gate(repo_root: Path, _args: argparse.Namespace) -> int:
-    try:
-        executable = project_python_executable(repo_root)
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    command = [executable, "scripts/run_quality_gate.py", "--require-clean-worktree"]
-    return int(subprocess.call(command, cwd=str(repo_root), env=build_gate_env(strip_git_local_env=True)))
-
-
-def run_fast_static_precheck(repo_root: Path, _args: argparse.Namespace) -> int:
-    try:
-        executable = project_python_executable(repo_root)
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    command = [executable, "scripts/run_quality_gate.py", "--fast-precheck"]
-    return int(subprocess.call(command, cwd=str(repo_root), env=build_gate_env(strip_git_local_env=True)))
-
-
 def check_format(repo_root: Path, args: argparse.Namespace) -> int:
     """提交时只读暂存文件，日常按变更路径，全量不传路径。"""
     if args.staged:
@@ -390,15 +370,6 @@ def build_parser() -> argparse.ArgumentParser:
     quality_gate.add_argument("remote_name", nargs="?", default="")
     quality_gate.add_argument("remote_url", nargs="?", default="")
     quality_gate.set_defaults(func=run_quality_gate)
-
-    final_quality_gate = subparsers.add_parser("run-final-quality-gate")
-    final_quality_gate.set_defaults(func=run_final_quality_gate)
-
-    final_quality_gate_if_needed = subparsers.add_parser("run-final-quality-gate-if-needed")
-    final_quality_gate_if_needed.set_defaults(func=run_final_quality_gate)
-
-    fast_precheck = subparsers.add_parser("run-fast-static-precheck")
-    fast_precheck.set_defaults(func=run_fast_static_precheck)
 
     style = subparsers.add_parser("check-format")
     style.add_argument("--staged", action="store_true")

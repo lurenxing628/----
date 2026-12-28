@@ -27,7 +27,7 @@ class CandidateAdoptionEvidence:
 
     ``deferred_reasons`` maps, by op id, each operation the stage plan leaves pending for material to its deferral
     reason: the run archive's one ``material_deferred_reasons`` (``prove_adoption_scope``: its dispositions under its
-    admitted settings), which the check proved the same as ``prepared``'s, its piece proof and snapshots used and the
+    admitted settings), which the check proved the same as ``prepared``'s, its snapshots used and the
     adoption persists. ``operation_refs`` binds each admitted operation to its ref (``prepared``'s dispositions).
 
     ``run``, ``capture``, ``generation_facts``, ``receipt``, ``candidate`` and ``tasks`` are the run archive that check
@@ -60,7 +60,7 @@ class CandidateAdoptionEvidence:
 def adoption_business_rejection(exc: AppError) -> bool:
     """Whether an ``AppError`` raised while a plan is proven rejects it on business grounds (invalid input, a business
     rule or a schedule conflict): the one split every proof boundary shares, from run admission, the preflight's
-    merged external cycles and per-card publication to candidate, piece and trial adoption. Each boundary reports a
+    merged external cycles and per-card publication to candidate and trial adoption. Each boundary reports a
     business rejection in its own words; storage and other system failures (``DB_QUERY_ERROR`` and the rest) are not
     one, and surface as they are."""
     return isinstance(exc, (ValidationError, BusinessError)) or exc.code == ErrorCode.SCHEDULE_CONFLICT

@@ -136,10 +136,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const [scopeNotice, setScopeNotice] = React.useState(null);
   // 现场进度明确未提交拒绝按动作归属原位展示。
   const [progressRejection, setProgressRejection] = React.useState(null);
-  const progressHostRef = React.useRef(null);
-  const registerProgressHost = React.useCallback((host) => {
-    progressHostRef.current = host;
-  }, []);
   const clearProgressRejection = React.useCallback((operationRef, action) => {
     setProgressRejection((current) =>
       current && current.operationRef === operationRef && (action === undefined || current.action === action)
@@ -855,7 +851,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     closeDraft: closeProgressDraft,
     submit: submitProgress,
     clearRejection: clearProgressRejection,
-    registerHost: registerProgressHost,
     memory,
   };
   const workspaceOwnsCommandFeedback = (!editor || editorInactive) && !files;

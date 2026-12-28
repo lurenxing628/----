@@ -537,6 +537,65 @@ def test_multi_objective_decision_summary_full_details_and_exports_align(run_cas
     assert len(b1_cli_dicts) == 2 and {r["读取时间"] for r in b1_cli_dicts} == {_as_of_display(b1_cli_t1)}
 
 
+def test_decision_changeovers_machine_label_sort_asc_desc_and_export(run_case):
+    """III-2: 换型列表与 CSV 导出按 machine_label 升/降序严格按设备名称排序（不按设备编码顺排）。"""
+    case = run_case
+    conn = case.conn
+    conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('T2', 'Milling')")
+    conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M2', 'Alpha lathe')")
+    conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M1', 'T2'), ('M2', 'T1'), ('M2', 'T2')")
+    conn.execute("INSERT INTO Operators(operator_id, name) VALUES ('O2', 'Alpha operator')")
+    conn.execute("INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O2', 'M2')")
+    conn.execute("UPDATE Batches SET quantity=1, due_date='2026-09-09' WHERE batch_id='B1'")
+    conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (2 * HOUR_US, case.op_id))
+    for code, kind, machine, operator, due in (
+        ("B2", "T2", "M1", "O1", "2026-09-10"),
+        ("B3", "T1", "M2", "O2", "2026-09-09"),
+        ("B4", "T2", "M2", "O2", "2026-09-10"),
+    ):
+        case.batch(code, quantity=1, due_date=due)
+        case.operation(
+            code,
+            unit_us=2 * HOUR_US,
+            op_type_id=kind,
+            op_type_name="Turning" if kind == "T1" else "Milling",
+            machine_id=machine,
+            operator_id=operator,
+        )
+    conn.commit()
+
+    run_ref, refs = compute(case, case.settings("B1", "B2", "B3", "B4", search_depth_tier="fast"))
+    cand_ref = refs[0]
+    client = decision_api(case)
+
+    labels_by_order: Dict[str, Any] = {}
+    for order in ("asc", "desc"):
+        q = {
+            "selected_candidate_ref": cand_ref,
+            "reference_candidate_ref": cand_ref,
+            "sort": "machine_label",
+            "order": order,
+        }
+        resp = client.get(f"{SCHED_BASE}/runs/{run_ref}/decision/changeovers", query_string=q)
+        assert resp.status_code == 200, (order, resp.get_json())
+        payload = resp.get_json()
+        items = payload["data"]["items"]
+        labels = [item["machine_label"] for item in items]
+        assert set(labels) == {"Alpha lathe", "Original lathe"}, (order, labels)
+        assert labels == sorted(labels, reverse=order == "desc"), (order, labels)
+        labels_by_order[order] = labels
+
+        csv_resp = client.get(
+            f"{SCHED_BASE}/runs/{run_ref}/decision/export",
+            query_string={**q, "as_of": payload["meta"]["as_of"], "section": "changeovers", "format": "csv"},
+        )
+        assert csv_resp.status_code == 200, (order, csv_resp.data)
+        csv_rows = list(csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig"))))
+        assert [row["设备名称"] for row in csv_rows] == labels, (order, csv_rows)
+
+    assert labels_by_order["asc"] != labels_by_order["desc"]
+
+
 def _seed_dual_external_group_batch(case) -> int:
     day_us = 24 * HOUR_US
     case.conn.execute("INSERT INTO OpTypes(op_type_id, name, category) VALUES ('EXT', '热处理', 'external')")

@@ -141,6 +141,19 @@ _SPECIFIC_RULES: Tuple[_ScopeRule, ...] = (
         ),
     ),
     _ScopeRule(
+        "workbench:system_backup_recovery",
+        (
+            "web/routes/workbench/system_actions.py",
+            "web/routes/workbench/system_context.py",
+            "web/routes/workbench/system_reads.py",
+            "web/routes/workbench/system_routes.py",
+            "web/routes/workbench/system_runtime.py",
+            "core/services/workbench/system/files.py",
+            "templates/workbench/recovery.html",
+        ),
+        ("tests/app_runtime/test_backup_import_and_restart_flow.py",),
+    ),
+    _ScopeRule(
         "workbench:trial",
         ("core/services/workbench/trial/**/*.py", "web/routes/workbench/trial*.py"),
         (
@@ -623,7 +636,7 @@ def _build_impact_plan(repo_root: str, changed: ChangedPathSet) -> ImpactPlan:
         if _is_docs_only_path(path):
             continue
         if _is_direct_test_file(path):
-            if not repo_root or os.path.isfile(os.path.join(repo_root, path)):
+            if os.path.isfile(os.path.join(repo_root, path)):
                 direct_targets.append(path)
             continue
         non_test_paths.append(path)

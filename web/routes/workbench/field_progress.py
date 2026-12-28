@@ -46,7 +46,7 @@ def field_operation_pause(operation_ref: str):
 def field_operation_pause_cancel(operation_ref: str):
     body = _progress_command_body()
     service = WorkbenchExecutionProgressService(g.db, clock=wall_clock(current_app))
-    return json_response(service.cancel_pause(operation_ref, body["input"], request_key=body["request_key"]))
+    return json_response(service.cancel_pause(operation_ref, body["input"]))
 
 
 def register_field_progress_routes(bp) -> None:

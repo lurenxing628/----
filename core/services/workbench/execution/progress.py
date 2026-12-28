@@ -299,7 +299,7 @@ class WorkbenchExecutionProgressService:
             mutate=mutate,
         )
 
-    def cancel_pause(self, operation_ref: str, payload: Mapping[str, Any], *, request_key: str) -> Dict[str, Any]:
+    def cancel_pause(self, operation_ref: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         op_ref, pause_ref = normalize_pause_cancel_input(operation_ref, payload)
 
         def guard():

@@ -162,9 +162,7 @@ def test_save_and_adopt_write_lock_encodes_no_schedule_instant(trial_case, monke
     # 开启态 + 已关闭草稿：当前修订返红灯（带已核实修订与空 preview_ref），旧修订先返 409 stale_write。
     discarded_src = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="sa-closed-create-01")
     discarded = trial_service(case.conn).discard(
-        discarded_src["draft_ref"],
-        {"expected_draft_revision": discarded_src["revision"]},
-        "sa-closed-discard-01",
+        discarded_src["draft_ref"], {"expected_draft_revision": discarded_src["revision"]}
     )["data"]
     assert discarded["revision"] == discarded_src["revision"] + 1
     with pytest.raises(WorkbenchCommandRejected) as closed_stale:

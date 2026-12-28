@@ -225,19 +225,16 @@ def require_payload_files(dist_dir: Path, names: Iterable[str]) -> None:
             _assert_schema_sql_matches(target)
 
 
-def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str], Dict[str, Path]]:
+def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Dict[str, Path]]:
     """Single-pass scan rejecting incomplete packages and runtime state."""
     files: List[Path] = []
-    dirs: Set[str] = set()
     seen_files: Dict[str, Path] = {}
     for path in sorted(dist_dir.rglob("*")):
         relative = path.relative_to(dist_dir)
         rel_posix = relative.as_posix()
         if is_forbidden_runtime_path(rel_posix):
             raise ValueError("Portable payload contains runtime/user data: " + str(relative))
-        if path.is_dir():
-            dirs.add(rel_posix)
-        elif path.is_file():
+        if path.is_file():
             files.append(path)
             seen_files[rel_posix] = path
     for relative in REQUIRED_FILES:
@@ -281,22 +278,16 @@ def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str], Dict[str, 
         raise ValueError(
             "Portable payload must contain exactly one top-level application .exe: " + ", ".join(top_level_app_exes)
         )
-    return files, dirs, seen_files
-
-
-def admit_portable_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str]]:
-    """Admit a prepared portable directory in one scan, returning ``(admitted_files, admitted_dirs)``."""
-    files, dirs, seen_files = _scan_payload_tree(dist_dir)
-    for name in (MARKER, README, ACCEPTANCE):
-        target = seen_files.get(name)
-        if target is None or target.stat().st_size == 0:
-            raise ValueError("Portable directory is not prepared: " + name)
-    return files, dirs
+    return files, seen_files
 
 
 def admit_portable_payload(dist_dir: Path) -> List[Path]:
     """Admit a prepared portable directory: required files, current schema, clean root, and marker/docs."""
-    files, _ = admit_portable_payload_tree(dist_dir)
+    files, seen_files = _scan_payload_tree(dist_dir)
+    for name in (MARKER, README, ACCEPTANCE):
+        target = seen_files.get(name)
+        if target is None or target.stat().st_size == 0:
+            raise ValueError("Portable directory is not prepared: " + name)
     return files
 
 

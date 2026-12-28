@@ -112,7 +112,7 @@ class WorkbenchProcessMutationService:
 
     def prepare_checked(self, action, payload, identity, scope: ProcessFactScope):
         """Own the actual change prepared from this command's current facts."""
-        return self.admit(self._prepare(action, payload, identity, scope, include_preview_details=False), payload)
+        return self.admit(self._prepare(action, payload, identity, scope), payload)
 
     @staticmethod
     def admit(prepared, payload):
@@ -130,9 +130,9 @@ class WorkbenchProcessMutationService:
         catalogs only for a route or a stored choice that needs them; any other stage the judged facts, with the
         default segments a source save creates. A route is planned in full whether or not it can be saved, so its
         preview shows every diagnostic."""
-        return self._prepare(action, payload, identity, scope, include_preview_details=True)
+        return self._prepare(action, payload, identity, scope)
 
-    def _prepare(self, action, payload, identity, scope: ProcessFactScope, *, include_preview_details: bool):
+    def _prepare(self, action, payload, identity, scope: ProcessFactScope):
         stage = action[: -len("_confirm")]
         part = scope.part_row()
         if stage == "route":
@@ -169,23 +169,20 @@ class WorkbenchProcessMutationService:
                 auxiliary = group_changes(changes, affected, names=names, by_group=active_group_members(operations))
             else:
                 changes = prepare_source(payload, operations, identities, catalog=catalog)
-                affected, auxiliary, affected_issues = source_group_changes(
-                    changes, operations, groups, include_issues=include_preview_details
-                )
+                affected, auxiliary, affected_issues = source_group_changes(changes, operations, groups)
                 _types, suppliers, capabilities = catalog
                 segments = _source_segments(
                     changes,
                     operations,
                     lambda: default_catalog(suppliers, capabilities, references["WorkbenchOpTypePolicies"]),
                 )
-                if include_preview_details:
-                    created_groups = [
-                        project_created_group(sequences, suppliers[supplier_id]["name"], total_us)
-                        for sequences, supplier_id, total_us in segments
-                    ]
-                    if affected:
-                        supplier_refs = {row["entity_key"]: row["ref"] for row in outsourcing.identities}
-                        affected = join_group_suppliers(affected, suppliers, supplier_refs)
+                created_groups = [
+                    project_created_group(sequences, suppliers[supplier_id]["name"], total_us)
+                    for sequences, supplier_id, total_us in segments
+                ]
+                if affected:
+                    supplier_refs = {row["entity_key"]: row["ref"] for row in outsourcing.identities}
+                    affected = join_group_suppliers(affected, suppliers, supplier_refs)
         return PreparedProcessChange(
             action,
             identity,
@@ -194,7 +191,7 @@ class WorkbenchProcessMutationService:
             affected,
             auxiliary,
             segments,
-            affected_issues if include_preview_details else None,
+            affected_issues,
             created_groups,
         )
 

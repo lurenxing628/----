@@ -204,10 +204,6 @@ def test_scip_deep_adjacent_cjk_fstring_and_call_arg_exclusion(tmp_path):
     # 仅第 5 行相邻中文 f-string 内的 target_fn() 命中；第 6 行 factory(target_fn).run() 中的实参被排除
     assert [(row["path"], row["line"]) for row in callers] == [(rel, 5)]
 
-    # 本仓含相邻中文 f-string 的真实文件扫描零崩溃
-    real_lines, real_spans = scip_deep._call_func_ranges(str(REPO_ROOT), "tools/boundary_baseline.py")
-    assert real_lines and real_spans
-
 
 def test_scip_deep_three_elem_enclosing_and_prod_test_same_name_coexistence(tmp_path):
     """单行三元 enclosing_range 不跨行串线；静态表有同名产品函数时仍完整保留测试独有同名定义及其调用。"""
@@ -447,52 +443,3 @@ def test_scip_deep_dynamic_dispatch_callees_and_real_repo_candidates(tmp_path):
         (21, sym_map["primary_cb"]),
         (21, sym_map["fallback_cb"]),
     }
-
-    # 验证本仓 3 个真实生产文件中的 2 + 2 + 5 = 9 个动态分派候选跨度均被 _call_func_ranges 精确纳入
-    def _span_on_unique_line(file_lines, anchor: str, token: str):
-        matches = [(idx + 1, line) for idx, line in enumerate(file_lines) if anchor in line]
-        assert len(matches) == 1, f"expected unique line matching {anchor!r}, got {len(matches)}"
-        line_no, line_text = matches[0]
-        assert line_text.count(token) == 1, f"{token!r} must be unique on line {line_no}"
-        start_char = line_text.index(token)
-        start_u16 = len(line_text[:start_char].encode("utf-16-le")) // 2
-        return (line_no, start_u16), (line_no, start_u16 + len(token))
-
-    real_cases = [
-        (
-            "core/services/workbench/report/catalog.py",
-            [
-                ("(utilization_report if", "utilization_report"),
-                ("(utilization_report if", "downtime_report"),
-            ],
-            [("(utilization_report if", "scope")],
-        ),
-        (
-            "core/services/workbench/process/file_hours_values.py",
-            [
-                ("(us_to_hours if", "us_to_hours"),
-                ("(us_to_hours if", "us_to_days"),
-            ],
-            [("(us_to_hours if", "_HOURS_LABELS")],
-        ),
-        (
-            "core/services/workbench/resource/projection.py",
-            [
-                ('"op_type": _op_type,', "_op_type"),
-                ('"machine": _machine,', "_machine"),
-                ('"operator": _operator,', "_operator"),
-                ('"machine_group": _machine_group,', "_machine_group"),
-                ('"shift_profile": _shift_profile,', "_shift_profile"),
-            ],
-            [("}[kind](entity, raw, state)", "kind")],
-        ),
-    ]
-    checked_count = 0
-    for real_rel, required_targets, excluded_tokens in real_cases:
-        file_lines, spans = scip_deep._call_func_ranges(str(REPO_ROOT), real_rel)
-        for anchor, token in required_targets:
-            assert _span_on_unique_line(file_lines, anchor, token) in spans
-            checked_count += 1
-        for anchor, token in excluded_tokens:
-            assert _span_on_unique_line(file_lines, anchor, token) not in spans
-    assert checked_count == 9

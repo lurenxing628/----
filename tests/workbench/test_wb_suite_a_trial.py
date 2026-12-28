@@ -170,9 +170,7 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
             assert cat_item["capabilities"] == {"trial.discard": True}
 
         discard_out = trial_service(other_conn).discard(
-            draft["draft_ref"],
-            {"expected_draft_revision": after_save["revision"]},
-            "suite-trial-discard-" + kind,
+            draft["draft_ref"], {"expected_draft_revision": after_save["revision"]}
         )
         assert discard_out["data"] == {
             "draft_ref": draft["draft_ref"],
@@ -187,11 +185,7 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
         }
 
         with pytest.raises(WorkbenchCommandRejected):
-            trial_service(other_conn).discard(
-                draft["draft_ref"],
-                {"expected_draft_revision": after_save["revision"]},
-                "suite-discard-stale-" + kind,
-            )
+            trial_service(other_conn).discard(draft["draft_ref"], {"expected_draft_revision": after_save["revision"]})
     finally:
         other_conn.close()
 
@@ -297,9 +291,7 @@ def test_save_and_adopt_atomic_commit_and_blocker_rejection(case):
 
     # A11：已放弃草稿（draft_closed）红灯预检返回当前 draft_revision。
     discarded = trial_service(case.conn).discard(
-        draft_v2["draft_ref"],
-        {"expected_draft_revision": draft_v2["revision"]},
-        "suite-sa-v2-discard-01",
+        draft_v2["draft_ref"], {"expected_draft_revision": draft_v2["revision"]}
     )["data"]
     closed_red_resp = client.post(
         path_v2 + "/save-and-adopt-preview", json={"expected_revision": discarded["revision"]}
@@ -870,9 +862,7 @@ def test_trial_closeout_closure_reports_added_op_wip_blocker_and_catalog_scalar_
         trial_service(case.conn).save(draft["draft_ref"], {"name": "跨版旧基线", **old_basis}, "suite-d-save-stale-01")
     assert stale.value.status == 409 and stale.value.code == "stale_write"
 
-    discarded = trial_service(case.conn).discard(
-        draft["draft_ref"], {"expected_draft_revision": draft["revision"]}, "suite-d-detail-discard-01"
-    )
+    discarded = trial_service(case.conn).discard(draft["draft_ref"], {"expected_draft_revision": draft["revision"]})
     assert discarded["result"] == "committed" and discarded.get("receipt_ref")
     assert discarded["data"] == {
         "draft_ref": draft["draft_ref"],

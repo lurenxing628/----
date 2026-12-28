@@ -6,11 +6,10 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_material_file import scope_request
 from core.services.workbench.messages import local_created_at
 from core.shared.key_sets import keys_conform
-from web.public_token_registry import preview_digest
 
 from .api_responses import worded_read_endpoint
 from .request_json import BodyTexts, read_json_body, rejecter
-from .write_context import admit_preview, retain_preview
+from .write_context import admit_preview, retain_preview_handle
 
 PREVIEW_SCOPE = "workbench-material-preview-v1"
 EXPIRED_MESSAGE = "预检结果已失效，请点「重新预检」。"
@@ -44,28 +43,11 @@ def scope_input(body):
     return scope_request(body["scope"])
 
 
-def _preview_target_identity(document):
-    action = document["operation"]
-    if action == "material.bulk_delete":
-        targets = []
-        for row in document["rows"]:
-            expected = row["expected"]
-            identity = expected["identity"] if expected else None
-            targets.append((row["entity_ref"], None if identity is None else identity["revision"]))
-        return ("material_bulk", tuple(sorted(targets)))
-    return ("material_import", document["request"]["actual_source_ref"])
-
-
 def issue_preview(preview):
     """Retain the frozen preview in the bounded PreviewRegistry; an import preview carries its parsed source."""
     document = preview.as_dict()
     action = document["operation"]
-    ref = retain_preview(
-        PREVIEW_SCOPE,
-        target_identity=_preview_target_identity(document),
-        normalized_input=preview,
-        preview_output_digest=preview_digest(document),
-    )
+    ref = retain_preview_handle(PREVIEW_SCOPE, preview)
     rejected = document["summary"]["rejected"] != 0
     capabilities = {action: not rejected}
     blocked_reasons = (

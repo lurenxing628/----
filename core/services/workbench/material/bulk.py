@@ -69,7 +69,7 @@ class WorkbenchMaterialBulkService:
         identity = WorkbenchEntityIdentity(raw["ref"], "material", raw["material_id"], raw["revision"], True)
         row["business_code"] = identity.entity_key
         row["expected"] = full_material_snapshot(raw, identity)
-        _, capabilities, blocked = material_action_policy(raw["requirement_count"])
+        capabilities, blocked = material_action_policy(raw["requirement_count"])
         if not capabilities["material.delete"]:
             reject_action_row(row, blocked[0]["message"], field="entity_ref", code=blocked[0]["code"])
             return row, None

@@ -206,7 +206,7 @@ class WorkbenchBatchPinService:
             )
         return {"items": items}
 
-    def set_pin(self, ref: str, payload: Mapping[str, Any], *, request_key: str) -> Dict[str, Any]:
+    def set_pin(self, ref: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         batch_ref, pinned = normalize_pin_input(ref, payload)
 
         def mutate(targets: List[AdmittedPinBatch]) -> WorkbenchCommandOutcome:
@@ -226,7 +226,7 @@ class WorkbenchBatchPinService:
             mutate=mutate,
         )
 
-    def bulk_set_pin(self, payload: Mapping[str, Any], *, request_key: str) -> Dict[str, Any]:
+    def bulk_set_pin(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         refs, pinned = normalize_bulk_pin_input(payload)
 
         def mutate(targets: List[AdmittedPinBatch]) -> WorkbenchCommandOutcome:

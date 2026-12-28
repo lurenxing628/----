@@ -992,9 +992,7 @@ def _pin_planned_batch(case):
     """经批次钉死服务钉死当前正式计划里的 B1。"""
     from core.services.workbench.batch.pinning import WorkbenchBatchPinService
 
-    pinned = WorkbenchBatchPinService(case.conn).set_pin(
-        case.ref("batch", "B1"), {"pinned": True}, request_key="work-scope-pin-b1-0001"
-    )
+    pinned = WorkbenchBatchPinService(case.conn).set_pin(case.ref("batch", "B1"), {"pinned": True})
     assert pinned["result"] == "committed", pinned
 
 

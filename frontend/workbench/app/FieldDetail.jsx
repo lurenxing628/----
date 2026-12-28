@@ -322,10 +322,6 @@ function ProgressPanel({ task, p, progress, disabled }) {
   const pauseError = mode === 'pause' ? formError || ownRejection : null;
   const cancelError = mode === null && openPauseRef !== null ? ownRejection : null;
   const activeFormError = mode === 'eta' ? etaError : mode === 'pause' ? pauseError : null;
-  React.useLayoutEffect(() => {
-    progress.registerHost(activeAction);
-    return () => progress.registerHost(null);
-  }, [progress.registerHost, task.operation_ref, mode, openPauseRef]);
   useFormErrorReveal({
     error: activeFormError,
     scopeRef: formRef,

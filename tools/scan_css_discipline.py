@@ -1,13 +1,13 @@
 """工作台活跃 CSS 纪律处方式静态门禁（CSS-VAR-01 / CSS-IMP-01）。
 
 纯 Python 3.8 标准库单遍词法扫描，按 ``frontend/workbench/app/styles/index.css`` 显式导入清单读取活跃样式表，
-并复用 ``tools.over_defense_comments.js_code_tokens`` 追踪 ``frontend/workbench/app/**/*.{js,jsx}`` 中的真实自定义属性写入，
+并复用 ``tools.over_defense_comments.js_code_tokens`` 追踪 ``frontend/workbench/app/**/*.{js,jsx}`` 中的显式自定义属性写入，
 输出四段处方式报错：``[规则ID] 位置｜事实｜源头修法｜禁止搬家修法``
 
 - CSS-VAR-01：禁止活跃 CSS 声明值出现无顶层 fallback、且全仓活跃 CSS 未定义、且生产 JS/JSX 未写入的 ``var(--name)``。
-- CSS-IMP-01：禁止活跃 CSS 声明使用常规 ``!important``，仅豁免以下两类正向证明：
-  1. 存在某层 ``@media`` 使全部顶层逗号分支均正向限定打印（``print``），或在动效/过渡/滚动抑制白名单声明下正向限定 ``prefers-reduced-motion: reduce``；
-  2. 选择器列表全部分支最终目标宿主均正向包含 ``[hidden]``（且非伪元素）的 ``display: none !important``。
+- CSS-IMP-01：禁止活跃 CSS 声明使用常规 ``!important``，仅豁免以下两类受控写法：
+  1. 位于字面 ``@media print`` 内，或位于字面 ``@media (prefers-reduced-motion: reduce)`` 内的动效/过渡/滚动抑制白名单声明；
+  2. 选择器列表全部分支最终目标宿主均直接包含 ``[hidden]``（且非伪元素）的 ``display: none !important``。
 
 用法：
     python -m tools.scan_css_discipline [--root <path>] [--json] [--quiet-when-clean] [--fail-on-new]
@@ -41,27 +41,17 @@ INDEX_CSS_REL = "frontend/workbench/app/styles/index.css"
 _CUSTOM_PROP_RE = re.compile(r"--[A-Za-z0-9_-]+\Z")
 _ZERO_DURATION_RE = re.compile(r"^[+-]?(?:0+(?:\.0+)?|\.0+)m?s\Z")
 _MINIMAL_DURATION_RE = re.compile(r"^\+?0*\.010*ms\Z")
-_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
-_DECL_AT_RULES = frozenset(
-    {
-        "@font-face",
-        "@page",
-        "@property",
-        "@counter-style",
-        "@font-palette-values",
-        "@position-try",
-    }
-)
-_MEDIA_KEYWORDS = frozenset({"not", "and", "or", "only"})
+_DECL_AT_RULES = frozenset({"@font-face", "@page"})
 _LEGACY_PSEUDO_ELEMENTS = frozenset({"before", "after", "first-line", "first-letter"})
 _DURATION_REDUCED_MOTION_PROPS = frozenset({"transition-duration", "animation-duration"})
 _DELAY_REDUCED_MOTION_PROPS = frozenset({"transition-delay", "animation-delay"})
 _NONE_ONLY_REDUCED_MOTION_PROPS = frozenset({"animation", "transition", "animation-name", "transition-property"})
+_JS_OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 
 
 class _Tok(NamedTuple):
-    kind: str  # IDENT | FUNCTION | AT | STRING | URL | WS | DELIM
+    kind: str  # IDENT | FUNCTION | AT | STRING | WS | DELIM
     value: str
     line: int
 
@@ -99,67 +89,6 @@ def _is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch in ("-", "_") or ord(ch) >= 0x80
 
 
-def _is_valid_css_escape(source: str, i: int) -> bool:
-    return i + 1 < len(source) and source[i] == "\\" and source[i + 1] not in ("\n", "\r", "\f")
-
-
-def _consume_css_escape(source: str, i: int, line: int) -> Tuple[int, int, str]:
-    """按 CSS Syntax Level 3 消费单个合法反斜杠转义（含 1～6 位十六进制及可选单空白）。"""
-    n = len(source)
-    i += 1
-    if source[i] in _HEX_DIGITS:
-        hex_start = i
-        limit = min(n, i + 6)
-        while i < limit and source[i] in _HEX_DIGITS:
-            i += 1
-        codepoint = int(source[hex_start:i], 16)
-        if i < n:
-            if source[i] == "\r" and i + 1 < n and source[i + 1] == "\n":
-                i += 2
-                line += 1
-            elif source[i] in (" ", "\t", "\n", "\r", "\f"):
-                if source[i] == "\n":
-                    line += 1
-                i += 1
-        decoded = (
-            "\ufffd" if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF else chr(codepoint)
-        )
-        return i, line, decoded
-    return i + 1, line, source[i]
-
-
-def _consume_css_name(source: str, i: int, line: int) -> Tuple[int, int, str]:
-    """统一消费 CSS 标识符、函数名、at-rule 名、自定义属性名及 important 关键字。"""
-    n = len(source)
-    parts: List[str] = []
-    while i < n:
-        ch = source[i]
-        if _is_ident_char(ch):
-            start = i
-            i += 1
-            while i < n and _is_ident_char(source[i]):
-                i += 1
-            parts.append(source[start:i])
-        elif _is_valid_css_escape(source, i):
-            i, line, decoded = _consume_css_escape(source, i, line)
-            parts.append(decoded)
-        else:
-            break
-    return i, line, "".join(parts)
-
-
-def _consume_backslash_in_raw(source: str, i: int, line: int) -> Tuple[int, int]:
-    """消费字符串或无引号 URL 内部的反斜杠转义（含 CRLF 跨行）。"""
-    n = len(source)
-    if i + 1 >= n:
-        return i + 1, line
-    if source[i + 1] == "\r" and i + 2 < n and source[i + 2] == "\n":
-        return i + 3, line + 1
-    if source[i + 1] == "\n":
-        return i + 2, line + 1
-    return i + 2, line
-
-
 def _tokenize_css(source: str) -> List[_Tok]:
     tokens: List[_Tok] = []
     n = len(source)
@@ -195,7 +124,14 @@ def _tokenize_css(source: str) -> List[_Tok]:
             while i < n:
                 cur = source[i]
                 if cur == "\\":
-                    i, line = _consume_backslash_in_raw(source, i, line)
+                    if i + 2 < n and source[i + 1] == "\r" and source[i + 2] == "\n":
+                        i += 3
+                        line += 1
+                    elif i + 1 < n and source[i + 1] == "\n":
+                        i += 2
+                        line += 1
+                    else:
+                        i += 2
                     continue
                 if cur == "\n":
                     line += 1
@@ -206,53 +142,32 @@ def _tokenize_css(source: str) -> List[_Tok]:
             tokens.append(_Tok("STRING", source[start:i], start_line))
             continue
         # @at-rule 关键字
-        if ch == "@" and i + 1 < n and (_is_ident_char(source[i + 1]) or _is_valid_css_escape(source, i + 1)):
-            start_line = line
-            i, line, name = _consume_css_name(source, i + 1, line)
-            tokens.append(_Tok("AT", "@" + name, start_line))
-            continue
-        # 标识符或函数调用 name( / 无引号 url(...)
-        if _is_ident_char(ch) or _is_valid_css_escape(source, i):
+        if ch == "@" and i + 1 < n and _is_ident_char(source[i + 1]):
             start = i
-            start_line = line
-            i, line, ident = _consume_css_name(source, i, line)
-            if i < n and source[i] == "(":
-                if ident.lower() == "url":
-                    j = i + 1
-                    while j < n and source[j].isspace():
-                        j += 1
-                    if j < n and source[j] not in ("'", '"'):
-                        url_start = start
-                        i += 1
-                        while i < n:
-                            c = source[i]
-                            if c == "\\":
-                                i, line = _consume_backslash_in_raw(source, i, line)
-                                continue
-                            if c == "\n":
-                                line += 1
-                            if c == ")":
-                                i += 1
-                                break
-                            i += 1
-                        tokens.append(_Tok("URL", source[url_start:i], start_line))
-                        continue
+            i += 2
+            while i < n and _is_ident_char(source[i]):
                 i += 1
-                tokens.append(_Tok("FUNCTION", ident + "(", start_line))
-            else:
-                tokens.append(_Tok("IDENT", ident, start_line))
+            tokens.append(_Tok("AT", source[start:i], line))
             continue
-        # 其余单字符分隔符
+        # 标识符或函数调用 name(
+        if _is_ident_char(ch):
+            start = i
+            i += 1
+            while i < n and _is_ident_char(source[i]):
+                i += 1
+            ident = source[start:i]
+            if i < n and source[i] == "(":
+                i += 1
+                tokens.append(_Tok("FUNCTION", ident + "(", line))
+            else:
+                tokens.append(_Tok("IDENT", ident, line))
+            continue
         tokens.append(_Tok("DELIM", ch, line))
         i += 1
     return tokens
 
 
-# --- CSS 结构解析与正向豁免证明 -----------------------------------------------------------------------
-
-
-def _tokens_text(tokens: Sequence[_Tok]) -> str:
-    return "".join(tok.value for tok in tokens)
+# --- CSS 结构解析与受控豁免判定 -----------------------------------------------------------------------
 
 
 def _trim_ws(tokens: Sequence[_Tok]) -> List[_Tok]:
@@ -296,127 +211,20 @@ def _split_top_level_comma_tokens(tokens: Sequence[_Tok]) -> List[List[_Tok]]:
     return parts
 
 
-def _split_media_condition(
-    items: Sequence[_Tok],
-    *,
-    allow_or: bool,
-) -> Optional[Tuple[str, List[List[_Tok]]]]:
-    """拆解 <media-in-parens> [and|or <media-in-parens>]*；语法非法或混用 and/or 返回 None。"""
-    n = len(items)
-    if n == 0:
-        return None
-    groups: List[List[_Tok]] = []
-    combinator = ""
-    i = 0
-    while i < n:
-        if not (items[i].kind == "DELIM" and items[i].value == "("):
-            return None
-        depth = 1
-        j = i + 1
-        while j < n and depth > 0:
-            cur = items[j]
-            if cur.kind == "FUNCTION" or (cur.kind == "DELIM" and cur.value == "("):
-                depth += 1
-            elif cur.kind == "DELIM" and cur.value == ")":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        if depth != 0 or j == i + 1:
-            return None
-        groups.append(list(items[i + 1 : j]))
-        i = j + 1
-        if i >= n:
-            break
-        if items[i].kind != "IDENT":
-            return None
-        op = items[i].value.lower()
-        if op not in ("and", "or"):
-            return None
-        if op == "or" and not allow_or:
-            return None
-        if combinator and combinator != op:
-            return None
-        combinator = op
-        i += 1
-        if i >= n:
-            return None
-    return combinator or "single", groups
-
-
-def _is_valid_media_condition(tokens: Sequence[_Tok], *, allow_or: bool) -> bool:
-    items = _non_ws(tokens)
-    if not items:
-        return False
-    if items[0].kind == "IDENT" and items[0].value.lower() == "not":
-        parsed = _split_media_condition(items[1:], allow_or=False)
-        return parsed is not None and parsed[0] == "single"
-    return _split_media_condition(items, allow_or=allow_or) is not None
-
-
-def _query_proves_print(query_tokens: Sequence[_Tok]) -> bool:
-    items = _non_ws(query_tokens)
-    if not items:
-        return False
-    idx = 1 if items[0].kind == "IDENT" and items[0].value.lower() == "only" else 0
-    if idx >= len(items) or items[idx].kind != "IDENT" or items[idx].value.lower() != "print":
-        return False
-    rest = items[idx + 1 :]
-    if not rest:
-        return True
-    if rest[0].kind == "IDENT" and rest[0].value.lower() == "and":
-        return _is_valid_media_condition(rest[1:], allow_or=False)
-    return False
-
-
-def _parens_proves_reduced_motion(inner_tokens: Sequence[_Tok]) -> bool:
-    items = _non_ws(inner_tokens)
-    if (
-        len(items) == 3
-        and items[0].kind == "IDENT"
-        and items[0].value.lower() == "prefers-reduced-motion"
-        and items[1].kind == "DELIM"
-        and items[1].value == ":"
-        and items[2].kind == "IDENT"
-        and items[2].value.lower() == "reduce"
-    ):
-        return True
-    return _cond_proves_reduced_motion(items, allow_or=True)
-
-
-def _cond_proves_reduced_motion(tokens: Sequence[_Tok], *, allow_or: bool) -> bool:
-    items = _non_ws(tokens)
-    if not items:
-        return False
-    if items[0].kind == "IDENT" and items[0].value.lower() == "not":
-        return False
-    parsed = _split_media_condition(items, allow_or=allow_or)
-    if parsed is None:
-        return False
-    combinator, groups = parsed
-    if combinator in ("single", "and"):
-        return any(_parens_proves_reduced_motion(group) for group in groups)
-    return all(_parens_proves_reduced_motion(group) for group in groups)
-
-
-def _query_proves_reduced_motion(query_tokens: Sequence[_Tok]) -> bool:
-    items = _non_ws(query_tokens)
-    if not items:
-        return False
-    if items[0].kind == "IDENT":
-        first = items[0].value.lower()
-        if first == "not":
-            return False
-        idx = 1 if first == "only" else 0
-        if idx >= len(items) or items[idx].kind != "IDENT":
-            return False
-        if items[idx].value.lower() in _MEDIA_KEYWORDS:
-            return False
-        rest = items[idx + 1 :]
-        if len(rest) >= 2 and rest[0].kind == "IDENT" and rest[0].value.lower() == "and":
-            return _cond_proves_reduced_motion(rest[1:], allow_or=False)
-        return False
-    return _cond_proves_reduced_motion(items, allow_or=True)
+def _is_literal_reduced_motion_media(items: Sequence[_Tok]) -> bool:
+    return (
+        len(items) == 5
+        and items[0].kind == "DELIM"
+        and items[0].value == "("
+        and items[1].kind == "IDENT"
+        and items[1].value.lower() == "prefers-reduced-motion"
+        and items[2].kind == "DELIM"
+        and items[2].value == ":"
+        and items[3].kind == "IDENT"
+        and items[3].value.lower() == "reduce"
+        and items[4].kind == "DELIM"
+        and items[4].value == ")"
+    )
 
 
 def _is_media_exempt(
@@ -428,10 +236,10 @@ def _is_media_exempt(
     for at_name, prelude in at_stack:
         if at_name != "@media":
             continue
-        branches = _split_top_level_comma_tokens(prelude)
-        if branches and all(
-            _query_proves_print(branch) or (suppression and _query_proves_reduced_motion(branch)) for branch in branches
-        ):
+        items = _non_ws(prelude)
+        if len(items) == 1 and items[0].kind == "IDENT" and items[0].value.lower() == "print":
+            return True
+        if suppression and _is_literal_reduced_motion_media(items):
             return True
     return False
 
@@ -452,9 +260,9 @@ def _is_zero_duration_list(value_text: str, *, allow_minimal_ms: bool) -> bool:
 def _is_reduced_motion_suppression(prop_lower: str, clean_value_tokens: Sequence[_Tok]) -> bool:
     if not clean_value_tokens:
         return False
-    if any(tok.kind in ("STRING", "URL", "FUNCTION") for tok in clean_value_tokens):
+    if any(tok.kind in ("STRING", "FUNCTION") for tok in clean_value_tokens):
         return False
-    value_text = _tokens_text(clean_value_tokens).strip().lower()
+    value_text = "".join(tok.value for tok in clean_value_tokens).strip().lower()
     if not value_text:
         return False
     if prop_lower in _DURATION_REDUCED_MOTION_PROPS:
@@ -535,11 +343,7 @@ def _compound_targets_hidden(selector_tokens: Sequence[_Tok]) -> bool:
                 i += 2
                 continue
             if nxt.kind == "FUNCTION":
-                close_idx = _matching_css_paren(subject, i + 1)
-                fn_name = nxt.value[:-1].lower()
-                if fn_name in ("is", "where") and _is_hidden_selector(subject[i + 2 : close_idx]):
-                    has_hidden = True
-                i = close_idx + 1
+                i = _matching_css_paren(subject, i + 1) + 1
                 continue
             i += 1
             continue
@@ -574,7 +378,7 @@ def _extract_var_refs(
     value_tokens: Sequence[_Tok],
     out: List[_VarRef],
 ) -> None:
-    """递归提取声明值中所有 var(--name[, fallback])，精确追踪嵌套括号深度判定顶层 fallback 逗号。"""
+    """递归提取声明值中所有 var(--name[, fallback])，追踪嵌套括号深度判定顶层 fallback 逗号。"""
     i = 0
     n = len(value_tokens)
     while i < n:
@@ -692,13 +496,6 @@ def _check_declaration(
     )
 
 
-def _record_property_at_rule(prelude_tokens: Sequence[_Tok], defined_vars: Set[str]) -> None:
-    for ptok in prelude_tokens:
-        if ptok.kind == "IDENT" and ptok.value.startswith("--"):
-            defined_vars.add(ptok.value)
-            return
-
-
 def _parse_declaration_block(
     rel_path: str,
     tokens: Sequence[_Tok],
@@ -735,36 +532,6 @@ def _parse_declaration_block(
             _check_declaration(rel_path, cur, selector_tokens, at_stack, defined_vars, var_refs, imp_findings)
             cur = []
             pos += 1
-        elif tok.kind == "DELIM" and tok.value == "{" and p_depth == 0 and b_depth == 0:
-            nested_header = _trim_ws(cur)
-            cur = []
-            if nested_header and nested_header[0].kind == "AT":
-                at_name = nested_header[0].value.lower()
-                prelude_tokens = tuple(_trim_ws(nested_header[1:]))
-                if at_name == "@property":
-                    _record_property_at_rule(prelude_tokens, defined_vars)
-                next_selector: Sequence[_Tok] = () if at_name in _DECL_AT_RULES else selector_tokens
-                pos = _parse_declaration_block(
-                    rel_path,
-                    tokens,
-                    pos + 1,
-                    next_selector,
-                    (*at_stack, (at_name, prelude_tokens)),
-                    defined_vars,
-                    var_refs,
-                    imp_findings,
-                )
-            else:
-                pos = _parse_declaration_block(
-                    rel_path,
-                    tokens,
-                    pos + 1,
-                    nested_header,
-                    at_stack,
-                    defined_vars,
-                    var_refs,
-                    imp_findings,
-                )
         elif tok.kind == "DELIM" and tok.value == "}" and p_depth == 0 and b_depth == 0:
             _check_declaration(rel_path, cur, selector_tokens, at_stack, defined_vars, var_refs, imp_findings)
             return pos + 1
@@ -773,6 +540,28 @@ def _parse_declaration_block(
             pos += 1
     _check_declaration(rel_path, cur, selector_tokens, at_stack, defined_vars, var_refs, imp_findings)
     return pos
+
+
+def _scan_header_until_block_delim(tokens: Sequence[_Tok], pos: int) -> Tuple[List[_Tok], int]:
+    n = len(tokens)
+    header: List[_Tok] = []
+    p_depth = 0
+    b_depth = 0
+    while pos < n:
+        t = tokens[pos]
+        if t.kind == "FUNCTION" or (t.kind == "DELIM" and t.value == "("):
+            p_depth += 1
+        elif t.kind == "DELIM" and t.value == ")":
+            p_depth = max(0, p_depth - 1)
+        elif t.kind == "DELIM" and t.value == "[":
+            b_depth += 1
+        elif t.kind == "DELIM" and t.value == "]":
+            b_depth = max(0, b_depth - 1)
+        elif p_depth == 0 and b_depth == 0 and t.kind == "DELIM" and t.value in ("{", ";", "}"):
+            break
+        header.append(t)
+        pos += 1
+    return header, pos
 
 
 def _parse_rule_list(
@@ -796,24 +585,7 @@ def _parse_rule_list(
             return pos + 1
         if tok.kind == "AT":
             at_name = tok.value.lower()
-            pos += 1
-            prelude_tokens: List[_Tok] = []
-            p_depth = 0
-            b_depth = 0
-            while pos < n:
-                t = tokens[pos]
-                if t.kind == "FUNCTION" or (t.kind == "DELIM" and t.value == "("):
-                    p_depth += 1
-                elif t.kind == "DELIM" and t.value == ")":
-                    p_depth = max(0, p_depth - 1)
-                elif t.kind == "DELIM" and t.value == "[":
-                    b_depth += 1
-                elif t.kind == "DELIM" and t.value == "]":
-                    b_depth = max(0, b_depth - 1)
-                elif p_depth == 0 and b_depth == 0 and t.kind == "DELIM" and t.value in (";", "{", "}"):
-                    break
-                prelude_tokens.append(t)
-                pos += 1
+            prelude_tokens, pos = _scan_header_until_block_delim(tokens, pos + 1)
             if pos >= n:
                 break
             delim = tokens[pos].value
@@ -822,10 +594,7 @@ def _parse_rule_list(
                 continue
             if delim == "}":
                 return pos + 1 if stop_on_rbrace else pos
-            trimmed_prelude = tuple(_trim_ws(prelude_tokens))
-            if at_name == "@property":
-                _record_property_at_rule(trimmed_prelude, defined_vars)
-            next_stack = (*at_stack, (at_name, trimmed_prelude))
+            next_stack = (*at_stack, (at_name, tuple(_trim_ws(prelude_tokens))))
             if at_name in _DECL_AT_RULES:
                 pos = _parse_declaration_block(
                     rel_path, tokens, pos + 1, (), next_stack, defined_vars, var_refs, imp_findings
@@ -842,24 +611,7 @@ def _parse_rule_list(
                     stop_on_rbrace=True,
                 )
             continue
-        # 普通样式规则：读选择器直到 {
-        sel_tokens: List[_Tok] = []
-        p_depth = 0
-        b_depth = 0
-        while pos < n:
-            t = tokens[pos]
-            if t.kind == "FUNCTION" or (t.kind == "DELIM" and t.value == "("):
-                p_depth += 1
-            elif t.kind == "DELIM" and t.value == ")":
-                p_depth = max(0, p_depth - 1)
-            elif t.kind == "DELIM" and t.value == "[":
-                b_depth += 1
-            elif t.kind == "DELIM" and t.value == "]":
-                b_depth = max(0, b_depth - 1)
-            elif p_depth == 0 and b_depth == 0 and t.kind == "DELIM" and t.value in ("{", ";", "}"):
-                break
-            sel_tokens.append(t)
-            pos += 1
+        sel_tokens, pos = _scan_header_until_block_delim(tokens, pos)
         if pos >= n:
             break
         delim = tokens[pos].value
@@ -877,20 +629,12 @@ def _parse_rule_list(
 # --- JS/JSX 受控自定义属性写入提取（复用 tools.over_defense_comments.js_code_tokens） ------------------
 
 
-_JS_OTHER_SPLIT_RE = re.compile(r"===|!==|==|!=|<=|>=|=>|&&|\|\||\?\?|.")
-_JS_DECL_KW = frozenset({"const", "let", "var"})
-_JS_CONTROL_KW = frozenset({"if", "while", "for", "with", "switch", "catch"})
-_JS_OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
-_JS_CONT_PREV = frozenset({"=", "?", ":", "&&", "||", "??", "+", "-", "!", "=>", "(", "[", "{"})
-_JS_CONT_NEXT = frozenset({"?", ":", "&&", "||", "??", ".", "?."})
-
-
 def _normalize_js_tokens(tokens: Sequence[JsToken]) -> List[JsToken]:
     out: List[JsToken] = []
     for tok in tokens:
-        if tok.kind == "other" and len(tok.value) > 1:
-            for part in _JS_OTHER_SPLIT_RE.findall(tok.value):
-                out.append(JsToken("other", part, tok.line))
+        if tok.kind == "other" and len(tok.value) > 1 and not tok.value[0].isdigit():
+            for ch in tok.value:
+                out.append(JsToken("other", ch, tok.line))
         else:
             out.append(tok)
     return out
@@ -919,34 +663,19 @@ def _matching_js_close(tokens: Sequence[JsToken], open_idx: int) -> int:
     return n
 
 
-def _lookup_scope(scopes: Sequence[Dict[str, Set[str]]], name: str) -> Set[str]:
-    for scope in reversed(scopes):
-        if name in scope:
-            return scope[name]
-    return set()
-
-
-def _extract_object_custom_props(tokens: Sequence[JsToken], open_idx: int, close_idx: int) -> Tuple[Set[str], Set[str]]:
-    """提取对象字面量顶层显式 `--*` 键（含 `['--x']:`）及顶层展开标识符 `...ident`。"""
-    props: Set[str] = set()
-    spreads: Set[str] = set()
+def _extract_object_custom_props(tokens: Sequence[JsToken], open_idx: int, close_idx: int, out: Set[str]) -> None:
+    """提取对象字面量顶层显式 `--*` 键（含 `['--x']:`）。"""
     i = open_idx + 1
     at_entry_start = True
     while i < close_idx:
         tok = tokens[i]
         if at_entry_start:
-            if tok.kind == "punct" and tok.value == "...":
-                if i + 1 < close_idx and tokens[i + 1].kind == "ident":
-                    spreads.add(tokens[i + 1].value)
-                    i += 2
-                    at_entry_start = False
-                    continue
-            elif tok.kind == "str" and _CUSTOM_PROP_RE.match(tok.value) and _is_tok(tokens, i + 1, "other", ":"):
-                props.add(tok.value)
+            if tok.kind == "str" and _CUSTOM_PROP_RE.match(tok.value) and _is_tok(tokens, i + 1, "other", ":"):
+                out.add(tok.value)
                 i += 2
                 at_entry_start = False
                 continue
-            elif (
+            if (
                 tok.kind == "punct"
                 and tok.value == "["
                 and i + 3 < close_idx
@@ -955,7 +684,7 @@ def _extract_object_custom_props(tokens: Sequence[JsToken], open_idx: int, close
                 and _is_tok(tokens, i + 2, "punct", "]")
                 and _is_tok(tokens, i + 3, "other", ":")
             ):
-                props.add(tokens[i + 1].value)
+                out.add(tokens[i + 1].value)
                 i += 4
                 at_entry_start = False
                 continue
@@ -966,97 +695,6 @@ def _extract_object_custom_props(tokens: Sequence[JsToken], open_idx: int, close
         if tok.kind == "other" and tok.value == ",":
             at_entry_start = True
         i += 1
-    return props, spreads
-
-
-def _extract_style_expr(
-    tokens: Sequence[JsToken],
-    start: int,
-    end: int,
-    scopes: Sequence[Dict[str, Set[str]]],
-    out: Set[str],
-) -> None:
-    """解析受控样式对象表达式：直接对象字面量、三元/逻辑分支对象与同文件单跳 `const` 标识符。"""
-    while start < end and _is_tok(tokens, start, "punct", "(") and _matching_js_close(tokens, start) == end - 1:
-        start += 1
-        end -= 1
-    if start >= end:
-        return
-    # 扫描顶层三元 `? ... : ...` 或逻辑 `&&` / `||` / `??`
-    q_idx: Optional[int] = None
-    colon_idx: Optional[int] = None
-    ternary_depth = 0
-    logic_idx: Optional[int] = None
-    logic_op = ""
-    i = start
-    while i < end:
-        tok = tokens[i]
-        if tok.kind in ("punct", "other") and tok.value in _JS_OPEN_TO_CLOSE:
-            i = _matching_js_close(tokens, i) + 1
-            continue
-        if tok.kind == "other":
-            if tok.value == "?":
-                if q_idx is None:
-                    q_idx = i
-                else:
-                    ternary_depth += 1
-            elif tok.value == ":" and q_idx is not None:
-                if ternary_depth == 0:
-                    colon_idx = i
-                    break
-                ternary_depth -= 1
-            elif q_idx is None and logic_idx is None and tok.value in ("&&", "||", "??"):
-                logic_idx = i
-                logic_op = tok.value
-        i += 1
-    if q_idx is not None and colon_idx is not None:
-        _extract_style_expr(tokens, q_idx + 1, colon_idx, scopes, out)
-        _extract_style_expr(tokens, colon_idx + 1, end, scopes, out)
-        return
-    if logic_idx is not None:
-        if logic_op in ("||", "??"):
-            _extract_style_expr(tokens, start, logic_idx, scopes, out)
-        _extract_style_expr(tokens, logic_idx + 1, end, scopes, out)
-        return
-    if (
-        tokens[start].kind in ("punct", "other")
-        and tokens[start].value == "{"
-        and _matching_js_close(tokens, start) == end - 1
-    ):
-        props, spreads = _extract_object_custom_props(tokens, start, end - 1)
-        out.update(props)
-        for name in spreads:
-            out.update(_lookup_scope(scopes, name))
-        return
-    if end == start + 1 and tokens[start].kind == "ident":
-        out.update(_lookup_scope(scopes, tokens[start].value))
-
-
-def _scan_decl_rhs_end(tokens: Sequence[JsToken], start: int) -> int:
-    n = len(tokens)
-    i = start
-    prev: Optional[JsToken] = None
-    while i < n:
-        tok = tokens[i]
-        if (
-            prev is not None
-            and tok.line > prev.line
-            and prev.value not in _JS_CONT_PREV
-            and tok.value not in _JS_CONT_NEXT
-        ):
-            return i
-        if tok.kind == "other" and tok.value in (";", ","):
-            return i
-        if tok.kind in ("punct", "other") and tok.value == "}":
-            return i
-        if tok.kind in ("punct", "other") and tok.value in _JS_OPEN_TO_CLOSE:
-            close_idx = _matching_js_close(tokens, i)
-            prev = tokens[close_idx] if close_idx < n else tok
-            i = close_idx + 1
-            continue
-        prev = tok
-        i += 1
-    return n
 
 
 def _is_empty_js_string_arg(tokens: Sequence[JsToken], start: int, end: int) -> bool:
@@ -1087,14 +725,11 @@ def _find_top_level_comma(tokens: Sequence[JsToken], start: int, end: int) -> in
 
 
 def _extract_file_js_written_vars(text: str, exact: Set[str]) -> None:
-    """从单个 JS/JSX 源码提取三类受控自定义属性写入（.setProperty / JSX style / 非解构 style:）。"""
+    """从单个 JS/JSX 源码提取两类受控自定义属性写入（.setProperty 与 JSX style={{ ... }}）。"""
     if "--" not in text or ("style" not in text and "setProperty" not in text):
         return
     tokens = _normalize_js_tokens(js_code_tokens(text))
     n = len(tokens)
-    scopes: List[Dict[str, Set[str]]] = [{}]
-    brace_destructuring: List[bool] = [False]
-    paren_params: List[bool] = []
     i = 0
     while i < n:
         tok = tokens[i]
@@ -1109,7 +744,7 @@ def _extract_file_js_written_vars(text: str, exact: Set[str]) -> None:
             and _is_tok(tokens, i + 2, "punct", "(")
             and tokens[i + 3].kind == "str"
             and _CUSTOM_PROP_RE.match(tokens[i + 3].value) is not None
-            and (tokens[i + 4].value in (",", ")"))
+            and tokens[i + 4].value in (",", ")")
         ):
             close_idx = _matching_js_close(tokens, i + 2)
             if tokens[i + 4].value == ",":
@@ -1118,64 +753,17 @@ def _extract_file_js_written_vars(text: str, exact: Set[str]) -> None:
                     exact.add(tokens[i + 3].value)
             i = close_idx + 1
             continue
-        # 形态 2：JSX style={...}
-        if tok.kind == "jsx_attr" and tok.value == "style" and i + 1 < n and tokens[i + 1].value == "{":
-            close_idx = _matching_js_close(tokens, i + 1)
-            _extract_style_expr(tokens, i + 2, close_idx, scopes, exact)
-            i = close_idx + 1
+        # 形态 2：JSX style={{ '--literal': ... }}（含跨多行与计算字面量键）
+        if tok.kind == "jsx_attr" and tok.value == "style" and i + 2 < n and tokens[i + 1].value == "{":
+            close_expr = _matching_js_close(tokens, i + 1)
+            if (
+                tokens[i + 2].kind in ("punct", "other")
+                and tokens[i + 2].value == "{"
+                and _matching_js_close(tokens, i + 2) == close_expr - 1
+            ):
+                _extract_object_custom_props(tokens, i + 2, close_expr - 1, exact)
+            i = close_expr + 1
             continue
-        # 同文件单跳绑定：const/let/var name = <obj_or_ternary_expr>
-        if (
-            tok.kind == "ident"
-            and tok.value in _JS_DECL_KW
-            and i + 2 < n
-            and tokens[i + 1].kind == "ident"
-            and _is_tok(tokens, i + 2, "other", "=")
-        ):
-            rhs_end = _scan_decl_rhs_end(tokens, i + 3)
-            bound_props: Set[str] = set()
-            _extract_style_expr(tokens, i + 3, rhs_end, scopes, bound_props)
-            if bound_props:
-                scopes[-1][tokens[i + 1].value] = bound_props
-            else:
-                scopes[-1].pop(tokens[i + 1].value, None)
-        # 形态 3：非解构对象属性 style: { '--x': ... }
-        if (
-            not brace_destructuring[-1]
-            and tok.kind == "ident"
-            and tok.value == "style"
-            and _is_tok(tokens, i + 1, "other", ":")
-            and i + 2 < n
-            and tokens[i + 2].kind in ("punct", "other")
-            and tokens[i + 2].value == "{"
-        ):
-            close_idx = _matching_js_close(tokens, i + 2)
-            _extract_style_expr(tokens, i + 2, close_idx + 1, scopes, exact)
-            i = close_idx + 1
-            continue
-        if tok.kind == "punct" and tok.value == "(":
-            close_p = _matching_js_close(tokens, i)
-            prev_is_ctrl = i > 0 and tokens[i - 1].kind == "ident" and tokens[i - 1].value in _JS_CONTROL_KW
-            is_params = close_p + 1 < n and (
-                _is_tok(tokens, close_p + 1, "other", "=>")
-                or (_is_tok(tokens, close_p + 1, "punct", "{") and not prev_is_ctrl)
-            )
-            paren_params.append(is_params)
-        elif tok.kind == "punct" and tok.value == ")":
-            if paren_params:
-                paren_params.pop()
-        elif tok.kind in ("punct", "other") and tok.value == "{":
-            close_b = _matching_js_close(tokens, i)
-            in_params = bool(paren_params and paren_params[-1])
-            prev_is_decl = i > 0 and tokens[i - 1].kind == "ident" and tokens[i - 1].value in _JS_DECL_KW
-            after_is_assign = close_b + 1 < n and _is_tok(tokens, close_b + 1, "other", "=")
-            brace_destructuring.append(brace_destructuring[-1] or in_params or prev_is_decl or after_is_assign)
-            scopes.append({})
-        elif tok.kind in ("punct", "other") and tok.value == "}":
-            if len(brace_destructuring) > 1:
-                brace_destructuring.pop()
-            if len(scopes) > 1:
-                scopes.pop()
         i += 1
 
 

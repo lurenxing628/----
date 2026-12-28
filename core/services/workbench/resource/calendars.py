@@ -474,11 +474,9 @@ class WorkbenchCalendarService:
         )
 
     def prepare_range_confirm(self, preview: CalendarRangePreview) -> Tuple[PreparedDays, DomainRevisionStamp]:
-        """范围确认的第一、二阶段：短读事务读出这段日期的存储状态、默认时段与写入标记，读事务外逐日核对存储态与默认时段
-        未变后直接复用预检已定型的 ``PreparedDays``，不重跑日历内核。
-
-        TTL liveness is owned by the preview registry check under the write lock. A stale preview never silently
-        selects fresh dates or substitutes another ref. Returns the prepared days and the stamp.
+        """范围确认的第一、二阶段：预检句柄无时间 TTL，由路由层 ``admit_preview`` 核验范围；本方法在短读事务读取这段日期的
+        存储状态、默认时段与 ``CALENDAR_WRITE_SOURCE_KEYS`` 版本戳，读事务外逐日比对存储态与默认时段未变后直接复用
+        预检已定型的 ``PreparedDays``，不重跑日历内核；随后由 ``execute_prefetched`` 在写锁内复核版本戳未变后写入。
         """
         if not preview.dates:
             with self._tx.transaction():

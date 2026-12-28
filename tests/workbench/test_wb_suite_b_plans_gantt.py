@@ -556,6 +556,12 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
     )
     assert detail_resp.status_code == 200, detail_resp.get_json()
     detail_task = detail_resp.get_json()["data"]["task"]
+    ag_before = client.post(
+        f"{API}/actual-gantt",
+        json={"plan_ref": p2},
+    )
+    assert ag_before.status_code == 200, ag_before.get_json()
+    stale_meta = ag_before.get_json()["meta"]
     rep = client.post(
         f"{API}/execution/tasks/{in_task['task_ref']}/reports",
         json={
@@ -609,7 +615,7 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
     assert ag.status_code == 200, ag.get_json()
     ag_json = ag.get_json()
     assert set(ag_json["meta"]) == {"as_of", "source_stamp"}
-    assert len(ag_json["meta"]["source_stamp"].split(",")) == 5
+    assert ag_json["meta"]["source_stamp"] != stale_meta["source_stamp"]
     assert len(ag_json["data"]["items"]) >= 1
     assert_actual_reservations(
         ag_json["data"]["gantt_graph"],
@@ -637,6 +643,18 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
         ("PB2", 1),
         ("PB2", 2),
     ]
+
+    ag_stale_exp = client.post(
+        f"{API}/actual-gantt/export",
+        json={
+            "plan_ref": p2,
+            "format": "csv",
+            "as_of": stale_meta["as_of"],
+            "source_stamp": stale_meta["source_stamp"],
+        },
+    )
+    assert ag_stale_exp.status_code == 409, ag_stale_exp.get_json()
+    assert ag_stale_exp.get_json()["error"]["code"] == "snapshot_stale"
 
     ag_exp = client.post(
         f"{API}/actual-gantt/export",

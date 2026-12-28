@@ -238,7 +238,7 @@ def wufenchang_databases_fixture(tmp_path_factory) -> Dict[str, Path]:
         ref = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind = 'batch' AND active = 1 AND entity_key = ?", (old,)
         ).fetchone()[0]
-        outcome = WorkbenchBatchPinService(conn).set_pin(ref, {"pinned": True}, request_key="solve-wire-pin-000001")
+        outcome = WorkbenchBatchPinService(conn).set_pin(ref, {"pinned": True})
         assert outcome["result"] == "committed", outcome
     return {"free": free, "chassis": chassis, "pinned": pinned}
 

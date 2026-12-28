@@ -30,13 +30,10 @@ def referenced_delete_message(kind: str) -> str:
     return _REFERENCED_DELETE_MESSAGES[kind]
 
 
-def resource_action_policy(
-    kind: str, state: Mapping[str, Any]
-) -> Tuple[List[str], Dict[str, bool], List[Dict[str, str]]]:
+def resource_action_policy(kind: str, state: Mapping[str, Any]) -> Tuple[Dict[str, bool], List[Dict[str, str]]]:
     referenced = resource_state_referenced(kind, state)
     update_action = kind + ".update"
     delete_action = kind + ".delete"
-    actions = [update_action] + ([] if referenced else [delete_action])
     capabilities = {update_action: True, delete_action: not referenced}
     blocked_reasons = (
         [
@@ -49,7 +46,7 @@ def resource_action_policy(
         if referenced
         else []
     )
-    return actions, capabilities, blocked_reasons
+    return capabilities, blocked_reasons
 
 
 def permission_rows(state):

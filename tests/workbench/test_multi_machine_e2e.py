@@ -229,7 +229,7 @@ def test_preflight_pinned_staggered_k3_to_k2_downgrade_blocker_contract(job_case
 
     pin = WorkbenchBatchPinService(case.conn)
     for code in ("B1", "B2", "B3"):
-        result = pin.set_pin(case.ref("batch", code), {"pinned": True}, request_key=f"multi-machine-pin-{code}")
+        result = pin.set_pin(case.ref("batch", code), {"pinned": True})
         assert result["result"] == "committed"
     case.conn.execute("UPDATE Operators SET max_concurrent_machines=2 WHERE operator_id='O1'")
     case.conn.commit()

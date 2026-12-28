@@ -528,7 +528,7 @@ class WorkbenchTrialService:
             names=True,
         )
 
-    def discard(self, draft_ref, value, request_key):
+    def discard(self, draft_ref, value):
         reference(draft_ref)
         if not keys_conform(value, ("expected_draft_revision",)):
             reject("invalid_input", SHAPE_REJECTED, 400)

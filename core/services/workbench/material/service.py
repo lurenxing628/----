@@ -27,9 +27,8 @@ class PreparedMaterialChange:
     values: Dict[str, Any]
 
 
-def material_action_policy(requirement_count: int) -> Tuple[List[str], Dict[str, bool], List[Dict[str, str]]]:
+def material_action_policy(requirement_count: int) -> Tuple[Dict[str, bool], List[Dict[str, str]]]:
     referenced = requirement_count > 0
-    actions = ["material.update"] + ([] if referenced else ["material.delete"])
     capabilities = {"material.update": True, "material.delete": not referenced}
     blocked_reasons = (
         [
@@ -42,7 +41,7 @@ def material_action_policy(requirement_count: int) -> Tuple[List[str], Dict[str,
         if referenced
         else []
     )
-    return actions, capabilities, blocked_reasons
+    return capabilities, blocked_reasons
 
 
 def build_create_material_values(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -97,7 +96,7 @@ class WorkbenchMaterialService:
             return PreparedMaterialChange(action, None, code, build_create_material_values(payload))
         current = checked["identity"]
         if action == "delete":
-            _, capabilities, blocked = material_action_policy(checked["material"]["requirement_count"])
+            capabilities, blocked = material_action_policy(checked["material"]["requirement_count"])
             if not capabilities["material.delete"]:
                 raise WorkbenchCommandRejected(blocked[0]["code"], blocked[0]["message"])
             return PreparedMaterialChange(action, current, current.entity_key, {})

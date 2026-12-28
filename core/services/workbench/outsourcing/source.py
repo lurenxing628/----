@@ -160,19 +160,17 @@ class CapturedOutsourcingSources:
             self.require_contiguous(operations)
 
     def load_facts(self, target, *, include_public: bool) -> Dict[str, Any]:
-        """Resolve target identities, signing facts and the pieces to bring back, without same-version business
-        conflict checks. Public origin labels are built only for a new registration; subsequent updates reuse the
-        sealed ``header["origin"]``."""
+        """Resolve target facts and the pieces to bring back, without same-version business conflict checks.
+        Original identity and public origin labels are built only for a new registration; subsequent updates reuse the
+        sealed ``header["origin"]`` and stored ``identity_json``."""
         batch, supplier, part, operations = self._resolve_raw(target)
-        scoped = _scoped_source(target, batch, part, supplier, operations)
         loaded: Dict[str, Any] = {
-            "identity": scoped["identity"],
-            "scoped": scoped,
             "supplier": supplier,
             "operations": operations,
             "target_quantity": batch["row"]["quantity"],
         }
         if include_public:
+            loaded["identity"] = _source_identity(target, part, operations)
             loaded["public"] = _public_source(target, batch, part, supplier, operations)
         return loaded
 

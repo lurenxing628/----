@@ -14,7 +14,7 @@
 ## 单个交付文件须小于 80,000,000 字节时
 
 - **单源流式双卷切包**。直接以空白便携包 `dist/APS_Portable_Win7_x64.zip` 为唯一输入，执行 `python -m scripts.portable_delivery dist/APS_Portable_Win7_x64.zip SEVENZIP OUTPUT`，依次传入空白便携 ZIP、含 `x64/7za.exe`、`License.txt` 和 `readme.txt` 的 7-Zip 工具目录，以及尚未创建的输出目录。脚本按精确帧长流式切分为多个小于 `80,000,000` 字节的编号 ZIP（默认 2 卷）。目标机把全部编号 ZIP 放在同一目录，解压第 1 卷后双击 `Install.cmd`，完成后运行 `Application/Start.cmd`。
-- **预置或迁移同版现场业务库**。导出同版本无 WAL 单文件快照 `aps_backup_*_manual.db`：既可随分卷 ZIP 放在同一目录，由 `Install.cmd` 验真后自动拷入 `Application/APS_Portable/user-data/backups/`；也可在软件启动后打开工作台「系统管理 → 备份恢复」，点击「导入本地备份」上传 `.db` 文件，通过完整性与版本核验后选中恢复并点击一键重启服务重新进入。
+- **预置或迁移同版现场业务库**。导出同版本无 WAL 单文件快照 `aps_backup_*.db`：既可随分卷 ZIP 放在同一目录，由 `Install.cmd` 识别 SQLite 文件头并核对复制长度后自动拷入 `Application/APS_Portable/user-data/backups/`（文件完整性、数据库版本与表结构核验在「备份恢复」执行恢复或通过「导入本地备份」上传时进行）；也可在软件启动后打开工作台「系统管理 → 备份恢复」，点击「导入本地备份」上传 `.db` 文件，通过完整性、版本与表结构核验后选中恢复并点击一键重启服务重新进入。
 
 ## 停机、换版与恢复
 
@@ -33,7 +33,7 @@ echo %ERRORLEVEL%
 
 升级时保留旧目录，新包在新目录首次启动。数据库版本以 `core/infrastructure/migration_state.py` 为准。
 
-- **同版本且结构一致**。将原名为 `aps_backup_*.db` 的备份随分卷放置由 `Install.cmd` 自动拷入，或在「系统管理 → 备份恢复」页点击「导入本地备份」上传（也可手工复制到 `user-data/backups/` 后刷新），选中并恢复。恢复成功或已回滚到保护副本后，直接点击页面「立即重启服务并重新进入」（或双击 `Start.cmd` 自动重启重进）。
+- **同版本且结构一致**。将原名为 `aps_backup_*.db` 的备份随分卷放置，由 `Install.cmd` 识别 SQLite 文件头并核对复制长度后自动拷入，或在「系统管理 → 备份恢复」页点击「导入本地备份」上传（若手工复制到 `user-data/backups/` 后刷新，须保持小写标准文件名 `aps_backup_*.db`，已改名或大写后缀的 `.db` 文件请直接用页面「导入本地备份」上传）；文件完整性、数据库版本与表结构核验在恢复或上传时进行，通过后选中并恢复。恢复成功或已回滚到保护副本后，直接点击页面「立即重启服务并重新进入」（或双击 `Start.cmd` 自动重启重进）。
 - **版本不同**。保留旧程序查历史。按[说明书](static/docs/scheduler_manual.md)中“换到新库”一列导出可转移的资料，在新库导入。正式计划、运行记录、报工和外协登记留在旧库。不要覆盖新包数据目录，程序不自动迁移。
 - **恢复被拒绝**。`backup_version_incompatible` 表示版本不符，`backup_integrity_failed` 表示文件损坏、不可读或结构不符。两种情况都不覆盖当前库。
 

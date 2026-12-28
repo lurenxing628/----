@@ -3009,7 +3009,7 @@ async function runDashboardAndReplayContracts() {
     assert.equal(RunJobAPI.terminal({ state: 'complete' }), true);
     assert.equal(RunJobAPI.terminal({ state: 'failed' }), true);
 
-    // Wave 3C-③: RunHistoryWorkspace session banner navigates directly to 'run', while catalog table keeps counts_final ? 'analysis' : 'run'
+    // Wave 3C-③: RunHistoryWorkspace session banner navigates directly to 'run', while persisted catalog runs ('complete' / 'partial') open in 'analysis'
     const RunHistoryAPI = await loadModule('RunHistoryAPI.js');
     const WorkbenchFormat = await loadModule('WorkbenchFormat.js');
     const esbuild = require(path.resolve(__dirname, '../../vendor/node_modules/esbuild'));
@@ -3079,23 +3079,23 @@ async function runDashboardAndReplayContracts() {
       accepted_at: '2026-10-12T07:50:00',
       error: { message: '排产失败' },
     };
-    const finalCatalogRun = {
+    const completeCatalogRun = {
       run_ref: ref(422),
       state: 'complete',
       counts_final: true,
       accepted_at: '2026-10-12T07:30:00',
     };
-    const nonFinalCatalogRun = {
+    const partialCatalogRun = {
       run_ref: ref(423),
-      state: 'running',
-      counts_final: false,
+      state: 'partial',
+      counts_final: true,
       accepted_at: '2026-10-12T07:40:00',
     };
     nextFetchData = {
       run_count: 2,
       active_run: activeRunItem,
       recent_failures: [failedBannerItem],
-      runs: [finalCatalogRun, nonFinalCatalogRun],
+      runs: [completeCatalogRun, partialCatalogRun],
       page: { number: 1, size: 20, total: 2, pages: 1 },
     };
     const navEvents = [];
@@ -3128,15 +3128,15 @@ async function runDashboardAndReplayContracts() {
 
     bannerNode.props.onInspect(activeRunItem);
     bannerNode.props.onInspect(failedBannerItem);
-    tableNode.props.onOpen(finalCatalogRun);
-    tableNode.props.onOpen(nonFinalCatalogRun);
+    tableNode.props.onOpen(completeCatalogRun);
+    tableNode.props.onOpen(partialCatalogRun);
     assert.deepEqual(
       navEvents.map(ev => [ev.view, ev.ctx.run_ref]),
       [
         ['run', activeRunItem.run_ref],
         ['run', failedBannerItem.run_ref],
-        ['analysis', finalCatalogRun.run_ref],
-        ['run', nonFinalCatalogRun.run_ref],
+        ['analysis', completeCatalogRun.run_ref],
+        ['analysis', partialCatalogRun.run_ref],
       ],
     );
     assert.equal(navEvents[0].ctx.return_to.view, 'analysis');

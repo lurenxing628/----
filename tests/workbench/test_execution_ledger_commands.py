@@ -1905,7 +1905,7 @@ def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(line
         request_key="w1a-mtx-b-pause-0002",
     )
     WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 11, 5)).cancel_pause(
-        ref_b, {"pause_ref": p_b2["data"]["pause_ref"]}, request_key="w1a-mtx-b-p2-cancel-01"
+        ref_b, {"pause_ref": p_b2["data"]["pause_ref"]}
     )
     proj_b = case.task_projection(task_b)
     assert proj_b.open_pause is None and proj_b.has_effective_pause is True

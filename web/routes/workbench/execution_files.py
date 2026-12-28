@@ -46,7 +46,7 @@ from web.routes.workbench.request_json import (
 )
 from web.routes.workbench.request_params import current_snapshot_time
 from web.routes.workbench.resource_action_context import file_response, read_endpoint
-from web.routes.workbench.write_context import admit_preview, retain_preview
+from web.routes.workbench.write_context import admit_preview, retain_preview_handle
 from web.runtime_host import wall_clock
 
 from .execution_request import field_read
@@ -108,12 +108,7 @@ def field_file_preview():
         "can_confirm": preview["can_confirm"],
         "issues": report_issues(classified.rows),
     }
-    ref = retain_preview(
-        PREVIEW_NAMESPACE,
-        target_identity=source.source_ref,
-        normalized_input=(MappingProxyType(document), source),
-        preview_output_digest=read_facts,
-    )
+    ref = retain_preview_handle(PREVIEW_NAMESPACE, (MappingProxyType(document), source))
     if preview["can_confirm"]:
         capabilities = {"import_confirm": True}
         blocked_reasons = []

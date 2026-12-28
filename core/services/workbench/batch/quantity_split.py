@@ -174,13 +174,13 @@ class WorkbenchQuantitySplitService:
         self.conn = conn
         self.domain = WorkbenchBatchService(conn, logger)
 
-    def plan_normalized(self, scope: BatchFactScope, ref, payload):
-        """拆批预检：可开工数量与最多可拆数量、新卡的编号与层级，以及每条物料需求拆成的两份（确认写入的就是这一份）。"""
+    def prepare_split(self, scope: BatchFactScope, ref, payload) -> Tuple[_Split, Dict[str, Any]]:
+        """拆批预检：一次计算 ``_Split`` 并产出页面预览，同事务确认直接复用该 ``_Split``。"""
         split = self._compute_split(scope, ref, payload)
         batch = split.batch
         names = {row["material_id"]: row["name"] for row in split.facts["Materials"]}
         ops_by_id = {op["id"]: op for op in split.operations}
-        return {
+        preview = {
             "entity_ref": ref,
             "operation": "batch.split_confirm",
             "source_code": batch["batch_id"],
@@ -214,6 +214,7 @@ class WorkbenchQuantitySplitService:
             "warnings": [],
             "can_confirm": True,
         }
+        return split, preview
 
     def _compute_split(self, scope: BatchFactScope, ref, payload) -> _Split:
         facts = scope.load()
@@ -288,10 +289,9 @@ class WorkbenchQuantitySplitService:
             part_name,
         )
 
-    def apply_normalized(self, scope: BatchFactScope, ref, payload):
+    def apply_split(self, ref, split: _Split):
         if not self.conn.in_transaction:
             raise RuntimeError("Quantity split requires the workbench command transaction.")
-        split = self._compute_split(scope, ref, payload)
         batch, code, count, inherited_fields = split.batch, split.code, split.count, split.inherited_fields
         remaining = batch["quantity"] - count
         source_rows: List[Dict[str, Any]] = []

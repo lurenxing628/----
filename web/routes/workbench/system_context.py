@@ -19,11 +19,10 @@ from core.services.workbench.facts.system_journal import (
     SystemMaintenanceJournal,
 )
 from web.api_responses import failure, query_success
-from web.public_token_registry import preview_digest
 from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED, restore_host
 
 from .api_responses import rejection_failure
-from .write_context import admit_preview, retain_preview
+from .write_context import admit_preview, retain_preview_handle
 
 SCOPE = "workbench-system-backup-v1"
 _Read = TypeVar("_Read")
@@ -59,14 +58,9 @@ def system_endpoint(function):
 
 
 def issue_backup_ref(value: Mapping[str, Any], *, database: Any) -> str:
-    """Register a listed backup handle in ``PreviewRegistry`` bound to ``database`` and the file signature."""
+    """Register a listed backup handle in ``PreviewRegistry`` bound to ``database`` and the file metadata."""
     payload = {"database": database, "value": value}
-    return retain_preview(
-        SCOPE,
-        target_identity=("backup", database, value["filename"], value["signature"]),
-        normalized_input=MappingProxyType(payload),
-        preview_output_digest=preview_digest(payload),
-    )
+    return retain_preview_handle(SCOPE, MappingProxyType(payload))
 
 
 @dataclass(frozen=True)
