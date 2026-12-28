@@ -74,7 +74,7 @@ function lineageView(lineage, onOpenBatch, disabled) {
     </>
   );
 }
-// result 是宿主写入依据的现值，弹窗刷新后采用新发布的详情。
+// result 是宿主当前读到的批次详情，弹窗刷新后同步更新。
 // 各按钮能不能点、为什么不能点都按详情发布的能力与阻断原因（B.reason），页面不按计数或计划状态自己重判。
 // onSchedule：只排这一个批次去排产，返回时回到这个批次、原列表筛选和本页来处。
 function BatchDetail({
@@ -112,7 +112,7 @@ function BatchDetail({
       </section>
     );
   const entity = result.data;
-  const reason = (action) => B.reason(entity.write_context, action);
+  const reason = (action) => B.reason(entity, action);
   const template = entity.template;
   const deleteReason = reason('delete');
   // 结构门（外协登记、现场报工、在当前正式计划里，先成立的那一条）按同一条原因关闭删除、逐道改工序与更新工序，提示直接显示这条结论。
@@ -291,10 +291,16 @@ function BatchDetail({
                         {row.business_code} · {row.label}
                         <Issues issues={row.issues} />
                       </td>
-                      <td>{B.amount(row.required_quantity)}</td>
-                      <td>{B.amount(row.available_quantity)}</td>
+                      <td title={B.approxTitle(row.required_quantity_fraction)}>
+                        {B.approxAmount(row.required_quantity, row.required_quantity_fraction)}
+                      </td>
+                      <td title={B.approxTitle(row.available_quantity_fraction)}>
+                        {B.approxAmount(row.available_quantity, row.available_quantity_fraction)}
+                      </td>
                       <td>{row.unit || '未填写'}</td>
-                      <td>{B.label('ready_status', row.ready_status)}</td>
+                      <td>
+                        {row.review_required ? '待复核（批次数量已变动）' : B.label('ready_status', row.ready_status)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

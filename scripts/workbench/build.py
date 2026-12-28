@@ -22,7 +22,23 @@ from scripts.workbench.node_runtime import (  # noqa: E402
 
 FOUNDATION_ASSET = re.compile(r"foundation-[a-f0-9]{16}\.js\Z")
 INDEX_IMPORT_RE = re.compile(r'@import\s+(?:url\(\s*)?["\'](?:\./)?([^"\')]+)["\']\s*\)?\s*;')
+STYLE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.css\Z")
 COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+
+
+def active_style_names(styles_dir):
+    """Parse explicit ordered CSS filenames imported by app/styles/index.css."""
+    index_file = styles_dir / "index.css"
+    if not index_file.is_file():
+        raise ValueError("Live style entrypoint index.css is missing")
+    required = INDEX_IMPORT_RE.findall(COMMENT_RE.sub("", index_file.read_text(encoding="utf-8")))
+    if (
+        not required
+        or any(n == "index.css" or STYLE_NAME_RE.match(n) is None for n in required)
+        or len(required) != len(set(required))
+    ):
+        raise ValueError("Live styles in index.css must be explicit unique CSS filenames")
+    return required
 
 
 def read_snapshot(root, manifest):
@@ -59,16 +75,7 @@ def live_style_inputs(root):
     """Keep stylesheet publication and cascade order explicit via app/styles/index.css."""
     app_dir = root / "frontend/workbench/app"
     styles = app_dir / "styles"
-    index_file = styles / "index.css"
-    if not index_file.is_file():
-        raise ValueError("Live style entrypoint index.css is missing")
-    required = INDEX_IMPORT_RE.findall(COMMENT_RE.sub("", index_file.read_text(encoding="utf-8")))
-    if (
-        not required
-        or any(n == "index.css" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.css", n) for n in required)
-        or len(required) != len(set(required))
-    ):
-        raise ValueError("Live styles in index.css must be explicit unique CSS filenames")
+    required = active_style_names(styles)
     found = {f.relative_to(styles).as_posix() for f in styles.rglob("*") if f.is_file() and f.name != "index.css"}
     missing, extra = sorted(set(required) - found), sorted(found - set(required))
     if missing or extra:

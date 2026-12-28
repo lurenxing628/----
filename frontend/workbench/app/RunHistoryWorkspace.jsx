@@ -67,14 +67,14 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
   const [query, setQuery] = React.useState(initialQuery),
     [revision, refresh] = React.useReducer((v) => v + 1, 0);
   // 筛选、翻页和刷新的读取进行中，列表、计数、刷新时间、提示和分页继续显示上一次读回的结果（read.shown），表框标 aria-busy；
-  // 页面快照、同票翻页与「查看」只认当前读取的 result，读取进行中或没有结果时一律不可用（locked）。
+  // 页面记忆、翻页与「查看」只认当前读取的 result，读取进行中或没有结果时一律不可用（locked）。
   const read = useQuery((signal) => A.catalog(query, signal), [query, revision], { keep: 'run_catalog' }),
     result = read.result;
   const shown = read.shown,
     data = shown && shown.data,
+    hasSessionBanner = Boolean(data && (data.active_run || (data.recent_failures && data.recent_failures.length > 0))),
     locked = read.loading || !result;
-  // 页面记忆（历史条目、侧栏记忆与返回链）只存列表条件：列表快照票 15 分钟就过期，只留在内存里给同票翻页（change）用，
-  // 隔一阵或重启后回来按最新列表读取。读取落定后才发布，还没读到的筛选不顶掉已生效的记录列表。
+  // 页面记忆（历史条目、侧栏记忆与返回链）只存列表条件，读取落定后才发布，还没读到的筛选不顶掉已生效的记录列表。
   const remembered = {
     ...pageContext,
     source: 'run_history',
@@ -86,11 +86,7 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
   const settled = React.useRef(remembered);
   if (result !== null) settled.current = remembered;
   function reload() {
-    setQuery((q) => {
-      const next = { ...q, page: 1 };
-      delete next.snapshot_ref;
-      return next;
-    });
+    setQuery((q) => ({ ...q, page: 1 }));
     refresh();
   }
   // 筛选、清除筛选与翻页都是用户改了列表条件：解开回看或钻取进入时锁住的侧栏记忆。
@@ -99,14 +95,20 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
     setQuery(q);
     refresh();
   }
-  function change(patch, paging) {
-    const q = { ...query, ...patch };
-    delete q.snapshot_ref;
-    if (paging) q.snapshot_ref = result.meta.snapshot_ref;
-    apply(A.scope(q));
+  function change(patch) {
+    apply(A.scope({ ...query, ...patch }));
   }
   function open(run) {
-    onNavigate('analysis', { run_ref: run.run_ref, return_to: { view: 'analysis', context: settled.current } });
+    onNavigate(run.counts_final ? 'analysis' : 'run', {
+      run_ref: run.run_ref,
+      return_to: { view: 'analysis', context: settled.current },
+    });
+  }
+  function inspectSessionRun(item) {
+    onNavigate('run', {
+      run_ref: item.run_ref,
+      return_to: { view: 'analysis', context: settled.current },
+    });
   }
   return (
     <div className="plana run-history-workspace" data-run-history-workspace aria-busy={read.loading}>
@@ -136,7 +138,7 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
         <div className="rh-source">
           <span>
             {data
-              ? '共 ' + WorkbenchFormat.number(data.run_count, { digits: 0 }) + ' 次排产'
+              ? '已保存 ' + WorkbenchFormat.number(data.run_count, { digits: 0 }) + ' 次排产结果'
               : read.loading
                 ? '正在读取排产记录'
                 : '排产记录读取失败，暂无法统计排产次数'}
@@ -147,11 +149,13 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
         </div>
         {data && (
           <>
-            {shown.warnings.map((w, i) => (
-              <div key={i} className="rh-notice" role="status">
-                {w.message}
-              </div>
-            ))}
+            {hasSessionBanner && (
+              <C.SessionBanner
+                activeRun={data.active_run}
+                failures={data.recent_failures || []}
+                onInspect={inspectSessionRun}
+              />
+            )}
             {data.runs.length ? (
               <C.Table runs={data.runs} busy={locked} onOpen={open} />
             ) : (
@@ -159,14 +163,16 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
                 kind={data.run_count === 0 ? 'empty' : 'filtered'}
                 title={
                   data.run_count === 0
-                    ? '尚无排产记录'
+                    ? '暂无已保存的排产结果'
                     : data.page.total === 0
                       ? '当前筛选没有匹配的排产记录'
                       : '当前页没有排产记录'
                 }
                 hint={
                   data.run_count === 0
-                    ? '排产提交后会保留在这个列表里。'
+                    ? hasSessionBanner
+                      ? '排产完成或产出部分结果后会保留在这里；当前运行或近期失败见上方提示。'
+                      : '排产完成或产出部分结果后会保留在这个列表里。'
                     : data.page.total === 0
                       ? '其他排产没有包含在当前筛选里。'
                       : '翻页位置已失效，请回到第 1 页重新查询。'
@@ -176,9 +182,7 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
                     <C.Button
                       icon="chevron-left"
                       disabled={locked}
-                      onClick={() =>
-                        data.page.total > 0 ? change({ page: 1 }, true) : apply(A.scope({ size: query.size }))
-                      }
+                      onClick={() => (data.page.total > 0 ? change({ page: 1 }) : apply(A.scope({ size: query.size })))}
                     >
                       {data.page.total > 0 ? '返回第 1 页' : '清除全部筛选'}
                     </C.Button>

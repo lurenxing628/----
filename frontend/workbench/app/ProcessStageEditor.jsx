@@ -26,9 +26,7 @@ function groupMembers(entity, groupRef) {
     .map((row) => row.ref);
 }
 function advancedDetail(previous, next) {
-  const prevTok = previous.data.write_context ? previous.data.write_context.write_token : null;
-  const nextTok = next.data.write_context ? next.data.write_context.write_token : null;
-  return previous.meta.snapshot_ref !== next.meta.snapshot_ref || prevTok !== nextTok;
+  return previous.data.revision !== next.data.revision || previous.meta.source_stamp !== next.meta.source_stamp;
 }
 const value = (item) => (item === null || item === undefined ? '未填写' : String(item));
 function confirmationTime(text) {
@@ -426,15 +424,14 @@ function Review({ before, after, onAccept, disabled }) {
     </section>
   );
 }
-// 阶段草稿：base 是草稿依据的那次详情读取（开窗时取宿主现值），basis 是 ProcessDetail 持有的这道零件的权威详情读取。
-// 每份新读取（宿主发布的 current，或本页主动刷新读到的）只在它到达时决定一次（arrive）：草稿未改、本页消费的票也没被判过期，
+// 阶段草稿：base 是草稿依据的那次详情读取（开窗时取宿主现值），partSnapshot 是 ProcessDetail 持有的这道零件的权威详情读取。
+// 每份新读取（宿主发布的 current，或本页主动刷新读到的）只在它到达时决定一次（arrive）：草稿未改且未收到过期拒绝，
 // 就自动接纳——依据换成它、按它 build 一次草稿；否则记成待核对（checked），这时才 reconcile 并挂差异表，等用户采用。
 // 决定与这次读取绑定：之后用户把草稿改回原值，核对照旧保留，直到采用或下一份新读取到达。
-// 归属、工时、外协段三页都在这里决定，页面隐藏时也一样。token(read) 取本页提交所消费的那张票（预检消费读快照票，工时直写消费详情写票）。
+// 归属、工时、外协段三页都在这里决定，页面隐藏时也一样。
 function useDraft({
-  basis,
+  partSnapshot,
   command,
-  token,
   stage,
   build,
   reconcile,
@@ -443,28 +440,30 @@ function useDraft({
   reloadingPart,
   subjectRetired,
 }) {
-  const current = basis.current;
+  const current = partSnapshot.current;
   const [record, setRecord] = React.useState(() => ({ base: current, baseline: build(current.data), checked: null }));
   const { base, baseline } = record;
   const [draft, setDraft] = React.useState(baseline);
   const [error, setError] = React.useState(null);
+  const [staleBase, setStaleBase] = React.useState(null);
   const retired = Boolean(subjectRetired);
   const dirty = React.useMemo(() => !sameDraft(draft, baseline), [draft, baseline, sameDraft]);
-  const stale = !command.ledger.usable(base, token(base));
-  const review = current !== base && current === record.checked ? current : null;
-  const reviewStale = Boolean(review && !command.ledger.usable(review, token(review)));
   const action = stage + '_confirm';
   const stageCommand = command.action === action ? command : null;
-  // 可改正的字段错误随草稿保留。未决和过期拒绝由命令继续负责。
+  const stale = Boolean(staleBase === base || stageCommand?.stale);
+  const review = current !== base && current === record.checked ? current : null;
+  // 可改正的字段错误随草稿保留。过期拒绝由命令继续负责。
   React.useLayoutEffect(() => {
     if (C.fieldErrors(stageCommand?.error).length && stageCommand.clearRejection()) setError(stageCommand.error);
   }, [stageCommand?.error]);
-  function submit(context, input) {
+  function submit(input) {
     setError(null);
-    return command.submit('process', action, base.data.ref, context, input);
+    return command.submit('process', action, base.data.ref, input);
   }
-  const needsRefresh =
-    !retired && (Boolean(reloadingPart) || basis.loadFailed || (review ? reviewStale : stale || stageCommand?.stale));
+  function markStale(read) {
+    setStaleBase(read);
+  }
+  const needsRefresh = !retired && (Boolean(reloadingPart) || partSnapshot.loadFailed || stale);
   const preview = React.useMemo(
     () => (review ? reconcile(draft, base.data, review.data, baseline) : null),
     [review, draft, base.data, baseline, reconcile],
@@ -482,6 +481,7 @@ function useDraft({
     setRecord({ base: read, baseline: nextBaseline, checked: null });
     setDraft(nextBaseline);
     setError(null);
+    setStaleBase(null);
     return true;
   }
   React.useLayoutEffect(() => {
@@ -498,6 +498,7 @@ function useDraft({
   }
   function accept() {
     if (advancedDetail(base, review) || stale) stageCommand?.clearRejection({ includeStale: true });
+    setStaleBase(null);
     setDraft(preview.draft);
     setRecord({ base: review, baseline: preview.baseline, checked: null });
     setError(preview.notice ? failure(preview.notice) : null);
@@ -512,9 +513,10 @@ function useDraft({
     error,
     stageCommand,
     submit,
+    markStale,
     shownError: error || stageCommand?.error,
     setError,
-    loadFailed: basis.loadFailed,
+    loadFailed: partSnapshot.loadFailed,
     busy: reloadingPart,
     stale,
     needsRefresh,
@@ -523,23 +525,18 @@ function useDraft({
     accept,
   };
 }
-// 共用提交锁和未决意图。预检只能撤票或清除本阶段的拒绝。
-function useStagePreview(command, stageCommand, guardOwner, subject) {
+// 共用提交锁。预检只能撤回或清除本阶段的拒绝。
+function useStagePreview(command, stageCommand, subject) {
   return usePublishedPreview({
     intent: {
-      isUnconfirmed: command.isUnconfirmed,
-      frozen: command.frozen,
-      abandon: command.abandon,
       runRefresh: command.runRefresh,
       rejection: stageCommand ? stageCommand.rejection : null,
       clearRejection: (options) => stageCommand?.clearRejection(options),
     },
-    guardOwner,
     getSubject: () => subject,
-    tokenOf: (value) => value.response.data.write_context.write_token,
+    previewRefOf: (value) => value.response.data.preview_ref,
   });
 }
-const snapshotOf = (read) => read.meta.snapshot_ref;
 // 出错记录所在的页与首个字段：字段路径 <prefix>.<记录编号>.<项> 只认本作用域负责的项（keys），按记录在未筛选真实分页列表里的位置
 // 和当前每页条数换算，返回 { page, field }（field 保留原始 { path, message }）。归属、工时页共用同一份命令，别页的被拒不会在这里定位。
 function errorPage(error, rows, size, keys, prefix = 'operations') {
@@ -656,7 +653,6 @@ const ProcessStageEditor = {
   Review,
   useDraft,
   useStagePreview,
-  snapshotOf,
   errorPage,
   Feedback,
   DiscardDialog,
@@ -683,7 +679,6 @@ export {
   Review,
   useDraft,
   useStagePreview,
-  snapshotOf,
   errorPage,
   Feedback,
   DiscardDialog,

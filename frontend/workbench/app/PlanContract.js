@@ -1,18 +1,19 @@
-import { object, nonempty, ref48, localTime, failure } from './shared/contract/kit.js';
+import { object, nonempty, ref48, localTime, localSecond, failure } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 function parameters(scope, allowed) {
   if (!object(scope) || Object.keys(scope).some((key) => !allowed.includes(key)))
     throw failure('查询条件无效，请点「刷新」重试。');
   const query = { ...scope };
   if (own(query, 'cursor') && !nonempty(query.cursor)) throw failure('翻页位置已失效，请回到第 1 页重新查询。');
-  if (own(query, 'snapshot_ref') && !nonempty(query.snapshot_ref))
+  if (own(query, 'as_of') && !localSecond(query.as_of)) throw failure('当前计划数据已过期，请点「刷新」后重试。');
+  if (own(query, 'source_stamp') && !nonempty(query.source_stamp))
     throw failure('当前计划数据已过期，请点「刷新」后重试。');
   return query;
 }
 function catalogScope(scope = {}) {
-  const query = parameters(scope, ['collection', 'size', 'cursor', 'snapshot_ref']);
+  const query = parameters(scope, ['collection', 'size', 'cursor']);
   if (!own(query, 'collection')) query.collection = 'history';
   if (!own(query, 'size')) query.size = 20;
   if (query.collection !== 'history' || !Number.isSafeInteger(query.size) || query.size < 1 || query.size > 50)
@@ -30,19 +31,13 @@ function checkRange(query) {
 }
 function workspaceScope(planRef, scope = {}) {
   if (!ref48(planRef)) throw failure('这条计划记录已失效，请回到计划列表重新选择。');
-  const query = parameters(scope, ['range_start', 'range_end', 'snapshot_ref']);
+  const query = parameters(scope, ['range_start', 'range_end']);
   checkRange(query);
   return query;
 }
-function snapshotScope(planRef, scope) {
-  const query = workspaceScope(planRef, scope);
-  if (!own(query, 'snapshot_ref')) throw failure('当前计划数据已过期，请点「刷新」后重试。');
-  return query;
-}
-function baselineScope(planRef, scope) {
+function baselineScope(planRef, scope = {}) {
   if (!ref48(planRef)) throw failure('这条计划记录已失效，请回到计划列表重新选择。');
-  const query = parameters(scope, ['range_start', 'range_end', 'snapshot_ref', 'page', 'size']);
-  if (!own(query, 'snapshot_ref')) throw failure('当前计划数据已过期，请点「刷新」后重试。');
+  const query = parameters(scope, ['range_start', 'range_end', 'page', 'size']);
   checkRange(query);
   if (!own(query, 'page')) query.page = 1;
   if (!own(query, 'size')) query.size = 5000;
@@ -58,12 +53,12 @@ function baselineScope(planRef, scope) {
 }
 function exportScope(planRef, scope) {
   if (!ref48(planRef)) throw failure('这条计划记录已失效，请回到计划列表重新选择。');
-  const query = parameters(scope, ['format', 'range_start', 'range_end', 'snapshot_ref']);
-  if (!['csv', 'xlsx'].includes(query.format) || !own(query, 'snapshot_ref'))
+  const query = parameters(scope, ['format', 'range_start', 'range_end', 'as_of', 'source_stamp']);
+  if (!['csv', 'xlsx'].includes(query.format) || !own(query, 'as_of') || !own(query, 'source_stamp'))
     throw failure('请先选择导出格式，或点「刷新」后重新导出。');
   checkRange(query);
   return query;
 }
-const APSPlanContract = { catalogScope, checkRange, workspaceScope, snapshotScope, baselineScope, exportScope };
-export { APSPlanContract, catalogScope, checkRange, workspaceScope, snapshotScope, baselineScope, exportScope };
+const APSPlanContract = { catalogScope, checkRange, workspaceScope, baselineScope, exportScope };
+export { APSPlanContract, catalogScope, checkRange, workspaceScope, baselineScope, exportScope };
 export default APSPlanContract;

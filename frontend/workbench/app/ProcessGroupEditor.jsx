@@ -2,11 +2,10 @@ import APSProcessAPI from './ProcessAPI.js';
 import P from './ProcessContract.js';
 import { ProcessSourcePicker, supplierChoice } from './ProcessSourceEditor.jsx';
 import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Modal, useRevealSignal } from './ResourceControls.jsx';
+import { Button, FieldCell, Modal, useRevealSignal } from './ResourceControls.jsx';
 import C from './resource-contract.js';
 import { failure, parseDecimalText, reconcileNotice, sameNumText, sameRefSet } from './shared/contract/kit.js';
 import React, { createPortal } from './shared/runtime/react.js';
-import { rejectSent } from './shared/session/command-session.js';
 
 const build = () => ({ groups: [], discard_group_refs: [] });
 function sameGroupDraft(a, b) {
@@ -122,9 +121,8 @@ function input(draft) {
   };
 }
 function ProcessGroupEditor({
-  basis,
+  partSnapshot,
   command,
-  guardOwner,
   disabled,
   subjectRetired,
   onDirty,
@@ -133,9 +131,8 @@ function ProcessGroupEditor({
   onClose,
 }) {
   const model = E.useDraft({
-    basis,
+    partSnapshot,
     command,
-    token: E.snapshotOf,
     stage: 'groups',
     build,
     reconcile,
@@ -157,11 +154,11 @@ function ProcessGroupEditor({
     reviewRoot = React.useRef(null),
     bodyRef = React.useRef(null),
     locate = useRevealSignal();
-  const previewSession = E.useStagePreview(command, model.stageCommand, guardOwner, entity.ref);
+  const previewSession = E.useStagePreview(command, model.stageCommand, entity.ref);
   const checking = previewSession.loading;
   const preview = previewSession.value;
   const blocked = disabled || command.busy || command.refreshing || command.phase === 'done';
-  const editLocked = blocked || retired || checking || Boolean(command.unconfirmed);
+  const editLocked = blocked || retired || checking;
   const current = draft.groups.find((row) => row.key === editing);
   const { shownError } = model;
   const fieldErrors = C.fieldErrors(shownError);
@@ -333,7 +330,7 @@ function ProcessGroupEditor({
   }
   function close() {
     if (!blocked && !checking) {
-      if ((!retired && model.dirty) || command.unconfirmed) setDiscard(true);
+      if (!retired && model.dirty) setDiscard(true);
       else {
         previewSession.cancel();
         onClose();
@@ -359,22 +356,22 @@ function ProcessGroupEditor({
           entity.ref,
           'groups_confirm',
           body,
-          baseSnap.meta.snapshot_ref,
+          baseSnap.meta.source_stamp,
           signal,
         );
         return { response, body, draft: draftSnap, base: baseSnap };
       },
       {
         onError: (problem) => {
-          rejectSent(command.ledger, baseSnap.meta.snapshot_ref, problem);
+          if (C.stale(problem)) model.markStale(baseSnap);
           model.setError(problem);
         },
       },
     );
   }
   async function save() {
-    if (command.unconfirmed || !confirmable) return;
-    await model.submit(validPreview.response.data.write_context, validPreview.body);
+    if (!confirmable) return;
+    await model.submit({ preview_ref: validPreview.response.data.preview_ref });
   }
   async function reloadLatest() {
     if (blocked || retired || checking || model.busy) return;
@@ -441,23 +438,16 @@ function ProcessGroupEditor({
             >
               预检外协组
             </Button>
-            <CommandAction
-              pending={command.unconfirmed}
+            <Button
               busy={command.busy}
-              locked={blocked || checking}
-              onReplay={command.replay}
+              className="btn primary"
+              icon="save"
+              disabled={!confirmable}
+              reason={reason}
+              onClick={save}
             >
-              <Button
-                busy={command.busy}
-                className="btn primary"
-                icon="save"
-                disabled={!confirmable}
-                reason={reason}
-                onClick={save}
-              >
-                保存外协组
-              </Button>
-            </CommandAction>
+              保存外协组
+            </Button>
           </>
         }
       >
@@ -717,14 +707,11 @@ function ProcessGroupEditor({
           confirmLabel="放弃修改并返回"
           onCancel={() => setDiscard(false)}
           onDiscard={() => {
-            if (command.unconfirmed) command.abandon();
-            else if (model.stageCommand && !command.reset()) return;
+            if (model.stageCommand && !command.reset()) return;
             onClose();
           }}
         >
-          {command.unconfirmed
-            ? '上次外协组保存尚未收到结果，放弃后将无法核对本次结果。请先继续编辑并点「重试并核对结果」。'
-            : '本次外协组修改尚未保存。'}
+          本次外协组修改尚未保存。
         </E.DiscardDialog>
       )}
       {picker && (

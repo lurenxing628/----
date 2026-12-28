@@ -2,7 +2,7 @@ import { check } from './RunCandidateAPI.js';
 import G from './RunGenerationContract.js';
 import T from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { ref48, localTime } from './shared/contract/kit.js';
+import { ref48, localSecond, localTime } from './shared/contract/kit.js';
 
 const queryKeys = [
   'selected_candidate_ref',
@@ -11,7 +11,6 @@ const queryKeys = [
   'resource_view',
   'range_start',
   'range_end',
-  'snapshot_ref',
 ];
 // 各 *Scope 只保留填了值的筛选（空串、null、undefined 都不进 q）。
 function scope(runRef, query) {
@@ -233,8 +232,6 @@ function resourceFilters(query, section = 'resources') {
       Number.isInteger(value.heatmap_page) && value.heatmap_page > 0 && [7, 14, 31].includes(value.heatmap_size),
       '热力图每页支持 7、14 或 31 天，请重新选择。',
     );
-  if (query.snapshot_ref !== undefined && query.snapshot_ref !== null && query.snapshot_ref !== '')
-    value.snapshot_ref = query.snapshot_ref;
   return value;
 }
 function resourceScope(runRef, query, section = 'resources') {
@@ -247,13 +244,11 @@ function savedResourceView(query, cohort, comparison) {
     refs = cohort[next.resource_kind || 'machine'];
   if (next.resource_ref && !refs.includes(next.resource_ref)) {
     delete next.resource_ref;
-    delete next.snapshot_ref;
     next.page = 1;
   }
   if (next.display_start && (next.display_start < comparison.range_start || next.display_end > comparison.range_end)) {
     delete next.display_start;
     delete next.display_end;
-    delete next.snapshot_ref;
     next.heatmap_page = 1;
   }
   return next;
@@ -269,17 +264,7 @@ const RunDecisionAPI = {
     return read(runRef, '/summary', scope(runRef, query), signal);
   },
   resourceWorkspace(runRef, query, savedQuery, signal) {
-    const q = scope(runRef, query),
-      filters = resourceFilters(savedQuery),
-      wire = { ...filters },
-      resourceSnapshot = wire.snapshot_ref;
-    delete wire.snapshot_ref;
-    return read(
-      runRef,
-      '/resource-workspace',
-      { ...q, ...wire, ...(resourceSnapshot !== undefined ? { resource_snapshot_ref: resourceSnapshot } : {}) },
-      signal,
-    );
+    return read(runRef, '/resource-workspace', { ...scope(runRef, query), ...resourceFilters(savedQuery) }, signal);
   },
   decisionDetails(runRef, q, section, signal) {
     return read(runRef, '/' + section, q, signal);
@@ -307,8 +292,8 @@ const RunDecisionAPI = {
   changeovers(runRef, q, signal) {
     return read(runRef, '/changeovers', q, signal);
   },
-  async decisionExport(runRef, query, snapshotRef, format, signal, section) {
-    check(['csv', 'xlsx'].includes(format) && typeof snapshotRef === 'string' && snapshotRef.length > 0);
+  async decisionExport(runRef, query, asOf, format, signal, section) {
+    check(['csv', 'xlsx'].includes(format) && localSecond(asOf));
     const detailSection =
       query.filter_section ||
       (['batches', 'operations', 'resources', 'resource-days', 'preparation', 'changeovers', 'process'].includes(
@@ -329,11 +314,11 @@ const RunDecisionAPI = {
     for (const key of ['page', 'size', 'heatmap_page', 'heatmap_size']) delete q[key];
     const file = await T.download(
       BASE + runRef + '/decision/export',
-      { ...q, ...(detailSection ? { filter_section: detailSection } : {}), snapshot_ref: snapshotRef, format, section },
+      { ...q, ...(detailSection ? { filter_section: detailSection } : {}), as_of: asOf, format, section },
       { signal, timeout: 60000, types: [T.types[format]] },
     );
     check(
-      file.header('X-Workbench-Run-Ref') === runRef && file.header('X-Workbench-Snapshot-Ref') === snapshotRef,
+      file.header('X-Workbench-Run-Ref') === runRef && file.header('X-Workbench-As-Of') === asOf,
       '比较资料已更新，请关闭导出弹窗，刷新后重新导出。',
     );
     // 传输层已校验附件、文件名与后缀、格式、魔数与非空；这里只断言本领域业务头。

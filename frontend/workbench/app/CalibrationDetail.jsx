@@ -89,10 +89,10 @@ function Report({ report }) {
 }
 
 function Sample({ sample, opened, onOpen, templateRef, bound, stale, routeReadError }) {
-  const state = sample.selected ? '可用记录' : sample.template_operation_ref === null ? '未关联模板' : '已关联但剔除';
+  const state = sample.selected ? '可用记录' : '已关联但剔除';
   const reportCount = sample.report_refs.length;
-  const snapshotRef = bound && bound.snapshot_ref;
-  const requestKey = templateRef && snapshotRef ? templateRef + ':' + sample.sample_ref + ':' + snapshotRef : '';
+  const basisKey = bound && bound.as_of && bound.source_stamp ? bound.as_of + '|' + bound.source_stamp : '';
+  const requestKey = templateRef && basisKey ? templateRef + ':' + sample.sample_ref + ':' + basisKey : '';
   const [reportsState, setReportsState] = React.useState({ key: '', loading: false, reports: null, error: null });
 
   React.useEffect(() => {
@@ -250,7 +250,7 @@ function SampleGroup({
           disabled={busy || !hasData || stale}
           page={pageInfo}
           onChange={(patch) => {
-            if (isServerPaged) onPageChange(kind, patch);
+            if (isServerPaged) onPageChange(patch);
             else setPaging((old) => ({ ...old, ...patch }));
           }}
         />
@@ -283,7 +283,6 @@ function Detail({
         groups: [
           ['可用记录', 'selected', [], null],
           ['已关联但剔除', 'excluded', [], null],
-          ['同零件未关联模板', 'unbound', [], null],
         ],
       };
     const byRef = new Map(data.samples.map((sample) => [sample.sample_ref, sample]));
@@ -294,14 +293,8 @@ function Detail({
         [
           '已关联但剔除',
           'excluded',
-          data.samples.filter((sample) => sample.template_operation_ref !== null && !sample.selected),
+          data.samples.filter((sample) => !sample.selected),
           samplePages ? samplePages.excluded : null,
-        ],
-        [
-          '同零件未关联模板',
-          'unbound',
-          data.samples.filter((sample) => sample.template_operation_ref === null),
-          samplePages ? samplePages.unbound : null,
         ],
       ],
     };
@@ -381,7 +374,6 @@ function Detail({
                 ['计算方法编号', row.method_version],
                 ['生成时间', row.generated_at],
                 ['数据截至', row.as_of],
-                ['数据版本编号', row.snapshot_ref],
               ]}
             />
             <p>{data.method.rule_summary}</p>

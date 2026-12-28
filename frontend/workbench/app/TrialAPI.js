@@ -11,26 +11,25 @@ function read(path, q, signal) {
 function scenarioAdoption(scenarioRef, signal) {
   return read('/trial/scenarios/' + encodeURIComponent(scenarioRef) + '/adoption', undefined, signal);
 }
-// 新增试调的预检与提交共用原来源与显示范围（必传，没有范围时是 {}）；提交时可附可选草稿名称（不进预检写票快照）。
-const createInput = (base, scope, name = '') => {
+// 新增试调预检与提交分离：预检收来源与显示范围（必传，没有范围时是 {}），提交只带 preview_ref 与可选草稿名称。
+const previewConfirmInput = (previewRef, name = '') => {
   const trimmed = typeof name === 'string' ? name.trim() : '';
-  return trimmed ? { base, scope, name: trimmed } : { base, scope };
+  return trimmed ? { preview_ref: previewRef, name: trimmed } : { preview_ref: previewRef };
 };
-// 创建预检是一次性结果，不绑数据版本（meta.snapshot_ref 为空）；创建时由写令牌核对预检时的数据。
+// 创建预检是一次性结果，创建时凭 preview_ref 核对预检时的数据。
 async function preview(base, scope, signal) {
-  return T.preview(BASE + '/drafts/preview', createInput(base, scope), { signal, timeout: 60000 });
+  return T.preview(BASE + '/drafts/preview', { base, scope }, { signal, timeout: 60000 });
 }
 async function refreshPreview(draftRef, signal) {
   return T.preview(BASE + '/drafts/' + draftRef + '/refresh-preview', {}, { signal, timeout: 60000 });
 }
-async function command(intent, token, requestKey) {
+async function command(intent, requestKey) {
   const suffix = intent.action === 'create' ? '/drafts' : '/drafts/' + intent.draft_ref + '/' + intent.action;
   return commandReceipt(
     await T.command(
       BASE + suffix,
       {
         request_key: requestKey,
-        write_token: token,
         input: intent.input,
       },
       { timeout: 60000 },
@@ -39,6 +38,6 @@ async function command(intent, token, requestKey) {
     INVALID,
   );
 }
-const TrialAPI = { read, scenarioAdoption, createInput, preview, refreshPreview, command };
-export { TrialAPI, read, scenarioAdoption, createInput, preview, refreshPreview, command };
+const TrialAPI = { read, scenarioAdoption, previewConfirmInput, preview, refreshPreview, command };
+export { TrialAPI, read, scenarioAdoption, previewConfirmInput, preview, refreshPreview, command };
 export default TrialAPI;

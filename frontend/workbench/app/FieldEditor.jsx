@@ -1,8 +1,9 @@
 import C from './FieldContract.js';
-import { Button, CommandAction, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
+import { Button, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
 import M from './FieldDraftModel.js';
 import FieldEditorFields from './FieldEditorFields.jsx';
 import ResourceControls from './ResourceControls.jsx';
+import ResourceContract from './resource-contract.js';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
@@ -11,6 +12,12 @@ const RESOURCE_FIELDS = [
   ['actual_machine_ref', 'machine'],
   ['actual_operator_ref', 'operator'],
 ];
+
+function newReportRef() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 function selectedResourcesFromReport(report) {
   if (!report) return {};
@@ -59,7 +66,18 @@ function syncSelectedResources(current, targetDraft, latestByKey) {
 
 // refreshing：宿主列表或这道工序的详情正在重读（详情照常显示上一次读回），这期间填写与保存锁住，等读回后接着编辑。
 // 确收后由 FieldWorkspace 收起编辑器、记经办人并重读（「保存并继续」等新详情读回再开下一条），编辑器不另行收口。
-function FieldEditor({ task, record, action, basis, command, retained, refreshing, onDraft, onRefresh, onClose }) {
+function FieldEditor({
+  task,
+  record,
+  action,
+  command,
+  retained,
+  refreshing,
+  refreshVersion = 0,
+  onDraft,
+  onRefresh,
+  onClose,
+}) {
   const previousReport = React.useMemo(() => (action === 'create' ? M.previous(task) : null), [action, task]);
   const sourceReport = record || previousReport;
   // 经办人按“开窗初值 + 确收后写”：开窗读一次本机记忆作草稿与脏判断基线的初值，服务端确收后才写回。
@@ -79,8 +97,23 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
   );
   const lastSourceReportRef = React.useRef(sourceReport);
   const [refreshedResources, setRefreshedResources] = React.useState(null);
+  const [choiceStates, setChoiceStates] = React.useState({});
+  const handleChoiceVerification = React.useCallback((fieldKey, status) => {
+    setChoiceStates((current) => {
+      if (status === null) {
+        if (!(fieldKey in current)) return current;
+        const next = { ...current };
+        delete next[fieldKey];
+        return next;
+      }
+      if (current[fieldKey] === status) return current;
+      return { ...current, [fieldKey]: status };
+    });
+  }, []);
   const [error, setError] = React.useState(null);
-  const context = record ? record.write_context : task.execution.write_context;
+  const context = record || task.execution;
+  const currentSubject = record || task;
+  const submittedSubjectRef = React.useRef(null);
   const currentBaseline = {
     task_ref: task.task_ref,
     plan_ref: task.plan_ref,
@@ -92,16 +125,18 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           execution_state: task.execution.execution_state,
           report_count: task.execution.reports.length,
           known_completed_quantity: task.execution.known_completed_quantity,
+          unknown_record_count: task.execution.unknown_record_count,
+          open_pause_ref: task.execution.open_pause ? task.execution.open_pause.pause_ref : null,
           previous_report_ref: previousReport ? previousReport.report_ref : null,
           previous_revision_ref: previousReport ? previousReport.revision_ref : null,
         }
       : {}),
   };
-  // 草稿依据就是 baseline 记下的事实：记录版本与任务事实相同、只是换了票的重读自动接纳（草稿照旧，写票随当前详情）；
+  // 草稿依据就是 baseline 记下的事实：记录版本与任务事实相同、只是重新读取时自动接纳（草稿照旧）；
   // 事实真变了才待核对，由用户采用（报工修订做三方合并）或取消。
   const [baseline, setBaseline] = React.useState(() => (retained ? retained.baseline : currentBaseline));
   const changed = JSON.stringify(baseline) !== JSON.stringify(currentBaseline);
-  const basisStale = !basis.usable(context.write_token);
+  const basisStale = Boolean(command.stale && submittedSubjectRef.current === currentSubject);
   const sameCreateTask =
     changed && action === 'create' && task.task_ref === baseline.task_ref && task.plan_ref === baseline.plan_ref;
   const createBlocked = sameCreateTask ? C.blocked(context, 'create') : '';
@@ -113,8 +148,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     C.fields.some((key) => !C.sameField(key, draft[key], baseDraft[key])) ||
     draft.reason !== baseDraft.reason ||
     draft.declared_operator !== baseDraft.declared_operator ||
-    command.busy ||
-    command.unconfirmed;
+    command.busy;
   // 详情刷新带来新的报工或前序报告时，与当前草稿同 ref 的资源立即同步最新编码与名称，并交出权威刷新资料，不动用户脏草稿；首挂已在初始化同步过，跳过重复运行。
   React.useLayoutEffect(() => {
     if (lastSourceReportRef.current === sourceReport) return;
@@ -135,8 +169,19 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     localFeedbackRef = React.useRef(null),
     commandFeedbackRef = React.useRef(null);
   const title = action === 'create' ? '本次报工' : action === 'supplement' ? '补齐本次报工' : '更正报工';
+  const activeChoiceFields = React.useMemo(
+    () =>
+      task.source === 'external'
+        ? []
+        : [
+            { key: 'actual_machine_ref', label: '实际设备' },
+            { key: 'actual_operator_ref', label: '实际人员' },
+          ].filter((field) => !C.fieldReadonly(task, record, action, field.key)),
+    [task, record, action],
+  );
+  const choiceReason = ResourceContract.choiceVerificationReason(choiceStates, activeChoiceFields);
   const disabled = command.busy || command.phase === 'done' || changed || refreshing,
-    editLocked = disabled || command.unconfirmed;
+    editLocked = disabled;
   const reason = sameRecordUpdated
     ? '原报工记录已更新，暂存内容未写入；请核对上方最新记录后点「采用最新记录继续编辑」或取消重选。'
     : sameCreateUpdated
@@ -147,7 +192,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           ? '原记录或任务已变化，暂存内容未写入；请取消后重新核对。'
           : basisStale
             ? '本页数据已过期，请点「刷新数据」后再保存。'
-            : C.blocked(context, action);
+            : C.blocked(context, action) || choiceReason;
   React.useEffect(() => {
     form.current.scrollIntoView({ block: 'start', inline: 'nearest' });
     const target = first.current.disabled
@@ -227,15 +272,30 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     setError(notice ? failure(notice) : null);
   }
   async function save(value, next = false, choice = null) {
-    if (command.unconfirmed || disabled || reason) return;
+    if (disabled || reason) return;
     try {
       const input = C.input(value, { task, record, action, choice });
       if (!form.current.reportValidity()) return;
       setError(null);
       submittedNext.current = next;
-      await command.submit('execution', action, record ? record.report_ref : task.task_ref, context, input, null, {
+      submittedSubjectRef.current = currentSubject;
+      const submitInput =
+        action === 'create'
+          ? {
+              ...input,
+              report_ref: newReportRef(),
+              expected_summary: {
+                task_ref: task.task_ref,
+                execution_state: task.execution.execution_state,
+                active_report_count: task.execution.reports.length,
+                known_completed_quantity: task.execution.known_completed_quantity,
+                unknown_quantity_count: task.execution.unknown_record_count,
+                open_pause_ref: task.execution.open_pause ? task.execution.open_pause.pause_ref : null,
+              },
+            }
+          : input;
+      await command.submit('execution', action, record ? record.report_ref : task.task_ref, submitInput, null, {
         continueAfter: next,
-        previousContext: context,
         taskRef: task.task_ref,
         operationRef: task.operation_ref,
       });
@@ -269,7 +329,6 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (command.unconfirmed) return;
         save(draft);
       }}
     >
@@ -298,6 +357,8 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           refreshedResources,
           suggestions,
           disabled: editLocked,
+          refreshVersion,
+          onChoiceVerificationChange: handleChoiceVerification,
           first,
           change,
         }}
@@ -311,49 +372,37 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           取消
         </Button>
         {basisStale && (
-          <Button icon="refresh-cw" disabled={command.busy || command.unconfirmed} onClick={onRefresh}>
+          <Button icon="refresh-cw" disabled={command.busy} onClick={onRefresh}>
             刷新数据
           </Button>
         )}
         {canAcceptLatest && (
-          <Button icon="check" disabled={command.busy || command.unconfirmed} onClick={acceptLatestRecord}>
+          <Button icon="check" disabled={command.busy} onClick={acceptLatestRecord}>
             {sameRecordUpdated ? '采用最新记录继续编辑' : '采用最新任务资料继续编辑'}
           </Button>
         )}
-        <CommandAction
-          pending={command.unconfirmed}
-          busy={command.busy}
-          locked={command.phase === 'done' || Boolean(command.refreshing)}
-          onReplay={() => {
-            setError(null);
-            command.replay();
-          }}
+        {fresh && (
+          <Button
+            icon="arrow-right"
+            busy={command.busy && submittedNext.current}
+            disabled={editLocked}
+            reason={reason}
+            reasonDisplay="tooltip"
+            onClick={() => save(draft, true)}
+          >
+            保存并继续
+          </Button>
+        )}
+        <Button
+          type="submit"
+          icon="save"
+          className="btn primary"
+          disabled={disabled}
+          busy={command.busy && !submittedNext.current}
+          reason={reason}
         >
-          <>
-            {fresh && (
-              <Button
-                icon="arrow-right"
-                busy={command.busy && submittedNext.current}
-                disabled={editLocked}
-                reason={reason}
-                reasonDisplay="tooltip"
-                onClick={() => save(draft, true)}
-              >
-                保存并继续
-              </Button>
-            )}
-            <Button
-              type="submit"
-              icon="save"
-              className="btn primary"
-              disabled={disabled}
-              busy={command.busy && !submittedNext.current}
-              reason={reason}
-            >
-              {action === 'correct' ? '保存更正' : '保存报工'}
-            </Button>
-          </>
-        </CommandAction>
+          {action === 'correct' ? '保存更正' : '保存报工'}
+        </Button>
       </div>
       {askCoverChoice && (
         <Modal

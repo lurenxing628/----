@@ -13,7 +13,7 @@ import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import RunDecisionAPI from './RunDecisionAPI.js';
 import { ImpactSummaryStrip, ImpactBadges } from './WorkbenchPlanImpact.jsx';
 import { DelayDiagnosisSummary, DelayDiagnosisPanel } from './WorkbenchDelayDiagnosis.jsx';
-import { useQuery } from './shared/session/query.js';
+import { useQuery, useReadSeq } from './shared/session/query.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import APSBatchContract from './BatchContract.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
@@ -71,7 +71,6 @@ const detailKeys = [
   'order',
   'batch_ref',
   'resource_ref',
-  'snapshot_ref',
   'delivery_filter',
   'color_tier',
 ];
@@ -613,20 +612,20 @@ function ChainTimeline({ row, bounds, difference }) {
           }))
         : [];
       const describeBar = ({ seg: bar, segIndex, range }) =>
-        (segIndex !== null && bar.role ? SegmentLaneModel.roleLabel(bar) + ' ' : '') + range.title;
+        (segIndex === null ? '' : SegmentLaneModel.roleLabel(bar) + ' ') + range.title;
       descriptions.push(label + '：' + (part ? bars.map(describeBar).join('、') : T.arrangement_states[status]));
       return (
         <div key={key} className={'rd-chain-track rd-chain-' + key}>
           <span className="wb-visually-hidden">{label}</span>
-          {bars.map(({ seg: bar, range }, index) => {
+          {bars.map(({ seg: bar, segIndex, range }, index) => {
             const start = instant(bar.start),
               end = instant(bar.end);
-            const rolePrefix = bar.role ? SegmentLaneModel.roleLabel(bar) + ' · ' : '';
+            const rolePrefix = segIndex === null ? '' : SegmentLaneModel.roleLabel(bar) + ' · ';
             return (
               <span
                 key={index}
                 className={'rd-chain-bar' + (start === end ? ' rd-chain-point' : '')}
-                data-segment-role={bar.role || undefined}
+                data-segment-role={segIndex === null ? undefined : bar.role}
                 title={label + ' · ' + rolePrefix + range.title}
                 style={{
                   left: ((start - bounds.start) / span) * 100 + '%',
@@ -699,9 +698,7 @@ function OperationChain({ data, difference, onDrill }) {
               <strong>
                 {amount(row.sequence)} · {row.process_label}
               </strong>
-              <small>
-                {M.pieceLabel(row)} · {amount(row.quantity, ' 件')}
-              </small>
+              <small>{amount(row.quantity, ' 件')}</small>
             </div>
             <ChainTimeline row={row} bounds={bounds} difference={difference} />
             <div className="rd-chain-arrangements">
@@ -782,12 +779,12 @@ function BatchChain({
   );
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const key = JSON.stringify(q),
-    queryDeps = [runRef, key, result.meta.snapshot_ref];
+    queryDeps = [runRef, key, result];
   const queryIdentity = React.useMemo(() => ({}), queryDeps);
   const [pausedIdentity, setPausedIdentity] = React.useState(null);
   const paused = pausedIdentity === queryIdentity;
-  // 同一批次、同一筛选（变化类型、资源）下翻页、排序、改每页条数，以及同一比较刷新换首屏票的读取进行中，继续显示上一页工序链（read.shown）；
-  // 首屏票只在读取依赖里触发重读，不进保留身份。
+  // 同一批次、同一筛选（变化类型、资源）下翻页、排序、改每页条数，以及同一比较刷新换首屏的读取进行中，继续显示上一页工序链（read.shown）；
+  // 首屏结果只在读取依赖里触发重读，不进保留身份。
   const facetKey = JSON.stringify([runRef, q.change_kind, q.resource_ref || null]);
   const read = useQuery((signal) => RunDecisionAPI.decisionDetails(runRef, q, 'operations', signal), queryDeps, {
       enabled: enabled && !stale && !paused,
@@ -796,13 +793,12 @@ function BatchChain({
     detailResult = read.result;
   const shownResult = read.shown,
     data = shownResult && shownResult.data;
-  // 工序行的定位、导出、翻页和续票只认本面板当前身份的结果 liveDetail；批次头的定位认当前比较与时间窗一致的 batchDrill。
+  // 工序行的定位、导出和翻页只认本面板当前身份的结果 liveDetail；批次头的定位认当前比较与时间窗一致的 batchDrill。
   const liveDetail = stale ? null : detailResult,
+    detailSeq = useReadSeq(liveDetail),
     drill = liveDetail ? onDrill : null;
   function apply(change, paging = false) {
     const next = { ...stored, batch_ref: batch.batch_ref, ...change, page: paging ? change.page : 1 };
-    delete next.snapshot_ref;
-    if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     setPausedIdentity(null);
     onQuery(next);
   }
@@ -979,11 +975,10 @@ function BatchChain({
         )}
         {shownResult && (
           <Export
-            key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'}
+            key={detailSeq !== null ? detailSeq : 'unavailable'}
             result={liveDetail}
             initialSection="operations"
             filterQuery={q}
-            onRefresh={refreshChain}
           />
         )}
       </div>
@@ -1003,7 +998,6 @@ function BatchChain({
       )}
       {data && (
         <>
-          <Reasons rows={shownResult.warnings} />
           {data.items.length ? (
             <OperationChain data={data} difference={difference} onDrill={drill} />
           ) : (
@@ -1144,7 +1138,7 @@ function Pane({
   const stored = Object.fromEntries(Object.entries(query).filter(([name]) => detailKeys.includes(name)));
   const q = buildBatchScope(stored),
     key = JSON.stringify(q);
-  // 五档汇总条的分面身份（不含 color_tier / page / size / sort / order / 本面板与首屏的快照票 / selected_batch_ref）：
+  // 五档汇总条的分面身份（不含 color_tier / page / size / sort / order / selected_batch_ref）：
   // 仅切换单个档位或翻页排序时经 useQuery.keep 保留同分面五档计数；改筛选或对照时换分面身份，新计数到达前为 null，绝不误显 0。
   const facetKey = JSON.stringify([
     runRef,
@@ -1161,7 +1155,7 @@ function Pane({
   ]);
   const needsAnchorResolve = Boolean(selectedBatchRef && (!selectedBatch || !selectedBatchWindowMatch));
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const queryDeps = [runRef, key, section, result.meta.snapshot_ref];
+  const queryDeps = [runRef, key, section, result];
   const queryIdentity = React.useMemo(() => ({}), queryDeps);
   const [pausedIdentity, setPausedIdentity] = React.useState(null);
   const paused = pausedIdentity === queryIdentity;
@@ -1185,8 +1179,9 @@ function Pane({
     options = data && data.filter_options;
   // 五档计数跟着 read.shown 走：同一主体的方案对比读取进行中照常显示上一次计数；换比较主体时撤下，不把上一个主体的计数挂在新选择名下。
   const impactSummary = !subjectSwitching && data && data.impact_summary ? data.impact_summary : null;
-  // 选批、钉死、定位甘特、导出、翻页和续票只认 liveDetail：方案对比页过渡展示（stale）或本面板读取进行中时是 null。
-  const liveDetail = stale ? null : detailResult;
+  // 选批、钉死、定位甘特、导出和翻页只认 liveDetail：方案对比页过渡展示（stale）或本面板读取进行中时是 null。
+  const liveDetail = stale ? null : detailResult,
+    detailSeq = useReadSeq(liveDetail);
   const activeSummary = (data && data.summary) || pairSummary;
   const changed = activeSummary && activeSummary.operation_changes.changed_operation_count;
   const arrangementsEqual = isArrangementsEqual(activeSummary, difference, sameCandidate);
@@ -1220,7 +1215,7 @@ function Pane({
     if (!enabled || !liveDetail) return;
     const nextData = liveDetail.data;
     onResolvePairSummary(nextData.summary);
-    if (difference && closedOutIntent.consume(result.meta.snapshot_ref, key, nextData.items)) return;
+    if (difference && closedOutIntent.consume(result, key, nextData.items)) return;
     if (!selectedBatchRef) {
       const picked = pickDefaultBatch(nextData, difference, sameCandidate);
       if (picked) onSelectBatch(picked);
@@ -1253,7 +1248,6 @@ function Pane({
         batch_ref: ref,
         ...(arrangementsEqual ? { change_kind: 'all' } : {}),
         page: 1,
-        snapshot_ref: undefined,
       });
     }
     onSelectBatch(row);
@@ -1264,11 +1258,9 @@ function Pane({
   }
   function apply(change, paging = false, preferClosedOut = false) {
     const next = { ...q, ...change, page: paging ? change.page : 1 };
-    delete next.snapshot_ref;
-    if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     const nextStored = Object.fromEntries(Object.entries(next).filter(([name]) => detailKeys.includes(name)));
     if (difference) {
-      if (preferClosedOut) closedOutIntent.arm(result.meta.snapshot_ref, JSON.stringify(buildBatchScope(nextStored)));
+      if (preferClosedOut) closedOutIntent.arm(result, JSON.stringify(buildBatchScope(nextStored)));
       else closedOutIntent.cancel();
     }
     setPausedIdentity(null);
@@ -1397,11 +1389,10 @@ function Pane({
             <div className="rc-tools rd-detail-actions">
               {data && (
                 <Export
-                  key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'}
+                  key={detailSeq !== null ? detailSeq : 'unavailable'}
                   result={liveDetail}
                   initialSection="batches"
                   filterQuery={batchExportQuery}
-                  onRefresh={reload}
                 />
               )}
               <Button icon="refresh-cw" aria-label="刷新影响明细" disabled={stale || read.loading} onClick={reload} />
@@ -1438,7 +1429,6 @@ function Pane({
       )}
       {data && (
         <>
-          <Reasons rows={shownResult.warnings} />
           {!sameCandidate && (
             <>
               {arrangementsEqual && (
@@ -1463,7 +1453,6 @@ function Pane({
                             resource_ref: undefined,
                             change_kind: 'all',
                             page: 1,
-                            snapshot_ref: undefined,
                           });
                         }
                         update(
@@ -1577,7 +1566,7 @@ function Pane({
             defaultChangeKind={arrangementsEqual ? 'all' : 'changed'}
             query={
               chainQuery.batch_ref && chainQuery.batch_ref !== selected.batch_ref
-                ? { ...chainQuery, page: 1, snapshot_ref: undefined }
+                ? { ...chainQuery, page: 1 }
                 : chainQuery
             }
             onQuery={onChainQuery}

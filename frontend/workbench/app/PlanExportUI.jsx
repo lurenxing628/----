@@ -15,7 +15,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
     [notice, setNotice] = React.useState('');
   const [fresh, setFresh] = React.useState(null),
     [refreshNotice, setRefreshNotice] = React.useState('');
-  const [staleSnapshot, setStaleSnapshot] = React.useState(null);
+  const [staleStamp, setStaleStamp] = React.useState(null);
   const active = React.useRef(null);
   React.useEffect(
     () => () => {
@@ -28,9 +28,9 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
   );
   const ownedFresh = fresh && fresh.base === result ? fresh.value : null;
   const current = ownedFresh || result;
-  const currentSnapshot = current ? current.meta.snapshot_ref : null;
+  const currentStamp = current ? current.meta.source_stamp : null;
   const reason = disabled || !current ? '先读取所选计划，才能导出当前内容。' : '';
-  const stale = Boolean(currentSnapshot && staleSnapshot === currentSnapshot);
+  const stale = Boolean(currentStamp && staleStamp === currentStamp);
   const incompleteMatch = Boolean(query.trim() && current && current.data.tasks_complete === false);
   const shouldCompleteTasks = Boolean(
     format && query.trim() && current && current.data.tasks_complete === false && !stale && !error,
@@ -65,7 +65,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
         },
         (err) => {
           if (!controller.signal.aborted && active.current === controller && err.name !== 'AbortError') {
-            if (err.code === 'snapshot_stale') setStaleSnapshot(target.meta.snapshot_ref);
+            if (err.code === 'snapshot_stale') setStaleStamp(target.meta.source_stamp);
             setError(err);
           }
         },
@@ -112,7 +112,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
       });
       if (controller.signal.aborted || active.current !== controller) return;
       setFresh({ base, value: updated });
-      setStaleSnapshot(null);
+      setStaleStamp(null);
       setError(null);
       setRefreshNotice('已刷新为最新计划，请确认后再次下载。');
     } catch (refreshFailure) {
@@ -148,7 +148,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
     setNotice('');
     setRefreshNotice('');
     try {
-      const scope = { format, snapshot_ref: current.meta.snapshot_ref };
+      const scope = { format, as_of: current.meta.as_of, source_stamp: current.meta.source_stamp };
       if (current.data.scope.range_start !== null) {
         scope.range_start = current.data.scope.range_start;
         scope.range_end = current.data.scope.range_end;
@@ -162,7 +162,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
     } catch (failure) {
       if (controller.signal.aborted || active.current !== controller || failure.name === 'AbortError') return;
       if (failure.code === 'snapshot_stale') {
-        setStaleSnapshot(current.meta.snapshot_ref);
+        setStaleStamp(current.meta.source_stamp);
         await refreshLocal(current, base, controller);
       } else {
         setError(failure);

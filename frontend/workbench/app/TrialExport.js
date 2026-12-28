@@ -134,7 +134,6 @@ function preparation(data) {
     '批次',
     '工序',
     '顺序',
-    '分件',
     '工序安排',
     '准备状态',
     '工序类别',
@@ -179,7 +178,6 @@ function preparation(data) {
         row.batch_id,
         row.process_label,
         row.sequence,
-        row.piece_id,
         T.preparation_allocations[value.allocation_state],
         T.setup_states[value.setup_state],
         T.effort_roles[value.requirement_role],
@@ -308,7 +306,7 @@ function raw(data) {
   return {
     filename: '试调原始数据.json',
     mime: 'application/json;charset=utf-8',
-    text: JSON.stringify(data, (key, value) => (key === 'write_context' ? undefined : value), 2),
+    text: JSON.stringify(data, null, 2),
   };
 }
 const TrialExport = { csv, preparation, changeovers, raw };

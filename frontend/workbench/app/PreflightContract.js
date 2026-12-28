@@ -2,7 +2,7 @@ import RunGenerationContract from './RunGenerationContract.js';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import { object, ref48, isDate, localTime, moveDay, failure } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 // 本文件另外保证：排产检查结果对应本次范围与规则。
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const fields = [
@@ -160,6 +160,9 @@ const TASK_STATUS_LABELS = Object.freeze({
   blocked: '缺资料或超范围',
   protected: '已开工保护',
 });
+function isActiveHeld(row) {
+  return Boolean(row.held) && !row.blocked;
+}
 function isDataGapTask(row) {
   return row.issues.some((item) => item.code === 'operation_blocked');
 }
@@ -170,12 +173,13 @@ const TASK_BUCKETS = Object.freeze({
   eligible: Object.freeze({
     label: '资料有效',
     countKey: 'ready_tasks',
-    match: (row) => row.status === 'eligible' && !row.blocked,
+    match: (row) =>
+      !row.blocked && (row.status === 'eligible' || (row.status === 'auto_assign_required' && Boolean(row.held))),
   }),
   auto_assign_required: Object.freeze({
     label: '待自动分配',
     countKey: 'auto_assign_required',
-    match: (row) => row.status === 'auto_assign_required' && !row.blocked,
+    match: (row) => row.status === 'auto_assign_required' && !row.blocked && !row.held,
   }),
   skipped: Object.freeze({
     label: '本次跳过',
@@ -227,6 +231,7 @@ function matchesDetailFilter(row, key) {
   return TASK_BUCKETS[key].match(row);
 }
 function taskStatusLabel(row) {
+  if (isActiveHeld(row) && row.status === 'auto_assign_required') return TASK_STATUS_LABELS.eligible;
   const base = TASK_STATUS_LABELS[row.status];
   return row.blocked && row.status !== 'blocked' ? base + ' · ' + TASK_BUCKETS.blocked.label : base;
 }

@@ -1,4 +1,4 @@
-import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
 import { failure, reconcileDraft, reconcileNotice, sameLocalTimeText, sameTrimText } from './shared/contract/kit.js';
@@ -6,7 +6,6 @@ import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
@@ -41,8 +40,8 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     command = S.useCommand(api),
     [selection, setSelection] = React.useState(null);
   const lifecycle = useSubjectLifecycle(entity.ref);
-  const basis = useWriteBasis(command.ledger, null);
   const [base, setBase] = React.useState(null),
+    [latestRead, setLatestRead] = React.useState(null),
     [readState, setReadState] = React.useState({ loading: true, error: null });
   const [draft, setDraft] = React.useState(blank),
     [original, setOriginal] = React.useState(blank),
@@ -56,7 +55,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
   useFormErrorReveal({ error: readState.error, feedbackRef: readErrorRef });
   useFormErrorReveal({ error, scopeRef: formRef, feedbackRef: errorRef });
   useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
-  const reread = useGuardedRun({ intent: command, guardOwner: ownerId, getSubject: () => entity.ref });
+  const reread = useGuardedRun({ intent: command, getSubject: () => entity.ref });
   // 开窗首读与手动重读是同一串读取：后开始的一次让先开始的作废。
   const autoSeq = React.useRef(0),
     autoController = React.useRef(null);
@@ -73,12 +72,13 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
       controller = new AbortController();
     autoController.current = controller;
     setBase(null);
+    setLatestRead(null);
     setReadState({ loading: true, error: null });
     api.downtimes(entity.ref, controller.signal).then(
       (latest) => {
         if (autoSeq.current !== seq) return;
         autoController.current = null;
-        basis.publish(latest);
+        setLatestRead(latest);
         setBase(latest);
         setReadState({ loading: false, error: null });
       },
@@ -86,7 +86,6 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
         if (autoSeq.current !== seq) return;
         autoController.current = null;
         if (isEntityNotFound(problem)) lifecycle.retire();
-        else basis.fail();
         setReadState({ loading: false, error: problem });
       },
     );
@@ -99,20 +98,19 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     done = command.phase === 'done',
     reading = reread.loading;
   const locked = command.busy || command.refreshing || done || reading,
-    editLocked = locked || Boolean(command.unconfirmed) || lifecycle.inactive;
-  // 待采用的最新记录是派生的：持有者现值不是草稿所依据的那次读取；有读取进行中或最近一次读取失败时不提供采用。
+    editLocked = locked || lifecycle.inactive;
+  const loadFailed = Boolean(readState.error);
+  // 待采用的最新记录是派生的：最近一次成功读取不是草稿所依据的那次读取；有读取进行中或最近一次读取失败时不提供采用。
   const review =
-    !readState.loading && !reading && !basis.loadFailed && basis.current !== null && basis.current !== base
-      ? basis.current
-      : null;
-  // 离开提醒只看在途写、结果未决和改过的字段：重读停机记录是只读的，取消确认只是确认步骤（R13）；切换记录仍要先退出取消确认。
+    !readState.loading && !reading && !loadFailed && latestRead !== null && latestRead !== base ? latestRead : null;
+  // 离开提醒只看在途写和改过的字段：重读停机记录是只读的，取消确认只是确认步骤（R13）；切换记录仍要先退出取消确认。
   const edited = !sameDowntimeDraft(draft, original),
     dirty = confirmCancel || edited,
     form = React.useId();
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: ownerId,
-    dirty: lifecycle.guardDirty(edited, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '停机资料尚未保存或存在待核对提交，离开会丢失本次填写。',
+    dirty: lifecycle.guardDirty(edited, { done, busy: command.busy }),
+    message: '停机资料尚未保存，离开会丢失本次填写。',
   });
   function readLatest(signal) {
     cancelAutoRead();
@@ -124,7 +122,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     read: readLatest,
     onSettled: (latest) => {
       const empty = blank();
-      basis.publish(latest);
+      setLatestRead(latest);
       setBase(latest);
       setSelection(null);
       setDraft(empty);
@@ -141,8 +139,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
       (await WorkbenchGuards.confirmLeave({ owner }))
     ) {
       if (!settlement.dismiss(() => onCommitted(command.result))) return;
-      if (command.unconfirmed) command.abandon();
-      else if (!command.reset()) return;
+      if (!command.reset()) return;
       onClose();
     }
   }
@@ -160,13 +157,11 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     setError(null);
     setDraft((current) => ({ ...current, [key]: value }));
   }
-  // 首读等待或失败时还没有 data；读到的停机记录必带写入上下文和写票。
-  // 设备或停机已不存在、记录已取消、写票已旧都是过期码，命令会话把所发写票登记为拒绝，这里只问持有者。
-  const needsRefresh = Boolean(data && !basis.usable(data.write_context.write_token));
-  const saveBlocked = lifecycle.inactive || basis.loadFailed || !data || Boolean(review) || needsRefresh;
+  const needsRefresh = Boolean(data && command.stale);
+  const saveBlocked = lifecycle.inactive || loadFailed || !data || Boolean(review) || needsRefresh;
   async function save(event) {
     event.preventDefault();
-    if (command.unconfirmed || locked || saveBlocked) return;
+    if (locked || saveBlocked) return;
     const action = confirmCancel ? 'cancel' : selection ? 'update' : 'create';
     let payload = {};
     if (!confirmCancel) {
@@ -186,21 +181,21 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
       payload = { ...draft, start_time, end_time };
     }
     setError(null);
-    await command.submit('machine', 'downtime_' + action, entity.ref, data.write_context, {
+    await command.submit('machine', 'downtime_' + action, entity.ref, {
       ...payload,
-      ...(selection ? { downtime_ref: selection.ref } : {}),
+      ...(selection ? { downtime_ref: selection.ref, expected_downtime_revision: selection.revision } : {}),
     });
   }
-  // 手动重读：有待核对提交时先确认离开，读取成功才放弃它；开始时让还没回来的开窗首读作废。
+  // 手动重读：开始时让还没回来的开窗首读作废。
   async function reload() {
     if (locked || lifecycle.retired) return;
     await reread.run(readLatest, {
-      onCommit: (latest) => basis.publish(latest),
+      onCommit: (latest) => setLatestRead(latest),
       onError: (problem) => {
         if (isEntityNotFound(problem)) {
           lifecycle.retire();
           setConfirmCancel(false);
-        } else basis.fail();
+        }
         setReadState({ loading: false, error: problem });
       },
     });
@@ -242,7 +237,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
   }
   const saveReason = lifecycle.retired
     ? '当前设备已删除或不存在，请关闭弹窗。'
-    : basis.loadFailed
+    : loadFailed
       ? '最新停机记录尚未读取成功，请再次读取最新记录。'
       : review
         ? '请先采用最新停机记录后再保存。'
@@ -262,27 +257,17 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
             关闭
           </Button>
           {!done && (
-            <CommandAction
-              pending={command.unconfirmed}
+            <Button
               busy={command.busy}
-              locked={locked}
-              onReplay={() => {
-                setError(null);
-                command.replay();
-              }}
+              icon="check"
+              form={form}
+              type="submit"
+              className="btn primary"
+              disabled={locked || saveBlocked}
+              reason={saveReason}
             >
-              <Button
-                busy={command.busy}
-                icon="check"
-                form={form}
-                type="submit"
-                className="btn primary"
-                disabled={locked || saveBlocked}
-                reason={saveReason}
-              >
-                {confirmCancel ? '确认取消这段停机' : '保存停机计划'}
-              </Button>
-            </CommandAction>
+              {confirmCancel ? '确认取消这段停机' : '保存停机计划'}
+            </Button>
           )}
         </>
       }

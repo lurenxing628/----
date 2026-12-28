@@ -1,6 +1,6 @@
 import APSBatchAPI from './BatchAPI.js';
 import B from './BatchContract.js';
-import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import { failure, parseDecimalText, reconcileDraft, reconcileNotice, sameNumText } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
@@ -21,13 +21,22 @@ function choiceUnavailable(key, row, allowedSet) {
 
 const missingOperation = '该工序已不存在或已被替换，请关闭后重新核对批次工序。';
 const missingBatch = '该批次已不存在，请关闭后返回批次列表。';
-// basis 是打开批次的详情持有者；草稿建在开窗时的现值 base 上，工序按永久编号 operationRef 从 base 里取。
-// 刷新读到的整份批次详情一律发布给持有者（兄弟窗下次打开就拿到新票和新工序）；读到的批次里已没有这道工序、
-// 或工序候选读到 404 时，只退役这道工序，保留未决命令，原键仍可重放核对结果。
+// detailResult/detailLoadFailed/onDetailRefreshed 供打开批次的详情读取和刷新发布；草稿建在开窗时的现值 base 上，工序按永久编号 operationRef 取。
+// 刷新读到的整份批次详情一律通知宿主更新；读到的批次里已没有这道工序或工序候选读到 404 时，只退役这道工序。
 // 整批详情读取失败交给宿主的 onReadFailure（整批 404 由宿主退役批次，结论经 subjectRetired 传回）。
 // settlement 是宿主对这次回执的写后读结算：重读进行中锁住全部关闭入口，读到后宿主关窗，读不到窗口留着给「刷新保存结果」。
-function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetired, command, onClose, settlement }) {
-  const [base, setBase] = React.useState(() => basis.current);
+function BatchOperationEditor({
+  operationRef,
+  detailResult,
+  detailLoadFailed = false,
+  onDetailRefreshed,
+  onReadFailure,
+  subjectRetired,
+  command,
+  onClose,
+  settlement,
+}) {
+  const [base, setBase] = React.useState(() => detailResult);
   const entity = base.data,
     operation = entity.operations.find((op) => op.ref === operationRef);
   const operationLifecycle = useSubjectLifecycle(entity.ref + ':' + operationRef);
@@ -46,9 +55,9 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
   const form = React.useId(),
     guardId = React.useId(),
     done = command.phase === 'done';
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
+  const reread = useGuardedRun({ intent: command, getSubject: () => entity.ref });
   const locked = command.busy || command.refreshing || done || reread.loading,
-    editLocked = locked || command.unconfirmed || retired || basis.loadFailed;
+    editLocked = locked || retired || detailLoadFailed;
   const formElement = React.useRef(null),
     errorRef = React.useRef(null),
     feedbackRef = React.useRef(null),
@@ -59,9 +68,9 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
     dirty: subjectGuardDirty(
       retired,
       keys.some((key) => !sameField(key, draft[key], original[key])),
-      { done, busy: command.busy, unconfirmed: command.unconfirmed },
+      { done, busy: command.busy },
     ),
-    message: '批次工序补充资料尚未保存或存在待核对提交，离开会丢失本次填写。',
+    message: '批次工序补充资料尚未保存，离开会丢失本次填写。',
   });
   useFormErrorReveal({ error, scopeRef: formElement, feedbackRef: errorRef });
   useFormErrorReveal({ error: command.error, scopeRef: formElement, feedbackRef });
@@ -72,7 +81,6 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
     )
       return;
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
   const choices = useQuery(
@@ -132,9 +140,9 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
         })
         .filter(Boolean)
     : [];
-  const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
+  const latest = !done && detailResult !== null && detailResult !== base ? detailResult : null;
   const freshOperation = latest && latest.data.operations.find((op) => op.ref === operationRef);
-  const review = freshOperation && !reread.loading && !basis.loadFailed && !retired ? freshOperation : null;
+  const review = freshOperation && !reread.loading && !detailLoadFailed && !retired ? freshOperation : null;
   const hasOperation = (read) => read.data.operations.some((op) => op.ref === operationRef);
   function reload() {
     if (locked || retired) return;
@@ -144,9 +152,8 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
         return APSBatchAPI.detail(entity.ref, signal);
       },
       {
-        keepIntent: (read) => !hasOperation(read),
         onCommit: (read) => {
-          basis.publish(read);
+          if (onDetailRefreshed) onDetailRefreshed(read);
           if (!hasOperation(read)) {
             operationLifecycle.retire();
             setError(failure(missingOperation));
@@ -198,25 +205,18 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
       ? missingOperation
       : review
         ? '请先核对最新资料。'
-        : basis.loadFailed
+        : detailLoadFailed
           ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-          : !basis.usable(entity.write_context.write_token)
+          : command.stale
             ? '工序资料已变化，请先点「刷新最新资料」，核对后点「已核对，继续编辑」再保存。'
-            : B.reason(entity.write_context, 'operation_update');
-  const reviewToken = review ? latest.data.write_context.write_token : null;
+            : B.reason(entity, 'operation_update');
   const showRefresh =
-    !done &&
-    !merged &&
-    !retired &&
-    (reread.loading ||
-      basis.loadFailed ||
-      Boolean(choices.error) ||
-      (review ? !basis.usable(reviewToken) : !basis.usable(entity.write_context.write_token) || command.stale));
+    !done && !merged && !retired && (reread.loading || detailLoadFailed || Boolean(choices.error) || command.stale);
   const saveBlocked =
     locked || merged || Boolean(submitReason) || !choicesReady || Boolean(mismatch) || unsuitable.length > 0;
   async function submit(event) {
     event.preventDefault();
-    if (command.unconfirmed || saveBlocked) return;
+    if (saveBlocked) return;
     try {
       const fields = {};
       for (const key of keys) {
@@ -235,9 +235,10 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
       }
       if (!Object.keys(fields).length) throw failure('没有需要保存的变更。');
       setError(null);
-      await command.submit('batch', 'operation_update', entity.ref, entity.write_context, {
+      await command.submit('batch', 'operation_update', entity.ref, {
         operation_ref: operation.ref,
         fields,
+        expected_batch_revision: entity.revision,
       });
     } catch (error) {
       setError(error);
@@ -261,27 +262,17 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
             {done || merged || retired ? '关闭' : '取消'}
           </Button>
           {!done && !merged && (
-            <CommandAction
-              pending={command.unconfirmed}
+            <Button
               busy={command.busy}
-              locked={locked}
-              onReplay={() => {
-                setError(null);
-                command.replay();
-              }}
+              form={form}
+              type="submit"
+              icon="save"
+              className="btn primary"
+              disabled={saveBlocked}
+              reason={submitReason}
             >
-              <Button
-                busy={command.busy}
-                form={form}
-                type="submit"
-                icon="save"
-                className="btn primary"
-                disabled={saveBlocked}
-                reason={submitReason}
-              >
-                保存工序
-              </Button>
-            </CommandAction>
+              保存工序
+            </Button>
           )}
         </>
       }

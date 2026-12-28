@@ -2,12 +2,6 @@ import React from './shared/runtime/react.js';
 import ResourceControls from './ResourceControls.jsx';
 
 function Controls({ graph, onChange, active, geometry, onClear }) {
-  if (graph.state === 'unavailable')
-    return (
-      <div className="wb-gantt-graph-note" role="status">
-        工序关联暂不可用：{graph.reason}
-      </div>
-    );
   if (graph.nodes_complete === false) return null;
   const chain = active.mode === 'critical',
     related = active.mode === 'related',
@@ -27,9 +21,8 @@ function Controls({ graph, onChange, active, geometry, onClear }) {
         {related ? (
           <>
             <i className="wb-gantt-route-swatch" />
-            {active.target.batch_id} ·{' '}
-            {active.target.piece_id === null ? '全部工艺分支' : '分件 ' + active.target.piece_id + ' 的完整工艺'}{' '}
-            {active.highlighted.size} 道{unseen > 0 && '（画面外 ' + unseen + ' 道）'}
+            {active.target.batch_id} 的完整工艺 {active.highlighted.size} 道
+            {unseen > 0 && '（画面外 ' + unseen + ' 道）'}
           </>
         ) : chain ? (
           '关闭关键链连线后可查看工序前后关联。'

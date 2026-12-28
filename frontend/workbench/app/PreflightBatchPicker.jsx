@@ -74,7 +74,7 @@ function PreflightBatchPicker({
     loading = read.loading,
     shownData = read.shown && read.shown.data;
   const data = result && result.data,
-    snapshot = result && result.meta.snapshot_ref,
+    sourceStamp = result && result.meta.source_stamp,
     chosen = new Set(selected);
   const chassisSet = React.useMemo(() => new Set(chassisRefs), [chassisRefs]);
   React.useEffect(() => {
@@ -89,7 +89,7 @@ function PreflightBatchPicker({
     setScope(next);
   }
   function filter(patch) {
-    rescope((old) => ({ ...old, ...patch, page: 1, snapshot_ref: undefined }));
+    rescope((old) => ({ ...old, ...patch, page: 1 }));
   }
   // 换排产开始日期就换了可选范围；展开期间确认拆出新子批，列表里多了子批、母批数量也变了：两者都回到第一页无票重读，
   // 筛选、每页条数和搜索框里的词保留。挂载时记下当时的子批，展开本身不为它多读一次。
@@ -108,7 +108,22 @@ function PreflightBatchPicker({
     onChange({ batch_refs: selected.filter((ref) => classifiedVisible.has(ref)) });
   }
   async function select(mode) {
-    if (busy || (mode === 'filtered' && !snapshot)) return;
+    if (busy || (mode === 'filtered' && !data)) return;
+    const next =
+      mode === 'filtered' ? scope : { ...baseScope(day), ...(mode === 'ready' ? { ready_status: 'yes' } : {}) };
+    const current =
+      Boolean(data) &&
+      next.query === scope.query &&
+      next.ready_status === scope.ready_status &&
+      next.active_for_start_date === scope.active_for_start_date;
+    if (current && data.page.total <= data.entities.length) {
+      cancelSelection();
+      setError(null);
+      const refs = data.entities.map((row) => row.ref);
+      const manualRefs = chassisSet.size ? refs.filter((ref) => !chassisSet.has(ref)) : refs;
+      onChange({ batch_refs: manualRefs });
+      return;
+    }
     cancelSelection();
     const id = ++serial.current,
       controller = new AbortController();
@@ -116,21 +131,7 @@ function PreflightBatchPicker({
     setSelecting(true);
     setError(null);
     try {
-      // 全选按数据版本核对范围，数据版本钉在读出它的列表范围上（每页条数也算在内，页码不算）。
-      // 快捷范围与当前筛选相同（搜索词、齐套筛选、开始日期一致；排序与状态列筛选本组件不改）时，
-      // 直接按当前筛选和已读到的数据版本全选，不为它再读一次列表；不同才先按快捷范围读出数据版本。
-      const next =
-        mode === 'filtered' ? scope : { ...baseScope(day), ...(mode === 'ready' ? { ready_status: 'yes' } : {}) };
-      const current =
-        snapshot &&
-        next.query === scope.query &&
-        next.ready_status === scope.ready_status &&
-        next.active_for_start_date === scope.active_for_start_date;
-      let requestScope = { ...scope, snapshot_ref: snapshot };
-      if (!current) {
-        const listed = await APSBatchAPI.list(next, controller.signal);
-        requestScope = { ...next, snapshot_ref: listed.meta.snapshot_ref };
-      }
+      const requestScope = current ? { ...scope, source_stamp: sourceStamp } : next;
       const [selectionResponse, prefResponse] = await Promise.all([
         APSBatchAPI.selection(requestScope, controller.signal),
         PreflightAPI.preferences(controller.signal),
@@ -218,7 +219,7 @@ function PreflightBatchPicker({
         <Button disabled={busy} onClick={() => select('ready')}>
           仅齐套
         </Button>
-        <Button disabled={busy || !snapshot} onClick={() => select('filtered')}>
+        <Button disabled={busy || !data} onClick={() => select('filtered')}>
           全选当前筛选
         </Button>
         <Button
@@ -388,7 +389,7 @@ function PreflightBatchPicker({
           label="批次"
           busy={busy}
           onSize={(size) => filter({ size })}
-          onPage={(page) => rescope((old) => ({ ...old, page, snapshot_ref: snapshot }))}
+          onPage={(page) => rescope((old) => ({ ...old, page }))}
         />
       )}
     </section>

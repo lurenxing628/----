@@ -2,7 +2,7 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { failure, localSecond, parseDecimalText, sameFieldValue } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 // 报工状态与报工类型都取全站词表：现场记录、现场实际甘特、报表中心、工时校准与排产候选、值班台用同一套叫法，不再各自造词。
 const states = WorkbenchTerms.execution_states;
 const reportActions = WorkbenchTerms.report_actions;
@@ -51,11 +51,9 @@ const quantity = (value, options = { digits: 0 }) =>
   typeof value === 'string' ? WorkbenchFormat.integerText(value) : WorkbenchFormat.number(value, options);
 // 有效工时按录入精度最多显示三位小数，极小正工时显示「不到 0.001」不误读为 0；单位由表头或调用处补，没填写由调用处的 WorkbenchFormat.currentReportValue 写。
 const hours = (value) => WorkbenchFormat.magnitude(value, { digits: 3, trim: true });
-const pieceLabel = (value) => (value.piece_id === null ? '共同工序' : '分件 ' + value.piece_id);
-// context 是已校验过的任务、记录或预检上下文；关闭的上下文没有 write_token、capabilities 为空，原因都在 blocked_reasons 里
-// （core/models/workbench_execution_input.py closed_write_context）。
+// context 是已校验过的任务、记录或预检能力声明（capabilities + blocked_reasons）。
 function blocked(context, action) {
-  if (context.write_token && context.capabilities[action] === true) return '';
+  if (context.capabilities[action] === true) return '';
   const targeted = context.blocked_reasons.filter((item) => item.action === action);
   const applicable = targeted.length ? targeted : context.blocked_reasons.filter((item) => !item.action);
   const reasons = (applicable.length ? applicable : context.blocked_reasons).map((item) => item.message);
@@ -125,7 +123,6 @@ const FieldContract = {
   date,
   quantity,
   hours,
-  pieceLabel,
 };
 export {
   FieldContract,
@@ -145,6 +142,5 @@ export {
   date,
   quantity,
   hours,
-  pieceLabel,
 };
 export default FieldContract;

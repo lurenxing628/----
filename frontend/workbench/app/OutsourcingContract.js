@@ -1,20 +1,11 @@
 import T from './shared/network/transport.js';
-import {
-  object,
-  nonempty,
-  ref48,
-  localSecond,
-  normalizeSecondText,
-  sameSecondText,
-  checker,
-  commandReceipt,
-} from './shared/contract/kit.js';
+import { localSecond, normalizeSecondText, sameSecondText, checker, commandReceipt } from './shared/contract/kit.js';
 import {
   OUTSOURCING_RECORDABLE_STATES as recordableStates,
   OUTSOURCING_STATE_LABELS as states,
 } from './shared/generated/workbench-terms.generated.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 const BASE = '/api/workbench/v1/outsourcing';
 // 一条登记最新记录的物流事实（core/services/workbench/outsourcing/projection.py::values），按显示顺序。
 const fields = ['sent', 'planned', 'confirmedState', 'returned_quantity', 'last_arrival_at', 'returned'];
@@ -62,17 +53,27 @@ function addCalendarDays(value, days) {
   );
 }
 
+// 成员已报工汇总展示：区分“未报工”“全未填数量”“明确 0 件与未填数量并存”“全部已知数量”。
+function reportedText(entry) {
+  if (entry.active_report_count === 0) return ' · 未报工';
+  if (entry.unknown_quantity_count > 0) {
+    return entry.active_report_count > entry.unknown_quantity_count
+      ? ' · 已报合格 ' + entry.known_completed_quantity + ' 件（另有 ' + entry.unknown_quantity_count + ' 条未填数量）'
+      : ' · 已报工（数量未填）';
+  }
+  return ' · 已报合格 ' + entry.known_completed_quantity + ' 件';
+}
+
 function memberConflict(first, row) {
   if (!first) return '';
   if (first.batch_ref !== row.batch_ref) return '不同批次';
   if (first.supplier_ref !== row.supplier_ref) return '不同外协供应商';
-  if (first.piece !== row.piece) return '不同分件';
   return '';
 }
 
 // 有效工艺周期快捷推算（同源消费后端冻结 BatchExternalContexts）：
 // - 单工序模式（selected.length === 1）：只要该工序有正的有效工艺周期（独立工序或单选合并段内一道工序）均提供；
-// - 合并发出模式（kind === 'merged' && selected.length >= 2）：仅当全部已选工序同属同一批次、同一分件、同一外协供应商的
+// - 合并发出模式（kind === 'merged' && selected.length >= 2）：仅当全部已选工序同属同一批次、同一外协供应商的
 //   同一个有效冻结 merge_mode=='merged' 工艺段（同一非空 external_group_ref 且有效周期 > 0）时提供；跨段或临时拼车不猜和。
 function processExtDays(kind, selected) {
   if (!selected.length) return null;
@@ -111,16 +112,8 @@ function corrected(draft, item) {
 
 function target(t) {
   check(
-    object(t) &&
-      ['single', 'merged'].includes(t.kind) &&
-      ref48(t.batch_ref) &&
-      ref48(t.supplier_ref) &&
-      Array.isArray(t.operation_refs) &&
-      t.operation_refs.length >= 1 &&
-      t.operation_refs.length <= 200 &&
-      t.operation_refs.every(ref48) &&
-      new Set(t.operation_refs).size === t.operation_refs.length &&
-      (t.kind === 'single') === (t.operation_refs.length === 1),
+    (t.kind === 'single' && t.operation_refs.length === 1) ||
+      (t.kind === 'merged' && t.operation_refs.length >= 2 && t.operation_refs.length <= 200),
     '单工序要选 1 道，合并发出至少选 2 道，而且不能重复。',
   );
   return {
@@ -146,7 +139,7 @@ function input(draft, selected, item) {
   } else {
     check(
       selected.length > 0 && selected.every((r) => r.can_register && !memberConflict(selected[0], r)),
-      '请选择同一批次、同一分件、同一外协供应商的可登记工序。',
+      '请选择同一批次、同一外协供应商的可登记工序。',
     );
     p.target = target({
       kind: draft.kind,
@@ -171,43 +164,10 @@ function input(draft, selected, item) {
   return p;
 }
 
-function query(kind, value) {
-  const allowed = ['page', 'size', 'snapshot_ref'].concat(kind === 'receipts' ? ['status', 'query', 'batch_ref'] : []);
-  if (kind === 'targets') allowed.push('query', 'batch_ref');
-  const q = { page: 1, size: 10, ...value };
-  check(
-    object(value) &&
-      Object.keys(q).every((k) => allowed.includes(k)) &&
-      Number.isSafeInteger(q.page) &&
-      q.page >= 1 &&
-      q.page <= 1000000 &&
-      Number.isSafeInteger(q.size) &&
-      q.size >= 1 &&
-      q.size <= 100 &&
-      (q.status === undefined || ['all', 'awaiting', 'overdue', 'returned'].includes(q.status)) &&
-      (q.snapshot_ref === undefined || nonempty(q.snapshot_ref)) &&
-      (q.batch_ref === undefined || ref48(q.batch_ref)) &&
-      (q.query === undefined || (typeof q.query === 'string' && q.query.length <= 200 && !q.query.includes('\0'))) &&
-      (q.page === 1 || nonempty(q.snapshot_ref)),
-    '外协的筛选或翻页条件无效，请重新选择。',
-  );
-  return q;
-}
-
-function normalizeCheckedRefs(refs) {
-  if (refs === null || refs === undefined || refs.length === 0) return null;
-  check(
-    Array.isArray(refs) && refs.length <= 200 && refs.every(ref48) && new Set(refs).size === refs.length,
-    '外协的筛选或翻页条件无效，请重新选择。',
-  );
-  return refs;
-}
-
 async function read(kind, args, selected, signal, checkOperationRefs = null) {
-  const q = query(kind, args);
-  check(['targets', 'receipts', 'history'].includes(kind));
-  if (kind === 'history') check(ref48(selected));
-  const checkedRefs = kind === 'targets' ? normalizeCheckedRefs(checkOperationRefs) : null;
+  const q = { page: 1, size: 10, ...args };
+  const checkedRefs =
+    kind === 'targets' && checkOperationRefs && checkOperationRefs.length > 0 ? checkOperationRefs : null;
   const wireQuery = checkedRefs ? { ...q, check_operation_refs: checkedRefs.join(',') } : q;
   const path = kind === 'history' ? '/receipts/' + selected + '/history' : '/' + kind;
   return T.read(BASE + path, wireQuery, { signal, timeout: 30000 });
@@ -224,7 +184,6 @@ async function command(_kind, _action, _ref, body) {
       {
         input: body.input,
         request_key: body.request_key,
-        write_token: body.write_token,
       },
       { timeout: 30000 },
     ),
@@ -242,6 +201,7 @@ const OutsourcingContract = {
   stamp,
   whole,
   addCalendarDays,
+  reportedText,
   memberConflict,
   processExtDays,
   arriving,
@@ -264,6 +224,7 @@ export {
   stamp,
   whole,
   addCalendarDays,
+  reportedText,
   memberConflict,
   processExtDays,
   arriving,

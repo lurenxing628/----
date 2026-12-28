@@ -8,14 +8,13 @@ import { instant } from './PointGanttModel.js';
 import G from './RunGenerationContract.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { useQuery } from './shared/session/query.js';
-import { useIntentKey } from './shared/session/command-session.js';
+import { useQuery, useReadSeq } from './shared/session/query.js';
+import T from './shared/network/transport.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import RunPresentation from './RunPresentation.js';
-import { Reasons } from './RunReasons.jsx';
 import { Export } from './RunDecisionExport.jsx';
 import {
   Metric,
@@ -522,6 +521,7 @@ function comparisonContext(data, original = {}) {
     resource_view: data.scope.resource_view,
   };
   delete value.batch_ref;
+  delete value.operation_ref;
   delete value.selected_row_ref;
   delete value.selected_segment_index;
   ['reference_candidate_ref', 'range_start', 'range_end'].forEach((key) => delete value[key]);
@@ -534,20 +534,9 @@ function comparisonContext(data, original = {}) {
   for (const key of Object.keys(value)) if (value[key] === undefined) delete value[key];
   return value;
 }
-// 分区明细条件去掉快照票：票 15 分钟就过期，只留在页内内存的 detailQueries 里给同票翻页用。
-function withoutTicket(key, value) {
-  const next = { ...value };
-  delete next.snapshot_ref;
-  if (key === 'resources') delete next.day_snapshot_ref;
-  return next;
-}
-// 页面记忆（历史条目、侧栏记忆与返回链）里的明细条件：保留页码、筛选和排序，不存快照票，隔一阵或重启后回来按最新结果读同一页。
-function rememberedDetailQueries(values) {
-  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, withoutTicket(key, value)]));
-}
-// 比较条件变了或刷新后，明细条件去票回第 1 页（换对照还清掉依赖旧对照的资源与设备筛选）。
+// 比较条件变了或刷新后，明细条件回第 1 页（换对照还清掉依赖旧对照的资源与设备筛选）。
 function freshLeaf(key, value, resetComparisonResources = false) {
-  const next = withoutTicket(key, value);
+  const next = { ...value };
   next.page = 1;
   if (key === 'resources') {
     next.heatmap_page = 1;
@@ -687,16 +676,12 @@ function Workspace({
     adoptionLockedRef.current = locked;
     setAdoptionLocked(locked);
   }
-  const pinKey = useIntentKey('decision-pin'),
-    pinRunningRef = React.useRef(false);
-  const pinExpired = pinKey.replayExpired();
-  const pinLocked = pinBusy || pinKey.unconfirmed;
+  const pinRunningRef = React.useRef(false);
+  const pinLocked = pinBusy;
   const pinActionLocked = pinLocked || adoptionLocked;
   WorkbenchGuards.useDirtyGuard({
     dirty: pinLocked,
-    message: pinExpired
-      ? '上次批次钉死操作尚未确认且已超过 24 小时，离开前请先刷新核对或放弃本次未确认操作。'
-      : '上次批次钉死操作结果尚未确认，离开前请先重试核对或放弃本次重试。',
+    message: '当前批次钉死操作正在保存中，离开前请稍候。',
   });
   const aliveRef = React.useRef(true);
   React.useEffect(() => {
@@ -728,6 +713,10 @@ function Workspace({
         ? initialContext.batch_ref
         : null,
   );
+  const [locatePreparationRef, setLocatePreparationRef] = React.useState(() =>
+    tab === 'preparation' && initialContext.operation_ref ? initialContext.operation_ref : null,
+  );
+  const clearLocatePreparation = React.useCallback(() => setLocatePreparationRef(null), []);
   const [resolvedAnchor, setResolvedAnchor] = React.useState(null);
   const pendingClosedOutRef = React.useRef(null);
   const [pairSummary, setPairSummary] = React.useState(null);
@@ -763,7 +752,7 @@ function Workspace({
   React.useEffect(() => {
     if (lookup.result) setRunRef(lookup.result.data.run_ref);
   }, [lookup.result]);
-  // 父请求（资源页签顺带读资源结果）按 detailQueries 发出：刷新时它已是去票回第 1 页的新条件。
+  // 父请求（资源页签顺带读资源结果）按 detailQueries 发出：刷新时它已是回第 1 页的新条件。
   const read = useQuery(
     (signal) =>
       tab === 'resources'
@@ -777,16 +766,28 @@ function Workspace({
     [runRef, query, revision],
     { enabled: ref48(runRef), keep: runRef },
   );
-  // result、data、selected 是展示值（read.shown）：换候选、对照、时间窗或刷新的读取进行中继续显示上一次结果，免得整页闪空。
-  // 跳转、导出、新读取和新发起的采用只认当前读取的结果 liveData / liveSelected：read.result 在读取身份一变时就是 null，新结果到了才有值，
-  // 有值时它就是 read.shown，直接沿用同一次查找。
-  const result = read.shown,
-    data = result && result.data,
-    selected = data && data.candidates.find((row) => row.candidate_ref === data.scope.selected_candidate_ref);
-  const liveData = read.result && data,
-    liveSelected = read.result && selected;
-  // 交给各明细：为真时明细拿到的 result 只是过渡展示值，明细不发起新读取，导出、翻页沿用快照和定位甘特都不可用。
+  // 运行头（headerData）与可比较面板（result / data）分离：仅展示摘要的 catalog_complete 为真才开放比较面板，
+  // 仅当前读取结果的 catalog_complete === true（liveResult）才开放 liveData / liveSelected、子请求与导出。
+  const headerData = read.shown?.data;
+  const unfinished = headerData != null && headerData.catalog_complete !== true;
+  const readyResult = headerData?.catalog_complete === true ? read.shown : null;
+  const liveResult = read.result?.data.catalog_complete === true ? read.result : null;
+  const result = readyResult,
+    data = readyResult?.data,
+    selected = data?.candidates.find((row) => row.candidate_ref === data.scope.selected_candidate_ref);
+  const readSeq = useReadSeq(liveResult);
+  const liveData = liveResult?.data,
+    liveSelected = liveResult && selected;
+  // 交给各明细：为真时明细拿到的 result 只是过渡展示值，明细不发起新读取，导出、翻页和定位甘特都不可用。
   const stale = !liveData;
+  React.useEffect(() => {
+    if (!unfinished && !read.error) return;
+    setRange(null);
+    setSourceOpen(false);
+    setHistoryOpen(false);
+    setFullPaused(false);
+    if (unfinished) setLocatePreparationRef(null);
+  }, [unfinished, read.error]);
   const intendedSelectedRef =
     query.selected_candidate_ref !== undefined
       ? query.selected_candidate_ref
@@ -806,7 +807,7 @@ function Workspace({
         ? query.reference_candidate_ref
         : shownReferenceRef;
   // 比较主体是当前查看的候选和比较基准。换候选、换对照或比较方式的读取进行中，屏上结果属于上一个主体：
-  // 交接作废、明细条件去票回第 1 页，差异摘要、方案差异面板与交期五档汇总条随之撤下，不把上一个主体的差异挂在新选择名下；
+  // 交接作废、明细条件回第 1 页，差异摘要、方案差异面板与交期五档汇总条随之撤下，不把上一个主体的差异挂在新选择名下；
   // 同一主体的读取进行中（刷新、换时间窗或统计对象）它们照常显示上一次结果并标忙，依赖当前结果的动作仍由 stale 锁住。
   const subjectSwitching =
     stale &&
@@ -815,13 +816,13 @@ function Workspace({
       intendedComparisonMode !== data.scope.comparison_mode ||
       intendedReferenceRef !== shownReferenceRef);
   // 同一比较主体的新首屏还没到：已挂载的明细继续拿交接时屏上的首屏（result）和当时用的条件，读取身份不变、照常显示已读结果；
-  // 新首屏落定的那一帧一并换成新首屏与去票回第 1 页的 detailQueries，各明细只按新票读一次。换了比较主体或新首屏已到（result 换了），交接即作废。
+  // 新首屏落定的那一帧一并换成新首屏与回第 1 页的 detailQueries，各明细只按新首屏读一次。换了比较主体或新首屏已到（result 换了），交接即作废。
   const handingOff = stale && !subjectSwitching && handoff !== null && handoff.from === result;
   const shownDetails = handingOff ? handoff.details : detailQueries;
   // 各明细分区的查询条件按需出现；还没打开过的分区按空条件读取。
   const leafQuery = (key) => (shownDetails[key] === undefined ? {} : shownDetails[key]);
-  // 完整读取与各明细同一套交接规则：读取身份绑展示中的首屏（范围与快照票 result.meta.snapshot_ref）和比较主体，
-  // 同一主体刷新、换时间窗或统计对象时父读取进行中身份不变、已读完整结果原样保留，新首屏到了换新票再读，读取进行中经 keep 继续显示上一次完整结果；
+  // 完整读取与各明细同一套交接规则：读取身份绑展示中的首屏（result）和比较主体，
+  // 同一主体刷新、换时间窗或统计对象时父读取进行中身份不变、已读完整结果原样保留，新首屏到了再读，读取进行中经 keep 继续显示上一次完整结果；
   // 换候选、对照或比较方式（比较主体变了）同一渲染即清空，不把旧主体的完整结果混进新比较。
   const fullQuery = data && {
     comparison_mode: data.scope.comparison_mode,
@@ -829,7 +830,6 @@ function Workspace({
     selected_candidate_ref: data.scope.selected_candidate_ref,
     range_start: data.scope.range_start,
     range_end: data.scope.range_end,
-    snapshot_ref: result.meta.snapshot_ref,
     ...(data.scope.comparison_mode === 'candidates'
       ? { reference_candidate_ref: data.scope.reference.candidate_ref }
       : {}),
@@ -837,7 +837,7 @@ function Workspace({
   const subjectKey = JSON.stringify([intendedSelectedRef, intendedComparisonMode, intendedReferenceRef]);
   const fullRead = useQuery(
     (signal) => D.decision(runRef, fullQuery, signal),
-    [runRef, subjectKey, JSON.stringify(fullQuery)],
+    [runRef, subjectKey, JSON.stringify(fullQuery), result],
     { enabled: !!liveData && (tab === 'metrics' || sourceOpen) && !fullPaused, keep: subjectKey },
   );
   const fullData = fullRead.shown && fullRead.shown.data,
@@ -883,14 +883,13 @@ function Workspace({
     }
   }, [data, read.error, tab]);
   const processQuery = leafQuery('process');
-  // 采用记录同样绑展示中的首屏快照票：同一候选刷新时父读取进行中保留已读记录，新首屏到了再读；换候选同一渲染即清空。
+  // 采用记录同样绑展示中的首屏结果：同一候选刷新时父读取进行中保留已读记录，新首屏到了再读；换候选同一渲染即清空。
   // 父读取进行中（stale）停用后 history.result 仍是上一次的记录，但返回上下文 back 只在 liveData 落定后才带当前页签、所选批次和明细筛选，
   // 所以「打开原计划」同时认 stale：父刷新期间锁住，免得跳走后返回丢掉当前页签。
-  const history = useQuery(
-    (signal) => A.adoptions(liveSelected.candidate_ref, signal),
-    [intendedSelectedRef, result && result.meta.snapshot_ref],
-    { enabled: !!liveSelected && historyOpen, keep: intendedSelectedRef },
-  );
+  const history = useQuery((signal) => A.adoptions(liveSelected.candidate_ref, signal), [intendedSelectedRef, result], {
+    enabled: !!liveSelected && historyOpen,
+    keep: intendedSelectedRef,
+  });
   const intendedSelected = data && data.candidates.find((row) => row.candidate_ref === intendedSelectedRef);
   const intendedSameCandidate = Boolean(
     data &&
@@ -905,7 +904,7 @@ function Workspace({
         ...initialContext,
         comparison_tab: tab,
         ...(selectedBatchRef !== undefined ? { selected_batch_ref: selectedBatchRef } : {}),
-        detail_queries: rememberedDetailQueries(detailQueries),
+        detail_queries: detailQueries,
       })
     : initialContext;
   WorkbenchPageContext.useSnapshot(remembered, !!liveData);
@@ -921,6 +920,7 @@ function Workspace({
   );
   function resetDetailQueries(resetComparisonResources = false) {
     pendingClosedOutRef.current = null;
+    setLocatePreparationRef(null);
     setDetailQueries((values) => freshDetailQueries(values, resetComparisonResources));
     setFullPaused(false);
   }
@@ -1008,17 +1008,19 @@ function Workspace({
             order: 'asc',
             page: 1,
           }
-        : { ...context.detail_query, page: 1 };
+        : { page: 1, ...context.detail_query };
+    const locateOperation = pane === 'preparation' && target.ref ? target.ref : null;
     onNavigate('analysis', {
       ...comparisonContext(liveData),
       ...context,
       comparison_tab: pane,
       selected_batch_ref: targetBatch,
+      ...(locateOperation ? { operation_ref: locateOperation } : {}),
       detail_queries: {
         ...freshDetailQueries(detailQueries),
         [pane]: detail,
         ...(context.comparison_tab === 'operations'
-          ? { 'difference-chain': { ...context.detail_query, page: 1 } }
+          ? { 'difference-chain': { page: 1, ...context.detail_query } }
           : {}),
       },
       return_to: back,
@@ -1062,23 +1064,18 @@ function Workspace({
     setResolvedAnchor({ identity: panelIdentity, windowKey: anchorWindowKey, batch: batchRow });
   }
   const closedOutIntent = {
-    arm: (snapshotRef, queryKey) => {
+    arm: (resultRef, queryKey) => {
       if (stale) return;
-      pendingClosedOutRef.current = { identity: panelIdentity, snapshotRef, queryKey };
+      pendingClosedOutRef.current = { identity: panelIdentity, resultRef, queryKey };
     },
     cancel: () => {
       pendingClosedOutRef.current = null;
     },
-    consume: (snapshotRef, queryKey, items) => {
+    consume: (resultRef, queryKey, items) => {
       const intent = pendingClosedOutRef.current;
       if (!intent) return false;
       pendingClosedOutRef.current = null;
-      if (
-        stale ||
-        intent.identity !== panelIdentity ||
-        intent.snapshotRef !== snapshotRef ||
-        intent.queryKey !== queryKey
-      )
+      if (stale || intent.identity !== panelIdentity || intent.resultRef !== resultRef || intent.queryKey !== queryKey)
         return false;
       const closedRow = items.find((row) => row.after.delivery_source === 'closed_out_actual');
       if (!closedRow) return false;
@@ -1092,7 +1089,6 @@ function Workspace({
           resource_ref: undefined,
           change_kind: 'all',
           page: 1,
-          snapshot_ref: undefined,
         },
       }));
       return true;
@@ -1106,7 +1102,7 @@ function Workspace({
         : { identity: panelIdentity, summary },
     );
   }
-  // 明细改自己的条件：交接期间屏上按改后的条件显示，请求侧照刷新规则去票回第 1 页，新首屏到了再按它读。
+  // 明细改自己的条件：交接期间屏上按改后的条件显示，请求侧照刷新规则回第 1 页，新首屏到了再按它读。
   function leafChange(key, value) {
     if (handingOff) setHandoff((current) => ({ ...current, details: { ...current.details, [key]: value } }));
     setDetailQueries((queries) => ({ ...queries, [key]: handingOff ? freshLeaf(key, value) : value }));
@@ -1124,7 +1120,6 @@ function Workspace({
       if (filter && filter !== next.completion_filter) {
         next.completion_filter = filter;
         next.page = 1;
-        delete next.snapshot_ref;
       }
       return { ...queries, 'completion-batches': next };
     });
@@ -1134,7 +1129,6 @@ function Workspace({
     unlockSidebar();
     setDetailQueries((queries) => {
       const next = { ...queries.process, page: 1, process_candidate_ref: candidate.candidate_ref };
-      delete next.snapshot_ref;
       return { ...queries, process: next };
     });
     chooseTab('process');
@@ -1172,28 +1166,24 @@ function Workspace({
     },
     [],
   );
-  async function executePin(entry) {
+  async function executePin({ batchRef, pinned, batchId, replanAfter }) {
     if (pinRunningRef.current) return;
     pinRunningRef.current = true;
     setPinBusy(true);
     setPinResult(null);
-    const { batchRef, pinned } = entry.payload;
     try {
-      await APSBatchAPI.pin(batchRef, pinned, entry.requestKey);
-      pinKey.settle(null);
+      await APSBatchAPI.pin(batchRef, pinned, T.requestKey('decision-pin'));
       if (!aliveRef.current) return;
-      if (entry.meta.replanAfter) {
+      if (replanAfter) {
         onNavigate('run', {});
       } else {
         bumpPinRevision();
         setPinResult({
-          message:
-            entry.meta.batchId + (pinned ? ' 已钉死，下次排产将保持原安排。' : ' 已解除钉死，下次排产可重新安排。'),
+          message: batchId + (pinned ? ' 已钉死，下次排产将保持原安排。' : ' 已解除钉死，下次排产可重新安排。'),
         });
       }
     } catch (problem) {
-      pinKey.settle(problem);
-      if (aliveRef.current && !pinKey.isUnconfirmed()) {
+      if (aliveRef.current) {
         setPinResult({ error: problem });
         bumpPinRevision();
       }
@@ -1203,48 +1193,22 @@ function Workspace({
     }
   }
   async function pinBatch(row, nextPinned) {
-    if (
-      pinRunningRef.current ||
-      pinBusy ||
-      pinKey.isUnconfirmed() ||
-      adoptionLockedRef.current ||
-      adoptionLocked ||
-      !row
-    )
-      return;
-    const pinned = Boolean(nextPinned);
-    const entry = pinKey.acquire(
-      null,
-      { batchRef: row.batch_ref, pinned },
-      { batchId: row.batch_id, replanAfter: false },
-    );
-    await executePin(entry);
+    if (pinRunningRef.current || pinBusy || adoptionLockedRef.current || adoptionLocked || !row) return;
+    await executePin({
+      batchRef: row.batch_ref,
+      pinned: Boolean(nextPinned),
+      batchId: row.batch_id,
+      replanAfter: false,
+    });
   }
   async function pinAndReplan(row) {
-    if (
-      pinRunningRef.current ||
-      pinBusy ||
-      pinKey.isUnconfirmed() ||
-      adoptionLockedRef.current ||
-      adoptionLocked ||
-      !row
-    )
-      return;
-    const entry = pinKey.acquire(
-      null,
-      { batchRef: row.batch_ref, pinned: true },
-      { batchId: row.batch_id, replanAfter: true },
-    );
-    await executePin(entry);
-  }
-  async function replayPin() {
-    if (pinRunningRef.current || pinBusy || !pinKey.isUnconfirmed()) return;
-    await pinKey.runReplay(executePin, reload);
-  }
-  function abandonPin() {
-    if (pinRunningRef.current || pinBusy) return;
-    pinKey.abandon();
-    bumpPinRevision();
+    if (pinRunningRef.current || pinBusy || adoptionLockedRef.current || adoptionLocked || !row) return;
+    await executePin({
+      batchRef: row.batch_ref,
+      pinned: true,
+      batchId: row.batch_id,
+      replanAfter: true,
+    });
   }
   // 时间窗由用户在页头或资源页签里应用：改了比较范围，解开侧栏锁。
   function changeRange(nextRange) {
@@ -1393,11 +1357,13 @@ function Workspace({
   );
   const loading = lookup.loading || read.loading;
   const refreshDisabled = (!runRef && !canLookup) || loading || pinBusy;
-  // 切换主体会卸载旧面板，仍在页面上的焦点保持原位。
+  // 切换主体或收起比较面板会卸载旧面板，仍在页面上的焦点保持原位，失焦回到真实存在的页签或刷新按钮。
   React.useLayoutEffect(() => {
     const owner = focusOwner.current;
-    if (owner && !owner.isConnected)
-      owner.ownerDocument.getElementById(data ? 'rd-tab-' + primaryTab : 'rd-refresh').focus({ preventScroll: true });
+    if (owner && !owner.isConnected) {
+      const target = owner.ownerDocument.getElementById(data ? 'rd-tab-' + primaryTab : 'rd-refresh');
+      if (target) target.focus({ preventScroll: true });
+    }
   }, [panelIdentity, stale, subjectSwitching]);
   // 键盘在刷新按钮、候选卡片等读取期间暂置 disabled 的控件上触发读取时，浏览器会把焦点暂落回 body；
   // 读取结束且该控件仍留在工作区并恢复可点时，把焦点归还给它。
@@ -1418,8 +1384,8 @@ function Workspace({
       <div className="rc-heading rd-heading scheduling-page-tools">
         <div className="rd-page-heading">
           <h2 className="rd-page-title">{headerTitle}</h2>
-          {(runStatus || (data && data.run.state)) && (
-            <span className="rd-run-state">{WorkbenchTerms.run_status(runStatus || data.run.state)}</span>
+          {(runStatus || (headerData && headerData.run.state)) && (
+            <span className="rd-run-state">{WorkbenchTerms.run_status(runStatus || headerData.run.state)}</span>
           )}
           {runTiming && <span className="rd-run-state">处理用时 {RunPresentation.elapsed(runTiming)}</span>}
         </div>
@@ -1446,18 +1412,17 @@ function Workspace({
           <div className="rc-actions">
             {data && (
               <Export
-                key={read.result ? read.result.meta.snapshot_ref : 'unavailable'}
-                result={read.result}
+                key={readSeq !== null ? readSeq : 'unavailable'}
+                result={liveResult}
                 initialSection="overview"
                 filterQuery={{}}
-                onRefresh={reload}
               />
             )}
             <Button
               icon="refresh-cw"
               id="rd-refresh"
               aria-label="刷新方案对比"
-              disabled={refreshDisabled || pinKey.unconfirmed}
+              disabled={refreshDisabled}
               onClick={reload}
             />
           </div>
@@ -1469,53 +1434,10 @@ function Workspace({
           正在读取本次全部候选及推荐依据。
         </p>
       )}
+      {unfinished && (
+        <p className="rc-notice">排产正在运行，尚未生成最终候选列表。请点击刷新查看进度，排产结束后再查看方案对比。</p>
+      )}
       {!runRef && !initialContext.candidate_ref && <p className="rc-empty">请从排产记录打开需要比较的候选方案。</p>}
-      {pinKey.unconfirmed &&
-        (() => {
-          const pending = pinKey.frozen();
-          const label = pending.meta.replanAfter ? '钉死并重新排产' : pending.payload.pinned ? '钉死' : '解除钉死';
-          return (
-            <div ref={revealPinResult} className="rc-notice" role="status" data-decision-pin-pending>
-              <span>
-                {pinExpired
-                  ? '上次「' +
-                    pending.meta.batchId +
-                    ' ' +
-                    label +
-                    '」已超过 24 小时，不能直接重发，请先刷新页面核对最新结果或放弃本次未确认操作。'
-                  : '上次「' +
-                    pending.meta.batchId +
-                    ' ' +
-                    label +
-                    '」尚未收到结果，请点「重试并核对结果」（不会重复执行）。'}
-              </span>
-              {pinExpired ? (
-                <Button
-                  icon="refresh-cw"
-                  className="btn primary"
-                  data-decision-pin-refresh
-                  disabled={refreshDisabled}
-                  onClick={reload}
-                >
-                  刷新核对最新结果
-                </Button>
-              ) : (
-                <Button
-                  icon="refresh-cw"
-                  className="btn primary"
-                  data-decision-pin-replay
-                  disabled={pinBusy}
-                  onClick={replayPin}
-                >
-                  重试并核对结果
-                </Button>
-              )}
-              <Button icon="x" data-decision-pin-abandon disabled={pinBusy} onClick={abandonPin}>
-                {pinExpired ? '放弃本次未确认操作' : '放弃本次重试'}
-              </Button>
-            </div>
-          );
-        })()}
       {pinResult &&
         (pinResult.error ? (
           <ErrorBox ref={revealPinResult} error={pinResult.error} />
@@ -1579,10 +1501,6 @@ function Workspace({
               </Button>
               <C.ErrorBox error={range.error} />
             </form>
-          )}
-          <Reasons rows={result.warnings} />
-          {!data.catalog_complete && (
-            <p className="rc-notice">排产正在运行，已保存 {data.candidates.length} 个候选。刷新查看新增候选。</p>
           )}
           <PartialReasonBanner
             candidate={selected}
@@ -1805,6 +1723,8 @@ function Workspace({
                           query={leafQuery(panel)}
                           onQuery={(value) => leafChange(panel, value)}
                           onDrill={drill}
+                          locateOperationRef={panel === 'preparation' ? locatePreparationRef : null}
+                          onClearLocateOperation={panel === 'preparation' ? clearLocatePreparation : undefined}
                           enabled={tab === panel}
                         />
                       ) : (
@@ -1927,10 +1847,10 @@ function Workspace({
                   <dd>{windowTitle}</dd>
                 </div>
               )}
-              {read.result && (
+              {liveResult && (
                 <div>
                   <dt>本次刷新时间</dt>
-                  <dd>{WorkbenchFormat.dateTime(read.result.meta.as_of, { seconds: true })}</dd>
+                  <dd>{WorkbenchFormat.dateTime(liveResult.meta.as_of, { seconds: true })}</dd>
                 </div>
               )}
             </dl>

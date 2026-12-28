@@ -1,5 +1,5 @@
 import FieldContract from './FieldContract.js';
-import { Button, CommandAction, ErrorBox, Issues, Modal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Issues, Modal } from './ResourceControls.jsx';
 import React from './shared/runtime/react.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 
@@ -13,12 +13,7 @@ function Conflicts({ rows = [] }) {
       <ul>
         {rows.map((item, index) => (
           <li key={index} data-field-conflict={item.operation_ref}>
-            <strong>
-              {[item.batch_id, item.operation_label, item.piece_id ? '分件 ' + item.piece_id : '']
-                .filter(Boolean)
-                .join(' · ')}
-            </strong>
-            ：{item.message}
+            <strong>{[item.batch_id, item.operation_label].filter(Boolean).join(' · ')}</strong>：{item.message}
             {item.plan && (
               <div>
                 正式计划第 {item.plan.version} 版安排：{C.date(item.plan.start)} 至 {C.date(item.plan.end)}
@@ -42,7 +37,7 @@ function Conflicts({ rows = [] }) {
     </section>
   ) : null;
 }
-// 一笔现场命令的在途与失败反馈（纯提示）：错误与冲突明细。未决重放由各入口操作区的 CommandAction 独占。
+// 一笔现场命令的在途与失败反馈（纯提示）：错误与冲突明细。
 // 确收后由宿主收口（内嵌报工、撤销由 FieldWorkspace 收起编辑器并重读，文件导入由 FieldFiles 的写后读结算关窗）。
 const Feedback = React.forwardRef(function Feedback({ command, excludePaths = [] }, ref) {
   return (
@@ -53,6 +48,6 @@ const Feedback = React.forwardRef(function Feedback({ command, excludePaths = []
     </div>
   );
 });
-const FieldControls = { Button, CommandAction, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
-export { FieldControls, Button, CommandAction, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
+const FieldControls = { Button, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
+export { FieldControls, Button, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
 export default FieldControls;

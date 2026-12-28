@@ -4,7 +4,6 @@ import { failure, ref48 } from './shared/contract/kit.js';
 
 function initial(value = {}) {
   const scope = { ...(value.scope || {}) };
-  delete scope.snapshot_ref;
   return {
     ...scope,
     ...(value.plan_ref ? { plan_ref: value.plan_ref } : {}),
@@ -33,17 +32,14 @@ const FieldAPI = {
   previewVoid(ref, input, signal) {
     return api.preview(target('reports', ref) + '/void-preview', { input }, signal);
   },
-  // 导入预检只收文件：按文件里的工序永久编号核对当前正式计划，不看页面筛选、所看版本和页面读票。
+  // 导入预检只收文件：按文件里的工序永久编号核对当前正式计划，不看页面筛选与所看版本。
   previewFile(file, signal) {
     const body = new FormData();
     body.set('file', file);
     return api.preview('execution/files/preview', body, signal);
   },
-  download(mode, scope, snapshot, signal, newRowsPerOperation) {
-    const body =
-      mode === 'template'
-        ? { ...scope, snapshot_ref: snapshot, new_rows_per_operation: newRowsPerOperation }
-        : { ...scope, snapshot_ref: snapshot };
+  download(mode, scope, signal, newRowsPerOperation) {
+    const body = mode === 'template' ? { ...scope, new_rows_per_operation: newRowsPerOperation } : { ...scope };
     return api.download('execution/files/' + mode, {}, signal, {
       types: [APSWorkbenchTransport.types.xlsx],
       body,

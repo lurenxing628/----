@@ -22,18 +22,17 @@ function hoursSummary(summary) {
   return { text: '暂无有效工时', note: null };
 }
 
-function FieldFilters({ scope, onChange, disabled, summary }) {
-  const [draft, setDraft] = React.useState(scope);
+function FieldFilters({ scope, draft, onDraftChange, onSubmit, onClear, onStateChange, disabled, summary }) {
   const counts = summary && summary.state_counts;
   const hours = summary && hoursSummary(summary);
-  React.useEffect(() => setDraft(scope), [scope]);
+  const inputValue = (key) => (Object.hasOwn(draft, key) ? draft[key] : scope[key] || '');
   return (
-    <>
+    <React.Fragment>
       <form
         className="field-filters"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!disabled) onChange(draft);
+          if (!disabled) onSubmit();
         }}
       >
         <label>
@@ -41,9 +40,9 @@ function FieldFilters({ scope, onChange, disabled, summary }) {
           <input
             type="search"
             aria-label="搜索批次或工序"
-            value={draft.query || ''}
+            value={inputValue('query')}
             disabled={disabled}
-            onChange={(event) => setDraft({ ...draft, query: event.target.value })}
+            onChange={(event) => onDraftChange('query', event.target.value)}
           />
         </label>
         <label>
@@ -51,9 +50,9 @@ function FieldFilters({ scope, onChange, disabled, summary }) {
           <input
             type="date"
             aria-label="计划完工起日"
-            value={draft.plan_finish_date_from || ''}
+            value={inputValue('plan_finish_date_from')}
             disabled={disabled}
-            onChange={(event) => setDraft({ ...draft, plan_finish_date_from: event.target.value })}
+            onChange={(event) => onDraftChange('plan_finish_date_from', event.target.value)}
           />
         </label>
         <label>
@@ -61,18 +60,13 @@ function FieldFilters({ scope, onChange, disabled, summary }) {
           <input
             type="date"
             aria-label="计划完工止日"
-            value={draft.plan_finish_date_to || ''}
+            value={inputValue('plan_finish_date_to')}
             disabled={disabled}
-            onChange={(event) => setDraft({ ...draft, plan_finish_date_to: event.target.value })}
+            onChange={(event) => onDraftChange('plan_finish_date_to', event.target.value)}
           />
         </label>
         <Button type="submit" icon="search" aria-label="查询现场记录" disabled={disabled} />
-        <Button
-          icon="x"
-          aria-label="清除现场筛选"
-          disabled={disabled}
-          onClick={() => onChange({ plan_ref: scope.plan_ref })}
-        />
+        <Button icon="x" aria-label="清除现场筛选" disabled={disabled} onClick={() => onClear()} />
         <div className="field-states" role="group" aria-label="报工状态">
           {[['all', '全部'], ...Object.entries(FieldContract.states)].map(([state, label]) => (
             <button
@@ -81,7 +75,7 @@ function FieldFilters({ scope, onChange, disabled, summary }) {
               aria-label={label}
               disabled={disabled}
               aria-pressed={(scope.state || 'all') === state}
-              onClick={() => onChange({ ...scope, state })}
+              onClick={() => onStateChange(state)}
             >
               {label}
               {counts && (
@@ -113,7 +107,7 @@ function FieldFilters({ scope, onChange, disabled, summary }) {
           </span>
         </div>
       )}
-    </>
+    </React.Fragment>
   );
 }
 export { FieldFilters };

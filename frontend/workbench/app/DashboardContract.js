@@ -1,10 +1,8 @@
 import T from './shared/network/transport.js';
-import { object, nonempty, ref48, equal, failure, checker, commandReceipt } from './shared/contract/kit.js';
+import { object, ref48, equal, failure, checker, commandReceipt } from './shared/contract/kit.js';
 
 const BASE = '/api/workbench/v1/dashboard';
 const READ_TIMEOUT_MS = 60000;
-// 同一页面的列表读取共用一条读取通道：新的筛选会让后端放弃这条通道上还没读完的旧请求。
-const LANE = 'dashboard-list:' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
 const categories = {
   all: '全部风险',
   delivery: '交期风险',
@@ -64,7 +62,7 @@ function scope(value) {
   check(
     object(value) &&
       Object.keys(q).every((k) =>
-        ['category', 'status', 'query', 'sort', 'direction', 'page', 'size', 'source', 'snapshot_ref'].includes(k),
+        ['category', 'status', 'query', 'sort', 'direction', 'page', 'size', 'source'].includes(k),
       ) &&
       Object.prototype.hasOwnProperty.call(categories, q.category) &&
       ['all', 'open', ...Object.keys(statuses)].includes(q.status) &&
@@ -79,8 +77,7 @@ function scope(value) {
       count(q.size) &&
       q.size >= 1 &&
       q.size <= 100 &&
-      q.source === 'production' &&
-      (q.snapshot_ref === undefined || nonempty(q.snapshot_ref)),
+      q.source === 'production',
     '值班台筛选条件无效，请重新选择。',
   );
   q.query = q.query.trim();
@@ -96,11 +93,11 @@ async function wait(load) {
   }
 }
 
-function read(path, query, signal, lane) {
-  return wait(() => T.read(path, query, { signal, timeout: READ_TIMEOUT_MS, lane }));
+function read(path, query, signal) {
+  return wait(() => T.read(path, query, { signal, timeout: READ_TIMEOUT_MS }));
 }
 
-async function list(q, signal, checkItemRef = null, lane = LANE, checkBatchRef = null) {
+async function list(q, signal, checkItemRef = null, checkBatchRef = null) {
   if (checkItemRef !== null) check(isDashboardItemRef(checkItemRef));
   if (checkBatchRef !== null) check(ref48(checkBatchRef));
   const args = {
@@ -108,7 +105,7 @@ async function list(q, signal, checkItemRef = null, lane = LANE, checkBatchRef =
     ...(checkItemRef !== null ? { check_item_ref: checkItemRef } : {}),
     ...(checkBatchRef !== null ? { check_batch_ref: checkBatchRef } : {}),
   };
-  const value = await read(BASE, args, signal, lane);
+  const value = await read(BASE, args, signal);
   if (value.data.analysis_error !== null) {
     value.data.analysis_error = failure(value.data.analysis_error);
   }
@@ -121,13 +118,12 @@ async function detail(selected, q, historyPage, signal) {
   return read(BASE + '/items/' + selected + (historyPage === undefined ? '' : '/history'), args, signal);
 }
 
-async function command(intent, token) {
+async function command(intent) {
   return commandReceipt(
     await T.command(
       BASE + '/items/' + intent.item_ref + '/' + intent.action,
       {
         request_key: intent.request_key,
-        write_token: token,
         input: intent.input,
       },
       { timeout: 30000 },

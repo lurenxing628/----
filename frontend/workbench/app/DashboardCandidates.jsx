@@ -13,7 +13,7 @@ import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 const rangeDraft = (value) =>
   value.range_start === undefined ? { start: '', end: '' } : { start: value.range_start, end: value.range_end };
 
-// 后续页钉在第一页的数据版本上；数据版本绑定这次排产和它的状态，排产结束后候选清单不再变，各页拼起来就是完整目录。
+// 排产结束后候选清单不再变，各页拼起来就是完整目录。
 async function allCandidates(runRef, signal) {
   const first = await A.catalog(runRef, { size: 50 }, signal);
   let rows = first.data.candidates,
@@ -21,7 +21,7 @@ async function allCandidates(runRef, signal) {
     next = first;
   while (next.data.page.has_more) {
     if (rows === first.data.candidates) rows = rows.slice();
-    next = await A.catalog(runRef, { page: ++page, size: 50, snapshot_ref: first.meta.snapshot_ref }, signal);
+    next = await A.catalog(runRef, { page: ++page, size: 50 }, signal);
     rows.push(...next.data.candidates);
   }
   return rows;

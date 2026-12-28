@@ -1,5 +1,5 @@
 import { Reasons } from './PreflightControls.jsx';
-import { Button, CommandAction, Modal, Pager, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, Modal, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import RunGenerationContract from './RunGenerationContract.js';
 import A from './RunJobAPI.js';
 import RunPresentation from './RunPresentation.js';
@@ -186,7 +186,7 @@ function BusinessScope({ value }) {
   );
 }
 // 搜索深度只有三档：选中即按新档位重新检查；选回已核对的档位时撤下在途的重新检查，保留原核对结果可直接提交。
-function DepthTier({ value, disabled, hasPreview, unconfirmed, onChange, onCancelRecheck }) {
+function DepthTier({ value, disabled, hasPreview, onChange, onCancelRecheck }) {
   const [shown, setShown] = React.useState(value),
     intentSeq = React.useRef(0),
     mounted = React.useRef(true);
@@ -203,7 +203,7 @@ function DepthTier({ value, disabled, hasPreview, unconfirmed, onChange, onCance
   async function choose(next) {
     const seq = ++intentSeq.current;
     setShown(next);
-    if ((hasPreview || unconfirmed) && next === value) {
+    if (hasPreview && next === value) {
       onCancelRecheck();
       return;
     }
@@ -241,10 +241,8 @@ function Confirmation({
   guardOwner,
   busy,
   submitting,
-  unconfirmed,
   error,
   onConfirm,
-  onReplay,
   onClose,
   onRetry,
 }) {
@@ -269,22 +267,14 @@ function Confirmation({
           <Button onClick={() => onClose()} disabled={submitting}>
             取消
           </Button>
-          {(!preview || unconfirmed) && !busy && (
+          {!preview && !busy && (
             <Button icon="refresh-cw" onClick={onRetry}>
               重新核对
             </Button>
           )}
-          <CommandAction pending={unconfirmed} busy={submitting} locked={busy} onReplay={onReplay}>
-            <Button
-              icon="play"
-              className="btn primary"
-              busy={submitting}
-              disabled={busy || !preview}
-              onClick={onConfirm}
-            >
-              确认开始排产
-            </Button>
-          </CommandAction>
+          <Button icon="play" className="btn primary" busy={submitting} disabled={busy || !preview} onClick={onConfirm}>
+            确认开始排产
+          </Button>
         </>
       }
     >
@@ -292,9 +282,8 @@ function Confirmation({
         <Scope preview={preflight} effective={effective} operationCount={operationCount} />
         <DepthTier
           value={preflight.run_options.search_depth_tier}
-          hasPreview={Boolean(preview) && !unconfirmed}
-          unconfirmed={unconfirmed}
-          disabled={submitting || (unconfirmed && busy)}
+          hasPreview={Boolean(preview)}
+          disabled={submitting}
           onChange={onTierChange}
           onCancelRecheck={onCancelRecheck}
         />

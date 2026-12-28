@@ -28,7 +28,7 @@ function amount(value, sideState, item) {
     : WorkbenchFormat.number(value, { digits: item.precision, trim: true }) + (item.unit ? ' ' + item.unit : '');
 }
 // onSupport 为空：推荐说明是过渡展示值，依据链接保留位置但不可点。打开工种切换明细的依据（整页或某台设备）都写“查看切换”，
-// 某台设备只在当前基准一侧切换（detail_query.event_side）时同样标明基准。
+// 普通与紧凑展示统一认后端下传的 target.side：来自当前对比基准一侧时标明基准。
 function Support({ targets, onSupport, compact = false }) {
   return targets.length ? (
     <span className="rd-supports">
@@ -42,10 +42,8 @@ function Support({ targets, onSupport, compact = false }) {
             : drill.detail_query.resource_kind === 'machine'
               ? '查看设备'
               : '查看人员';
-        const label =
-          (target.side === 'reference' || (changeovers && drill.detail_query.event_side === 'reference')
-            ? '对比基准 · '
-            : '') + action;
+        const isReference = target.side === 'reference';
+        const label = (isReference ? '对比基准 · ' : '') + action;
         return (
           <Button
             key={index}
@@ -56,7 +54,7 @@ function Support({ targets, onSupport, compact = false }) {
             disabled={!onSupport}
             onClick={() => onSupport(target)}
           >
-            {compact && target.side === 'reference' ? '查看对比基准' : compact ? action : label}
+            {compact && isReference ? '查看对比基准' : compact ? action : label}
           </Button>
         );
       })}
@@ -358,6 +356,7 @@ function CompletionEvidence({ scope, data, candidateRef, onSupport }) {
               kind: 'preparation',
               label: '查看未安排工序',
               ref: null,
+              side: 'selected',
               candidate_ref: candidateRef,
               drill: scope.drill,
             },

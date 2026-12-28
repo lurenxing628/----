@@ -1,11 +1,11 @@
 import T from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { object, token32, isDate, checker } from './shared/contract/kit.js';
+import { object, isDate, checker } from './shared/contract/kit.js';
 
 const states = Object.keys(WorkbenchTerms.run_statuses);
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const check = checker('读到的排产记录数据不完整，请刷新重试。', { code: 'invalid_response' });
-const queryKeys = ['page', 'size', 'state', 'accepted_from', 'accepted_to', 'sort', 'order', 'snapshot_ref'];
+const queryKeys = ['page', 'size', 'state', 'accepted_from', 'accepted_to', 'sort', 'order'];
 function scope(query = {}) {
   check(
     object(query) && Object.keys(query).every((k) => queryKeys.includes(k)),
@@ -21,8 +21,7 @@ function scope(query = {}) {
       q.size <= 50 &&
       ['all', ...states].includes(q.state) &&
       ['accepted_at', 'started_at', 'finished_at'].includes(q.sort) &&
-      ['asc', 'desc'].includes(q.order) &&
-      (q.snapshot_ref === undefined || token32(q.snapshot_ref)),
+      ['asc', 'desc'].includes(q.order),
     '筛选、排序或翻页条件无效，请重新设置后查询。',
   );
   if (q.accepted_from !== undefined || q.accepted_to !== undefined)
@@ -35,9 +34,8 @@ function scope(query = {}) {
   });
   return q;
 }
-// 入参是已校验的查询状态（scope() 的产物或由它派生）；返回链接只去掉快照钉，不改动调用方的状态对象。
-function returnContext({ snapshot_ref, ...query }) {
-  return query;
+function returnContext(query) {
+  return { ...query };
 }
 function catalog(query, signal) {
   return T.read('/api/workbench/v1/scheduling/runs', query, { signal, timeout: 60000 });

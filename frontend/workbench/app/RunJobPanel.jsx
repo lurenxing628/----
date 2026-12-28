@@ -2,8 +2,9 @@ import { Reasons } from './PreflightControls.jsx';
 import { useFormErrorReveal } from './ResourceControls.jsx';
 import A from './RunJobAPI.js';
 import U from './RunJobControls.jsx';
+import T from './shared/network/transport.js';
 import React from './shared/runtime/react.js';
-import { commandFailure, NO_FAILURE, useIntentKey, useRefreshLock } from './shared/session/command-session.js';
+import { commandFailure, NO_FAILURE, useRefreshLock } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
@@ -13,7 +14,6 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState(NO_FAILURE);
   const [acceptedRun, setAcceptedRun] = React.useState(null);
-  const runKey = useIntentKey('run');
   const alive = React.useRef(false),
     locked = React.useRef(false),
     tierSeq = React.useRef(0);
@@ -26,33 +26,25 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const hasBlockers = Boolean(preflight && preflight.blockers.length > 0);
   const acceptedRunRef = acceptedRun && acceptedRun.inputRef === inputRef ? acceptedRun.runRef : null;
   activeInput.current = inputRef;
-  const unconfirmed = runKey.unconfirmed;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
-    dirty: Boolean(confirmationData) && (submitting || unconfirmed),
-    message: submitting ? '正在提交排产，离开前请等待结果返回。' : '上次排产提交结果尚未确认，离开前请先核对排产记录。',
+    dirty: Boolean(confirmationData) && submitting,
+    message: '正在提交排产，离开前请等待结果返回。',
   });
-  // 结束上一笔已确定的提交失败；结果未知（未决）时不清，原键与它的错误留给重放。
   const clearRejection = React.useCallback(() => {
-    if (!runKey.isUnconfirmed()) setFailure(NO_FAILURE);
-  }, [runKey.isUnconfirmed]);
-  // 排产预检经发布门：确认被明确拒绝（rejection）时按票撤下被拒的那份预检；重检（含改搜索深度时先做的排产检查）被服务端明确否决
-  // 或判旧也撤下，结果未知的失败保留；新预检发布即结束上一笔提交失败（clearRejection）。本次读取错误优先于上一笔提交错误显示。
+    setFailure(NO_FAILURE);
+  }, []);
   const runSession = React.useMemo(
     () => ({
-      isUnconfirmed: runKey.isUnconfirmed,
-      frozen: runKey.frozen,
-      abandon: runKey.abandon,
       runRefresh: refreshLock.runRefresh,
       rejection: failure.rejection,
       clearRejection,
     }),
-    [runKey.isUnconfirmed, runKey.frozen, runKey.abandon, refreshLock.runRefresh, failure.rejection, clearRejection],
+    [refreshLock.runRefresh, failure.rejection, clearRejection],
   );
   const previewSession = usePublishedPreview({
     intent: runSession,
-    guardOwner,
     getSubject: () => confirmationSession.current,
-    tokenOf: (value) => value.write_context.write_token,
+    previewRefOf: (value) => value.input_ref,
   });
   const preview = previewSession.value;
   const error = previewSession.error || failure.error;
@@ -68,7 +60,6 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   function clearConfirmation() {
     tierSeq.current++;
     confirmationSession.current = null;
-    runKey.clear();
     previewSession.clear();
     setConfirmationData(null);
     setFailure(NO_FAILURE);
@@ -80,7 +71,6 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
     )
       return;
-    runKey.abandon();
     clearConfirmation();
   }
   React.useEffect(() => {
@@ -95,7 +85,6 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     setAcceptedRun((prev) => (prev && prev.inputRef === inputRef ? prev : null));
   }, [inputRef]);
   React.useEffect(() => {
-    if (runKey.isUnconfirmed()) return;
     // A search depth check continues the same confirmation even while the parent clears its old result.
     // Its owner also prevents a closed confirmation from reopening when a check has already finished.
     if (preflightOwner) {
@@ -107,7 +96,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   }, [inputRef, preflightOwner]);
 
   function applyPreviewValue(value, data) {
-    setConfirmationData(value.write_context.capabilities['scheduling.run'] ? data : null);
+    setConfirmationData(value.capabilities['scheduling.run'] ? data : null);
   }
   async function inspect() {
     if (
@@ -117,8 +106,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       !inputRef ||
       hasBlockers ||
       acceptedRunRef ||
-      inputUsed ||
-      runKey.isUnconfirmed()
+      inputUsed
     )
       return;
     const owner = { preflight, rechecking: false };
@@ -169,33 +157,8 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     if (outcome.status === 'failed' || outcome.status === 'cancelled') return false;
     return null;
   }
-  async function dispatchRun(entry) {
-    locked.current = true;
-    setSubmitting(true);
-    setFailure(NO_FAILURE);
-    previewSession.clearError();
-    try {
-      const receipt = await A.accept(entry.payload, entry.writeToken, entry.requestKey);
-      runKey.settle(null);
-      confirmationSession.current = null;
-      previewSession.clear();
-      if (alive.current) {
-        setSubmitting(false);
-        setConfirmationData(null);
-        setAcceptedRun({ inputRef: entry.payload, runRef: receipt.run_ref });
-        WorkbenchGuards.clearOwner(guardOwner);
-        onNavigate('run', { run_ref: receipt.run_ref });
-      }
-    } catch (e) {
-      runKey.settle(e);
-      if (alive.current) setFailure(commandFailure(e, entry.writeToken, e.confirmedUncommitted));
-    } finally {
-      locked.current = false;
-      if (alive.current) setSubmitting(false);
-    }
-  }
   async function submit() {
-    if (locked.current || refreshLock.isRefreshing() || runKey.isUnconfirmed()) return;
+    if (locked.current || refreshLock.isRefreshing()) return;
     if (
       previewSession.loading ||
       !confirmationSession.current ||
@@ -203,30 +166,46 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       !preview ||
       previewSession.valueRef.current !== preview ||
       preview.input_ref !== activeInput.current ||
-      preview.write_context.capabilities['scheduling.run'] !== true
+      preview.capabilities['scheduling.run'] !== true
     )
       return;
-    const entry = runKey.acquire(preview.write_context.write_token, preview.input_ref);
-    return dispatchRun(entry);
-  }
-  async function replay() {
-    if (locked.current || refreshLock.isRefreshing() || !runKey.isUnconfirmed()) return;
-    return runKey.runReplay(dispatchRun, (e, entry) => {
-      previewSession.clearError();
-      if (alive.current) setFailure(commandFailure(e, entry.writeToken, false));
-    });
+    const targetInputRef = preview.input_ref;
+    const requestKey = T.requestKey('run');
+    locked.current = true;
+    setSubmitting(true);
+    setFailure(NO_FAILURE);
+    previewSession.clearError();
+    let receipt;
+    try {
+      receipt = await A.accept(targetInputRef, requestKey);
+    } catch (e) {
+      locked.current = false;
+      if (alive.current) {
+        setSubmitting(false);
+        setFailure(commandFailure(e, targetInputRef, e.confirmedUncommitted));
+      }
+      return;
+    }
+    locked.current = false;
+    confirmationSession.current = null;
+    previewSession.clear();
+    if (alive.current) {
+      setSubmitting(false);
+      setConfirmationData(null);
+      setAcceptedRun({ inputRef: targetInputRef, runRef: receipt.run_ref });
+      WorkbenchGuards.clearOwner(guardOwner);
+      onNavigate('run', { run_ref: receipt.run_ref });
+    }
   }
 
   const effectiveRefs = preflight && preflight.effective_batch_refs;
   const matchedPreview = preview && preview.input_ref === inputRef ? preview : null;
   const previewReasons = React.useMemo(
-    () => (matchedPreview ? matchedPreview.write_context.blocked_reasons.concat(matchedPreview.warnings) : []),
+    () => (matchedPreview ? matchedPreview.blocked_reasons.concat(matchedPreview.warnings) : []),
     [matchedPreview],
   );
   const unavailable =
-    matchedPreview && !matchedPreview.write_context.capabilities['scheduling.run']
-      ? matchedPreview.write_context.blocked_reasons[0].message
-      : '';
+    matchedPreview && !matchedPreview.capabilities['scheduling.run'] ? matchedPreview.blocked_reasons[0].message : '';
   const effective = matchedPreview ? preflight.effective_config : null;
   const reason = !inputRef
     ? '请先完成排产检查。'
@@ -298,10 +277,8 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
           guardOwner={guardOwner}
           busy={effectiveBusy}
           submitting={submitting}
-          unconfirmed={unconfirmed}
           error={error}
           onConfirm={submit}
-          onReplay={replay}
           onClose={closeConfirmation}
           onRetry={() => recheckTier(confirmationData.run_options.search_depth_tier, false)}
         />

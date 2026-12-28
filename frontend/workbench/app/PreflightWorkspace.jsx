@@ -3,11 +3,10 @@ import PreflightAPI from './PreflightAPI.js';
 import PreflightBatchPicker from './PreflightBatchPicker.jsx';
 import C from './PreflightContract.js';
 import { Button, ErrorBox, HoldSummary, Metrics, Reasons, Rules } from './PreflightControls.jsx';
-import { CommandAction, FieldCell, Pager, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import { FieldCell, Pager, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
 import RunPresentation from './RunPresentation.js';
 import { equal } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
-import { useIntentKey } from './shared/session/command-session.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
@@ -131,7 +130,6 @@ function Details({ data }) {
                   <td>{row.batch_id}</td>
                   <td>
                     {row.sequence} · {row.label}
-                    {row.piece_id ? ' · ' + row.piece_id : ''}
                   </td>
                   <td>{C.taskStatusLabel(row)}</td>
                   <td>
@@ -272,14 +270,13 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
   const alive = React.useRef(true),
     changeSeq = React.useRef(0),
     savingPrefRef = React.useRef(false);
-  const prefKey = useIntentKey('preferences'),
-    splitGuardOwner = React.useId();
+  const splitGuardOwner = React.useId();
   const workspaceRef = React.useRef(null),
     errorFeedbackRef = React.useRef(null);
   const localReveal = useRevealSignal();
-  const prefGuardOwner = WorkbenchGuards.useDirtyGuard({
-    dirty: savingPref || prefKey.unconfirmed,
-    message: '排产偏好保存结果尚未确认，离开前请先核对。',
+  WorkbenchGuards.useDirtyGuard({
+    dirty: savingPref,
+    message: '排产偏好正在保存中，离开前请稍候。',
   });
   const rememberCodes = React.useCallback((entries) => {
     for (const [ref, code] of entries) knownCodes.current.set(ref, code);
@@ -350,7 +347,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     setSplitChild(split.child_ref);
   }
   async function change(patch) {
-    if (savingPrefRef.current || busy || prefKey.unconfirmed) return;
+    if (savingPrefRef.current || busy) return;
     const affectsSplit =
       splitExpanded && ('start_date' in patch || 'batch_refs' in patch || patch.ready_check === false);
     const transitionId = ++changeSeq.current;
@@ -414,14 +411,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
       if (active.current) active.current.abort();
     };
   }, []);
-  async function abandonPref() {
-    if (busy || splitBusy || !prefKey.unconfirmed) return;
-    if (!(await WorkbenchGuards.confirmLeave({ owner: prefGuardOwner }))) return;
-    if (!alive.current || savingPrefRef.current) return;
-    prefKey.abandon();
-    setError(null);
-  }
-  // 先记住长期偏好再检查：save 交出服务端确认的偏好接上这次意图的当次搜索深度（PreflightAPI 三条保存路径同一形状），
+  // 先记住长期偏好再检查：save 交出服务端确认的偏好接上当次搜索深度，
   // 草稿与它不同（在用计划批次被扣掉）就按它改写，再用它检查。
   async function saveThenCheck(save) {
     invalidate();
@@ -434,9 +424,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     let savedInput = null;
     try {
       savedInput = await save(controller.signal);
-      prefKey.settle(null);
     } catch (problem) {
-      prefKey.settle(problem);
       if (serial.current === id) {
         setError(problem);
         if (problem === admitted.error) localReveal.trigger(problem);
@@ -460,19 +448,15 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     }
     if (serial.current === id) setBusy(false);
   }
-  async function replayPref() {
-    if (busy || splitBusy || !prefKey.unconfirmed) return;
-    await saveThenCheck(() => PreflightAPI.replayPreferences(prefKey));
-  }
   function currentInput() {
     const state = valueRef.current !== value ? C.admitDraft(valueRef.current) : admitted;
     if (state.error) throw state.error;
     return state.input;
   }
   async function runCheck(inputOverride) {
-    if (busy || splitBusy || initial.error || prefKey.isUnconfirmed()) return;
+    if (busy || splitBusy || initial.error) return;
     await saveThenCheck((signal) =>
-      PreflightAPI.savePreferences(inputOverride !== undefined ? inputOverride : currentInput(), signal, prefKey),
+      PreflightAPI.savePreferences(inputOverride !== undefined ? inputOverride : currentInput(), signal),
     );
   }
   function check() {
@@ -492,8 +476,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     await runCheck(nextState.input);
   }
   async function recomputeChassis() {
-    if (savingPrefRef.current || busy || splitBusy || initial.error || !chassisRefs.length || prefKey.unconfirmed)
-      return;
+    if (savingPrefRef.current || busy || splitBusy || initial.error || !chassisRefs.length) return;
     const transitionId = ++changeSeq.current;
     if (splitExpanded) {
       const leave = await WorkbenchGuards.confirmLeave({ owner: splitGuardOwner });
@@ -591,7 +574,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
   const noChassisReason = chassisRefs.length === 0 ? '当前没有在用正式计划批次，无法仅重算在用计划。' : '';
   const gapTasks = React.useMemo(() => (data ? data.tasks.filter(C.isDataGapTask) : []), [data]);
   const unread = defaultWindow === null;
-  const externalDisabled = unread || !!initial.error || busy || prefKey.unconfirmed;
+  const externalDisabled = unread || !!initial.error || busy;
   const inputDisabled = externalDisabled || splitBusy;
   useFormErrorReveal({
     error: error === admitted.error ? localReveal.signal : error,
@@ -814,21 +797,15 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
             <div className="pf-heading">
               <h3 id="pf-check-title">排产检查</h3>
               <div className="pf-tools">
-                <CommandAction pending={prefKey.unconfirmed} busy={busy} locked={splitBusy} onReplay={replayPref}>
-                  <Button
-                    icon="list-checks"
-                    className={currentStep === 2 ? 'btn primary' : 'btn'}
-                    disabled={unread || !!initial.error || splitBusy || busy}
-                    onClick={check}
-                  >
-                    {data ? '重新检查' : '开始排产检查'}
-                  </Button>
-                </CommandAction>
-                {prefKey.unconfirmed && !busy && (
-                  <Button icon="x" disabled={splitBusy} onClick={abandonPref}>
-                    放弃上次未确认保存并修改参数
-                  </Button>
-                )}
+                <Button
+                  icon="list-checks"
+                  className={currentStep === 2 ? 'btn primary' : 'btn'}
+                  busy={busy}
+                  disabled={unread || !!initial.error || splitBusy || busy}
+                  onClick={check}
+                >
+                  {data ? '重新检查' : '开始排产检查'}
+                </Button>
               </div>
             </div>
             {renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner })}
@@ -875,8 +852,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
             {data && (
               <>
                 <p className="pf-muted" role="status">
-                  检查时间：{WorkbenchFormat.dateTime(result.response.meta.as_of)} · 结果有效至{' '}
-                  {WorkbenchFormat.dateTime(data.input_expires_at)}
+                  检查时间：{WorkbenchFormat.dateTime(result.response.meta.as_of)}
                 </p>
                 <CapacityOverview
                   overview={data.capacity_overview}

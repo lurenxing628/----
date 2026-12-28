@@ -1,4 +1,4 @@
-import { checker, localTime, object, ref48, token32 } from './shared/contract/kit.js';
+import { checker, localSecond, localTime, object, ref48 } from './shared/contract/kit.js';
 import T from './shared/network/transport.js';
 
 const BASE = '/api/workbench/v1/scheduling';
@@ -8,7 +8,7 @@ function exactKeys(v, allowed) {
   return object(v) && Object.keys(v).every((k) => allowed.includes(k));
 }
 function catalogScope(query) {
-  check(exactKeys(query, ['page', 'size', 'status', 'sort', 'order', 'snapshot_ref']));
+  check(exactKeys(query, ['page', 'size', 'status', 'sort', 'order']));
   const q = { page: 1, size: 20, status: 'all', sort: 'sequence', order: 'asc', ...query };
   check(
     Number.isInteger(q.page) &&
@@ -19,10 +19,8 @@ function catalogScope(query) {
       q.size <= 50 &&
       ['all', 'completed', 'partial'].includes(q.status) &&
       ['sequence', 'label', 'task_count'].includes(q.sort) &&
-      ['asc', 'desc'].includes(q.order) &&
-      (q.snapshot_ref === undefined || token32(q.snapshot_ref)),
+      ['asc', 'desc'].includes(q.order),
   );
-  if (q.snapshot_ref === undefined) delete q.snapshot_ref;
   return q;
 }
 // 时间只认后端 isoformat 的规范形状，同一规范下直接比字符串就是比时刻。
@@ -34,13 +32,12 @@ function checkRange(query) {
 }
 function workspaceScope(candidateRef, query) {
   check(ref48(candidateRef), '请选择有效的候选方案。');
-  check(exactKeys(query, ['range_start', 'range_end', 'batch_ref', 'sort', 'order', 'snapshot_ref']));
+  check(exactKeys(query, ['range_start', 'range_end', 'batch_ref', 'sort', 'order']));
   const q = { sort: 'sequence', order: 'asc', ...query };
   check(
     ['sequence', 'start', 'end'].includes(q.sort) &&
       ['asc', 'desc'].includes(q.order) &&
-      (q.batch_ref === undefined || ref48(q.batch_ref)) &&
-      (q.snapshot_ref === undefined || token32(q.snapshot_ref)),
+      (q.batch_ref === undefined || ref48(q.batch_ref)),
   );
   if (q.range_start !== undefined || q.range_end !== undefined) checkRange(q);
   return q;
@@ -66,7 +63,7 @@ function download(value, result) {
   const d = result.data;
   check(
     value.candidate_ref === d.candidate.candidate_ref &&
-      value.snapshot_ref === result.meta.snapshot_ref &&
+      value.as_of === result.meta.as_of &&
       value.task_count === d.task_count &&
       value.row_count === expectedRowCount(d, value.format),
     '下载结果与当前完整范围不一致，没有保存文件。',
@@ -100,12 +97,12 @@ async function workspace(candidateRef, query, signal) {
   return read('/candidates/' + candidateRef + '/workspace', q, signal);
 }
 // 传输层已校验附件、文件名与后缀、格式、魔数与非空；这里只取文件与本领域的四个响应头，与当前读取范围的核对在 download() 里做。
-async function exportFile(candidateRef, query, snapshotRef, fmt, signal) {
-  check(token32(snapshotRef) && ['csv', 'xlsx'].includes(fmt));
-  const q = workspaceScope(candidateRef, { ...query, snapshot_ref: snapshotRef });
+async function exportFile(candidateRef, query, asOf, fmt, signal) {
+  check(localSecond(asOf) && ['csv', 'xlsx'].includes(fmt));
+  const q = workspaceScope(candidateRef, query);
   const file = await T.download(
     BASE + '/candidates/' + candidateRef + '/export',
-    { ...q, format: fmt },
+    { ...q, as_of: asOf, format: fmt },
     { signal, timeout: 60000, types: [T.types[fmt]] },
   );
   const headerCount = (key) => {
@@ -118,7 +115,7 @@ async function exportFile(candidateRef, query, snapshotRef, fmt, signal) {
     filename: file.filename,
     format: fmt,
     candidate_ref: file.header('X-Workbench-Candidate-Ref'),
-    snapshot_ref: file.header('X-Workbench-Snapshot-Ref'),
+    as_of: file.header('X-Workbench-As-Of'),
     task_count: headerCount('X-Workbench-Task-Count'),
     row_count: headerCount('X-Workbench-Row-Count'),
   };

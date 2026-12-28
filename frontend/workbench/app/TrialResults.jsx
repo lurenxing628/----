@@ -215,13 +215,7 @@ function Preparation({ data, onSelect }) {
           [
             '批次 / 工序',
             (row) => {
-              const label =
-                row.batch_id +
-                ' · ' +
-                row.process_label +
-                ' ' +
-                row.sequence +
-                (row.piece_id ? '（分件 ' + row.piece_id + '）' : '');
+              const label = `${row.batch_id} · ${row.process_label} ${row.sequence}`;
               return row.task_ref ? (
                 <U.Button
                   className="btn wb-code-btn"
@@ -854,7 +848,6 @@ function Results({ data, preferences, adoptions, onSelect, onFocusGantt, onNavig
                     ),
                     'code',
                   ],
-                  ['分件', (t) => t.piece_id || T.shared_operation, 'name'],
                   ['工序数量', (t) => U.number(t.quantity), 'qty'],
                   ['设备 / 人员', (t) => arrangementExecutor(t), 'name'],
                   [
@@ -888,7 +881,6 @@ function Results({ data, preferences, adoptions, onSelect, onFocusGantt, onNavig
             rowKey={(r) => r.operation_ref}
             columns={[
               ['批次 / 工序', (r) => r.batch_id + ' · ' + r.sequence + ' ' + r.process_label, 'code'],
-              ['分件', (r) => r.piece_id || T.shared_operation, 'name'],
               ['原因', (r) => r.reason.message, 'name'],
             ]}
           />

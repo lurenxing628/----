@@ -5,12 +5,12 @@ async function catalog(scope = {}, signal) {
   const query = APSPlanContract.catalogScope(scope);
   return APSWorkbenchTransport.read('/api/workbench/v1/plans', query, { signal, timeout: 20000 });
 }
-// 工作区首包只说明工序没读全（tasks_complete），不带分页元数据：从第 2 页起、钉住首包快照续读，之后按 /tasks 返回的 page.has_more 决定是否再读。
+// 工作区首包只说明工序没读全（tasks_complete），不带分页元数据：从第 2 页起按 /tasks 返回的 page.has_more 续读完剩余工序。
 async function loadRemainingTasks(planRef, first, query, signal) {
   const T = APSWorkbenchTransport,
     tasks = first.data.tasks.slice();
   for (let page = 2, more = true; more; page++) {
-    const pageQuery = { ...query, snapshot_ref: first.meta.snapshot_ref, page, size: 5000 };
+    const pageQuery = { ...query, page, size: 5000 };
     const next = await T.read('/api/workbench/v1/plans/' + planRef + '/tasks', pageQuery, { signal, timeout: 20000 });
     tasks.push(...next.data.tasks);
     more = next.data.page.has_more;
@@ -30,21 +30,21 @@ async function workspace(planRef, scope = {}, signal, { includeAllTasks = true }
   if (includeAllTasks && first.data.tasks_complete === false) return loadRemainingTasks(planRef, first, query, signal);
   return first;
 }
-async function ganttGraph(planRef, scope, signal) {
-  const query = APSPlanContract.snapshotScope(planRef, scope);
+async function ganttGraph(planRef, scope = {}, signal) {
+  const query = APSPlanContract.workspaceScope(planRef, scope);
   return APSWorkbenchTransport.read('/api/workbench/v1/plans/' + planRef + '/gantt-graph', query, {
     signal,
     timeout: 20000,
   });
 }
-async function capacity(planRef, scope, signal) {
-  const query = APSPlanContract.snapshotScope(planRef, scope);
+async function capacity(planRef, scope = {}, signal) {
+  const query = APSPlanContract.workspaceScope(planRef, scope);
   return APSWorkbenchTransport.read('/api/workbench/v1/plans/' + planRef + '/capacity', query, {
     signal,
     timeout: 20000,
   });
 }
-async function baseline(planRef, scope, signal) {
+async function baseline(planRef, scope = {}, signal) {
   const C = APSPlanContract,
     T = APSWorkbenchTransport,
     query = C.baselineScope(planRef, scope);

@@ -651,14 +651,6 @@
   color: var(--ui-info-muted);
   font-size: var(--font-size-1);
 }
-.run-history-workspace .rh-notice {
-  padding: 10px var(--space-3);
-  margin: var(--space-2) 0;
-  background: var(--ui-surface-muted);
-  border-left: 3px solid var(--ui-warning);
-  line-height: var(--wb-line-relaxed);
-  overflow-wrap: anywhere;
-}
 .run-history-workspace .rh-danger {
   color: var(--ui-danger-text);
 }

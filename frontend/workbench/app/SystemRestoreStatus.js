@@ -29,10 +29,8 @@ function envelope(value) {
   check(
     object(value) &&
       value.ok === true &&
-      value.schema_version === 1 &&
       object(value.data) &&
       object(value.meta) &&
-      value.meta.source === 'production' &&
       value.meta.result_source === source,
   );
   return value.data;
@@ -85,7 +83,9 @@ function describe(host, op, activeOp, inFlight) {
           : '当前系统运行中，可返回工作台继续使用。'
         : uncertain
           ? '恢复结果待核对，请保留维护编号和备份，联系维护人员；勿重复恢复。'
-          : '请关闭整个 APS 软件后重新启动。',
+          : host && host.state === 'restart_required' && host.restart_supported === true
+            ? '请点击下方「立即重启服务并重新进入」完成重启；也可关闭整个 APS 软件后重新启动。'
+            : '请关闭整个 APS 软件后重新启动。',
     uncertain,
   };
 }

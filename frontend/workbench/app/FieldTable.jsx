@@ -69,7 +69,7 @@ function FieldTable({
                     type="button"
                     className="field-link"
                     disabled={rowDisabled}
-                    aria-label={task.batch_id + ' · ' + task.operation_label + ' · ' + C.pieceLabel(task)}
+                    aria-label={`${task.batch_id} · ${task.operation_label}`}
                     aria-expanded={expanded}
                     onClick={() => onOpen(task.task_ref)}
                   >
@@ -78,7 +78,6 @@ function FieldTable({
                   <small>
                     {task.part_name} · {task.operation_label}
                   </small>
-                  <small data-field-piece>{C.pieceLabel(task)}</small>
                 </td>
                 <td>
                   {ArrangementExecutor.summary(
@@ -122,14 +121,7 @@ function FieldTable({
                     data-wb-print-value
                     icon={expanded ? 'chevron-up' : 'chevron-down'}
                     aria-expanded={expanded}
-                    aria-label={
-                      (expanded ? '收起报工 ' : '查看报工 ') +
-                      task.batch_id +
-                      ' ' +
-                      task.operation_label +
-                      ' · ' +
-                      C.pieceLabel(task)
-                    }
+                    aria-label={`${expanded ? '收起报工 ' : '查看报工 '}${task.batch_id} ${task.operation_label}`}
                     disabled={rowDisabled}
                     onClick={() => onOpen(task.task_ref)}
                   >

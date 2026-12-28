@@ -5,13 +5,12 @@ import { useAsyncAction } from './shared/session/async-action.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Button, Modal, ErrorBox } from './ResourceControls.jsx';
 
-// result 只收当前读取结果：刷新期间是 null，导出按钮保留但不可点；调用方按快照 key 重建本组件，打开的对话框随之收起。
-function Export({ result, initialSection, filterQuery, onRefresh }) {
+// result 只收当前读取结果：刷新期间是 null，导出按钮保留但不可点；调用方按读取序号 key 重建本组件，打开的对话框随之收起。
+function Export({ result, initialSection, filterQuery }) {
   const [format, setFormat] = React.useState(null),
     [section, setSection] = React.useState(initialSection);
   const exported = useAsyncAction(),
     data = result && result.data;
-  const stale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const labels = {
     overview: '方案总览',
     recommendation: '推荐说明与未安排工序',
@@ -39,7 +38,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
     setFormat(null);
   }
   function save() {
-    if (exported.busy || !format || stale || !result) return;
+    if (exported.busy || !format || !result) return;
     const runRef = data.run_ref || data.run.run_ref;
     const query = {
       ...filterQuery,
@@ -54,7 +53,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
       ...(initialSection !== 'overview' ? { filter_section: initialSection } : {}),
     };
     return exported.run(async (signal, isCurrent) => {
-      const file = await D.decisionExport(runRef, query, result.meta.snapshot_ref, format, signal, section);
+      const file = await D.decisionExport(runRef, query, result.meta.as_of, format, signal, section);
       if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob);
       setFormat(null);
@@ -69,7 +68,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
         onClick={() => {
           setFormat('xlsx');
           setSection(initialSection);
-          if (!stale) exported.clear();
+          exported.clear();
         }}
       >
         {initialSection === 'overview' ? '导出方案对比' : '导出' + labels[initialSection]}
@@ -83,25 +82,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
           footer={
             <>
               <Button onClick={cancel}>{exported.busy ? '取消导出' : '取消'}</Button>
-              {stale && (
-                <Button
-                  icon="refresh-cw"
-                  onClick={() => {
-                    cancel();
-                    onRefresh();
-                  }}
-                >
-                  刷新后重新核对
-                </Button>
-              )}
-              <Button
-                transfer="export"
-                className="btn primary"
-                busy={exported.busy}
-                disabled={stale}
-                reason={stale ? '方案对比数据已更新，请先刷新后重新核对导出条数。' : ''}
-                onClick={save}
-              >
+              <Button transfer="export" className="btn primary" busy={exported.busy} onClick={save}>
                 下载 {format.toUpperCase()}
               </Button>
             </>
@@ -116,7 +97,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
                     type="radio"
                     name="decision-export-format"
                     checked={format === value}
-                    disabled={exported.busy || stale}
+                    disabled={exported.busy}
                     onChange={() => {
                       setFormat(value);
                       if (value === 'csv' && section === 'all') setSection(initialSection);
@@ -131,7 +112,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
               <select
                 aria-label="方案对比导出内容"
                 value={section}
-                disabled={exported.busy || stale}
+                disabled={exported.busy}
                 onChange={(event) => setSection(event.target.value)}
               >
                 <option value={initialSection}>{labels[initialSection]}</option>

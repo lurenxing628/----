@@ -440,8 +440,12 @@
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--wb-hairline);
 }
-.plan-workspace .plan-inspector .gantt-route {
+.plan-workspace .plan-inspector section.gantt-route {
   margin-top: var(--space-3);
+}
+.plan-workspace .plan-inspector section + .wb-gantt-detail-section {
+  margin-top: var(--space-3);
+  border-top: 1px solid var(--ui-border);
 }
 .plan-inspector section + section {
   margin-top: var(--space-4);

@@ -2,16 +2,15 @@ import React from './shared/runtime/react.js';
 import C from './RunCandidateControls.jsx';
 import { Pager, Button } from './ResourceControls.jsx';
 import { Export } from './RunDecisionExport.jsx';
-import { Reasons } from './RunReasons.jsx';
 import RunDecisionProcessChart from './RunDecisionProcessChart.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import RunDecisionAPI from './RunDecisionAPI.js';
-import { useQuery } from './shared/session/query.js';
+import { useQuery, useReadSeq } from './shared/session/query.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-const queryKeys = ['process_candidate_ref', 'objective', 'sort', 'order', 'page', 'size', 'snapshot_ref'];
+const queryKeys = ['process_candidate_ref', 'objective', 'sort', 'order', 'page', 'size'];
 const stopLabels = {
   greedy_single_construction: '快速计算完成，未继续迭代改进',
   budget_exhausted: '已达到本档搜索深度的尝试方案上限',
@@ -381,6 +380,7 @@ function Coverage({ data }) {
     </div>
   );
 }
+
 // stale：result 是方案对比页读取进行中的过渡展示值（见 RunDecisionComparison.Workspace）。
 function Pane({ result, stale, query, onQuery, enabled }) {
   const overview = result.data,
@@ -403,21 +403,22 @@ function Pane({ result, stale, query, onQuery, enabled }) {
     recordsRef = React.useRef(null),
     catalogRef = React.useRef(null),
     pendingFocus = React.useRef(null);
-  const queryDeps = [runRef, key, result.meta.snapshot_ref];
+  const queryDeps = [runRef, key, result];
   const queryIdentity = React.useMemo(() => ({}), queryDeps);
   const [pausedIdentity, setPausedIdentity] = React.useState(null);
   const paused = pausedIdentity === queryIdentity;
-  // 换方向、换来源定位、排序、翻页以及父读取刷新换首屏票的读取进行中，继续显示上一次过程（read.shown，面板标 aria-busy）；
-  // 首屏票只在读取依赖里触发重读，不进保留身份。
+  // 换方向、换来源定位、排序、翻页以及父读取刷新换首屏的读取进行中，继续显示上一次过程（read.shown，面板标 aria-busy）；
+  // 首屏结果只在读取依赖里触发重读，不进保留身份。
   const read = useQuery((signal) => RunDecisionAPI.process(runRef, q, signal), queryDeps, {
     enabled: enabled && !stale && !paused && hasCandidates,
     keep: runRef,
   });
-  // 导出、翻页、续票、换方向和来源定位只认 liveDetail（当前读取的结果）：方案对比页过渡展示（stale）或本面板读取进行中时是 null；
+  // 导出、翻页、换方向和来源定位只认 liveDetail（当前读取的结果）：方案对比页过渡展示（stale）或本面板读取进行中时是 null；
   // 排序与刷新在过渡展示和读取期间同样锁住。
   const shown = read.shown,
     data = shown && shown.data,
-    liveDetail = stale ? null : read.result;
+    liveDetail = stale ? null : read.result,
+    detailSeq = useReadSeq(liveDetail);
   React.useEffect(() => {
     const root = paneRef.current;
     if (!root || !read.loading || !pendingFocus.current) return undefined;
@@ -477,9 +478,7 @@ function Pane({ result, stale, query, onQuery, enabled }) {
       };
     }
     const next = { ...q, ...change, page: paging ? change.page : 1 };
-    delete next.snapshot_ref;
     if (liveDetail && !next.objective) next.objective = liveDetail.data.selected_objective.name;
-    if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     setPausedIdentity(null);
     onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
   }
@@ -517,11 +516,10 @@ function Pane({ result, stale, query, onQuery, enabled }) {
         <div className="rc-tools rd-detail-actions">
           {data && (
             <Export
-              key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'}
+              key={detailSeq !== null ? detailSeq : 'unavailable'}
               result={liveDetail}
               initialSection="process"
               filterQuery={{ ...q, process_candidate_ref: data.candidate.candidate_ref }}
-              onRefresh={reload}
             />
           )}
           <Button icon="refresh-cw" aria-label="刷新优化过程" disabled={stale || read.loading} onClick={reload} />
@@ -544,7 +542,6 @@ function Pane({ result, stale, query, onQuery, enabled }) {
       {data && (
         <>
           <Summary data={data} />
-          <Reasons rows={shown.warnings} />
         </>
       )}
       <div className="rd-process-objective">

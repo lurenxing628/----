@@ -47,7 +47,6 @@ function Filters({ query, busy, onApply }) {
         ...draft,
         page: 1,
         condition_page: 1,
-        snapshot_ref: null,
         date_from: draft.date_from === '' ? null : draft.date_from,
         date_to: draft.date_to === '' ? null : draft.date_to,
       });
@@ -73,7 +72,6 @@ function Filters({ query, busy, onApply }) {
                 selected_entry_ref: null,
                 page: 1,
                 condition_page: 1,
-                snapshot_ref: null,
               });
             }}
           >
@@ -124,7 +122,7 @@ function Filters({ query, busy, onApply }) {
             icon="x"
             aria-label="清除历史日期与状态筛选"
             disabled={busy}
-            onClick={() => onApply({ ...query, ...clearEventFilters, snapshot_ref: null })}
+            onClick={() => onApply({ ...query, ...clearEventFilters })}
           />
           <details className="dh-more-filter">
             <summary>{query.order === 'asc' ? '更多 · 从旧到新' : '更多'}</summary>
@@ -470,7 +468,7 @@ function Export({ result, query, busy: reading, onRefresh }) {
   function save() {
     if (exported.busy || !format || stale) return;
     return exported.run(async (signal, isCurrent) => {
-      const file = await A.historyExport(query, result.meta.snapshot_ref, format, signal, section);
+      const file = await A.historyExport(query, result.meta.as_of, result.meta.source_stamp, format, signal, section);
       if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob);
       setFormat(null);
@@ -588,10 +586,9 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
     locked = read.loading || !result;
   // 指标定义比展示保留活得久：出错、取消读取、换时间线后指标选择器仍按上一次读到的定义显示。
   if (data) lastDefs.current = data.metric_definitions;
-  // 页面记忆（历史条目、侧栏记忆与返回链）不存快照票：票 15 分钟就过期，只留在内存的 query 里给同票翻页（change）用，
-  // 隔一阵或重启后回来按最新历史读取。读取落定后才发布，还没读到的时间线和筛选不顶掉已生效的历史走势。
+  // 页面记忆（历史条目、侧栏记忆与返回链）：读取落定后才发布，还没读到的时间线和筛选不顶掉已生效的历史走势。
   const remembered = {
-    query: { ...query, snapshot_ref: null },
+    query,
     selected_entry_ref: query.selected_entry_ref,
     ...(query.reference_run_ref ? { reference_entry_ref: 'run:' + query.reference_run_ref } : {}),
     metric_key: metricKey,
@@ -673,7 +670,7 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
         reveal: false,
       };
     }
-    apply({ ...query, ...patch, snapshot_ref: paging && result ? result.meta.snapshot_ref : null });
+    apply({ ...query, ...patch });
   }
   function chooseMetric(key) {
     if (key === metricKey) return;
@@ -684,7 +681,6 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
   }
   function reload() {
     setPaused(false);
-    setQuery((old) => ({ ...old, snapshot_ref: null }));
     refresh();
   }
   function select(entry, source, reveal = false) {
@@ -736,7 +732,7 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
         <div className="dh-actions">
           {displayResult && (
             <Export
-              key={result ? result.meta.snapshot_ref : 'unavailable'}
+              key={result ? result.meta.as_of + ':' + result.meta.source_stamp : 'unavailable'}
               result={result}
               query={query}
               busy={locked}
@@ -762,12 +758,6 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
             读取已取消。<C.Button onClick={reload}>继续读取</C.Button>
           </div>
         )}
-        {displayData &&
-          displayResult.warnings.map((warning, index) => (
-            <div key={index} className="dh-notice" role="status">
-              {warning.message}
-            </div>
-          ))}
         <MetricControls
           query={query}
           definitions={displayData ? displayData.metric_definitions : lastDefs.current}

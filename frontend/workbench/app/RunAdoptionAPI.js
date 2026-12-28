@@ -37,14 +37,13 @@ async function preview(candidateRef, signal) {
   check(ref48(candidateRef));
   return (await T.preview(candidatePath(candidateRef) + '/adopt-preview', {}, { signal, timeout: 30000 })).data;
 }
-async function adopt(previewData, writeToken, values, requestKey) {
+async function adopt(previewData, values, requestKey) {
   return commandReceipt(
     await T.command(
       candidatePath(previewData.candidate_ref) + '/adopt',
       {
-        write_token: writeToken,
         request_key: requestKey,
-        input: values,
+        input: { preview_ref: previewData.preview_ref, ...values },
       },
       { timeout: 30000 },
     ),

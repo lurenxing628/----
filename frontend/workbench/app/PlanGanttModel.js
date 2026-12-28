@@ -10,7 +10,6 @@ const timeLabel = (value) => WorkbenchFormat.dateTime(value);
 const number = (value) => WorkbenchFormat.number(value, { digits: 2 });
 const count = (value) => WorkbenchFormat.number(value, { digits: 0 });
 const quantityLabel = (value) => (value === null ? '未知' : typeof value === 'string' ? value : number(value));
-const pieceLabel = (task) => (task.piece_id === null ? '共同工序' : '分件 ' + task.piece_id);
 const kindLabels = { machine: '设备', operator: '人员', batch: '批次' };
 function scopeWindow(data) {
   const range = WorkbenchFormat.rangeParts(data.time_scope.range_start, data.time_scope.range_end);
@@ -74,7 +73,6 @@ function searchText(task, searchLabels, labels, directory) {
     task.batch_id,
     task.process_label,
     task.sequence,
-    pieceLabel(task),
     ...ArrangementExecutor.searchWords(task.source, {
       supplier: task.supplier_label,
       machine: ownTerm('machine'),
@@ -459,7 +457,7 @@ function layoutPrepared(prepared, width, { collapsed = null, printing = false } 
       const ops = new Set();
       const record = (item, before) => {
         ops.add(item.task.operation_ref);
-        SegmentLaneModel.recordCollapsedBar(collapsedBarGroups, item.task.task_ref, before, item, group.id);
+        SegmentLaneModel.recordCollapsedBar(collapsedBarGroups, item.task.task_ref, before, group.id);
       };
       for (const lane of currentNormal) for (const item of lane) record(item, false);
       for (const item of fact.currentPoints) if (shown.has(item.task)) record(item, false);
@@ -614,7 +612,6 @@ function taskTitle(task, segIndex, conflict, critical = false) {
   const resource = (kind) => barLabel({ task, seg }, kind);
   return [
     (critical ? '关键工序 · ' : '') + task.batch_id + ' · ' + task.sequence + ' ' + task.process_label,
-    pieceLabel(task),
     '本工序目标量：' + quantityLabel(task.quantity) + ' · 计划来源整批量：' + quantityLabel(task.batch_quantity),
     PointContract.isPoint(task) ? '零工时工序 · 0 小时 · 不占设备人员' : null,
     seg
@@ -656,7 +653,6 @@ const PlanGanttModel = {
   number,
   count,
   quantityLabel,
-  pieceLabel,
   resourceSearchText,
   barLabel,
   executorText,
@@ -689,7 +685,6 @@ export {
   number,
   count,
   quantityLabel,
-  pieceLabel,
   resourceSearchText,
   barLabel,
   executorText,

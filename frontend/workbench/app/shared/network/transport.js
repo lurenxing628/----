@@ -1,7 +1,6 @@
 // 工作台唯一的传输通道：地址守卫、取消与超时、信封校验、统一错误对象、下载与存盘、request_key。
 // 统一错误对象：{ message, code, fields, conflicts, status, requestRef }。
-import { object, text, hex32, token32, localSecond, failure, isFailure } from '../contract/kit.js';
-import { recordArrival } from './read-arrival.js';
+import { object, text, hex32, localSecond, failure, isFailure } from '../contract/kit.js';
 
 const PREFIX = '/api/workbench/v1/';
 // 工作台下载只有这四种文件；领域写 types: [T.types.csv] 这种形式。
@@ -21,12 +20,18 @@ const MAGIC = {
 };
 // 后端附件文件名的唯一后缀：导出都按格式拼 .csv / .xlsx，诊断包是 .zip，备份文件恒为 aps_backup_*.db。
 const EXTENSION = { [types.csv]: '.csv', [types.xlsx]: '.xlsx', [types.zip]: '.zip', [types.sqlite]: '.db' };
-const ENVELOPE_KEYS = 'data,meta,ok,schema_version,warnings',
-  META_KEYS = 'as_of,request_ref,snapshot_ref,source,time_basis';
+const ENVELOPE_KEYS = 'data,meta,ok';
+function isAscii(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+const isSourceStamp = (value) => text(value) && value.length > 0 && value.length <= 256 && isAscii(value);
 const essence = (value) => (value || '').split(';')[0].trim().toLowerCase();
 
 const disconnected = () => '无法连接本机软件，请确认软件仍在运行后刷新页面核对。';
-const writeIdempotent = () => '上次操作尚未收到结果，请点「重试并核对结果」（不会重复执行）。';
+const writeUncertain = () => '操作尚未收到结果，请刷新页面核对是否已生效后再决定是否重新提交。';
 const writeMaintenance = () => '这次维护结果尚未确认，请勿重复提交，先查看维护状态与维护记录核对上次结果。';
 const modes = Object.freeze({
   read: Object.freeze({
@@ -37,11 +42,11 @@ const modes = Object.freeze({
     failed: () => '读取失败，请重试。',
   }),
   write: Object.freeze({
-    timeout: writeIdempotent,
-    network: writeIdempotent,
-    format: writeIdempotent,
-    parse: writeIdempotent,
-    failed: writeIdempotent,
+    timeout: writeUncertain,
+    network: writeUncertain,
+    format: writeUncertain,
+    parse: writeUncertain,
+    failed: writeUncertain,
   }),
   maintenance: Object.freeze({
     timeout: writeMaintenance,
@@ -64,24 +69,19 @@ function url(path, query = {}) {
   return target.href;
 }
 
-// 成功信封唯一的校验点：唯一生产者是 web/api_responses.py 的 query_payload，顶层 5 个键、meta 5 个键都固定。
+// 成功信封唯一的校验点：唯一生产者是 web/api_responses.py 的 query_payload，顶层仅 data/meta/ok，meta 仅 as_of 及可选 source_stamp。
 function envelope(payload) {
   const meta = object(payload) && payload.meta;
+  const metaKeys = object(meta) ? Object.keys(meta).sort().join() : '';
+  const validMeta =
+    (metaKeys === 'as_of' || (metaKeys === 'as_of,source_stamp' && isSourceStamp(meta.source_stamp))) &&
+    localSecond(meta.as_of);
   if (
     !object(payload) ||
     Object.keys(payload).sort().join() !== ENVELOPE_KEYS ||
     payload.ok !== true ||
-    payload.schema_version !== 1 ||
     !object(payload.data) ||
-    !object(meta) ||
-    Object.keys(meta).sort().join() !== META_KEYS ||
-    meta.source !== 'production' ||
-    meta.time_basis !== 'factory_local' ||
-    !hex32(meta.request_ref) ||
-    !(meta.snapshot_ref === null || token32(meta.snapshot_ref)) ||
-    !localSecond(meta.as_of) ||
-    !Array.isArray(payload.warnings) ||
-    !payload.warnings.every((item) => object(item) && text(item.code) && text(item.message))
+    !validMeta
   )
     throw failure('读到的数据不完整，请刷新后重试。', { code: 'invalid_response' });
   return payload;
@@ -189,18 +189,14 @@ async function parse(response, mode) {
   }
 }
 
-// 读取（GET 与预检 POST）的唯一应答出口：成功的读取信封在这里登记到达时刻（供写入依据比较先后），原样返回。
+// 读取（GET 与预检 POST）的唯一应答出口：校验成功读取信封后原样返回。
 async function answer(response, raw) {
   const payload = await parse(response, modes.read);
   const rejected = parseFailure(payload, response.status);
-  if (rejected) {
-    if (response.status === 499 && rejected.code === 'request_superseded')
-      throw new DOMException('筛选条件已更新，前一次读取已取消。', 'AbortError');
-    throw rejected;
-  }
+  if (rejected) throw rejected;
   if (!response.ok || (raw && (!object(payload) || payload.ok === false)))
     throw failure(modes.read.failed(), { code: 'invalid_response', status: response.status });
-  return raw ? payload : recordArrival(envelope(payload));
+  return raw ? payload : envelope(payload);
 }
 
 // 还没返回的读取请求数（GET 读取与预检 POST）：页面数据是否读完的一部分依据，见 shared/session/query.js 的 hasPendingReads。
@@ -217,11 +213,14 @@ async function counted(work) {
   }
 }
 
-async function read(path, query, { signal, timeout, lane, raw = false } = {}) {
-  const headers = lane ? { Accept: 'application/json', 'X-Workbench-Read-Lane': lane } : { Accept: 'application/json' };
+async function read(path, query, { signal, timeout, raw = false } = {}) {
   return counted(() =>
-    send(url(path, query), { method: 'GET', headers }, { signal, timeout }, modes.read, (response) =>
-      answer(response, raw),
+    send(
+      url(path, query),
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      { signal, timeout },
+      modes.read,
+      (response) => answer(response, raw),
     ),
   );
 }
@@ -269,6 +268,79 @@ async function command(path, body, { timeout } = {}) {
       throw failure(mode.failed(), { code: 'invalid_response', status: response.status });
     return payload;
   });
+}
+
+async function uploadStream(path, file, { headers = {}, signal, timeout = 120000 } = {}) {
+  return send(
+    url(path),
+    {
+      method: 'POST',
+      body: file,
+      headers: { Accept: 'application/json', 'Content-Type': 'application/octet-stream', ...headers },
+    },
+    { signal, timeout },
+    modes.maintenance,
+    async (response) => {
+      const payload = await parse(response, modes.maintenance);
+      const rejected = parseFailure(payload, response.status);
+      if (rejected) throw rejected;
+      if (!response.ok || !object(payload) || payload.ok !== true)
+        throw failure(modes.maintenance.failed(), { code: 'invalid_response', status: response.status });
+      return payload;
+    },
+  );
+}
+
+async function restartRestoreHost({ signal, timeout = 15000 } = {}) {
+  return send(
+    url('/api/workbench/v1/system/restore-host/restart'),
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-APS-Restart': '1' },
+      body: '{}',
+    },
+    { signal, timeout },
+    modes.maintenance,
+    async (response) => {
+      const payload = await parse(response, modes.maintenance);
+      const rejected = parseFailure(payload, response.status);
+      if (rejected) throw rejected;
+      if (!response.ok) {
+        const err = object(payload) && payload.ok === false && object(payload.error) ? payload.error : null;
+        throw failure(err && text(err.message) ? err.message : modes.maintenance.failed(), {
+          code: err && text(err.code) ? err.code : 'invalid_response',
+          status: response.status,
+        });
+      }
+      const data = object(payload) && object(payload.data) ? payload.data : null;
+      if (
+        response.status !== 202 ||
+        payload.ok !== true ||
+        !data ||
+        data.restarting !== true ||
+        !text(data.previous_instance_id) ||
+        !data.previous_instance_id
+      )
+        throw failure(modes.maintenance.failed(), { code: 'invalid_response', status: response.status });
+      return { restarting: true, previous_instance_id: data.previous_instance_id };
+    },
+  );
+}
+
+async function probeHealth({ signal, timeout = 3000 } = {}) {
+  const target = new URL('/system/health', window.location.origin).href;
+  return send(
+    target,
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    { signal, timeout },
+    modes.read,
+    async (response) => {
+      if (response.status !== 200 && response.status !== 503)
+        throw failure(modes.read.failed(), { code: 'invalid_response', status: response.status });
+      const body = await parse(response, modes.read);
+      return { status: response.status, body };
+    },
+  );
 }
 
 // 下载必须是带文件名的附件，文件名后缀要与实际文件类型一致；文件名只认后端附件头这一个来源。
@@ -356,6 +428,9 @@ const APSWorkbenchTransport = {
   read,
   preview,
   command,
+  uploadStream,
+  restartRestoreHost,
+  probeHealth,
   download,
   saveBlob,
   downloadJSON,
@@ -371,6 +446,9 @@ export {
   read,
   preview,
   command,
+  uploadStream,
+  restartRestoreHost,
+  probeHealth,
   download,
   saveBlob,
   downloadJSON,

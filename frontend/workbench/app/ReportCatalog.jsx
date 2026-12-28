@@ -17,34 +17,29 @@ const options = [
 const optionLabels = Object.freeze(Object.fromEntries(options));
 
 // 查询身份：报表种类、已提交的筛选条件（每次提交都存成新对象，同条件再提交也是一次新查询）、本表的查看状态，
-// 以及查看状态所锚定的父报表票（anchor）。读取和导出归属都跟它走；同票翻页、排序不换导出身份。
-// scope / snapshot 是父报表最近一次落定的读取的范围与票：父报表切专题、翻页、排序或原地刷新的读取期间两者不变，
-// 本表一直挂着、不重读，报表种类、筛选和页码原地不动，照画已读回的结果；
-// parentBusy（父报表读取进行中或还没有当前结果）期间发起新查询、排序、翻页和导出一律锁住。
-// 查看状态（页码、条数、排序、普通报表自己钉住的子表票）锚在父报表的一张票上，渲染时就地判定、不另做事后同步：
-// 父报表读回同一张票时本表不重查、页码不动；读回新票（含换了所读计划）的首帧就回到第 1 页、放弃子表旧票，
-// 报表种类和筛选保留——正式执行复盘按新父票读第 1 页，普通报表不带子表票重读取新票。
+// 以及查看状态所锚定的父报表读取基线（basisKey = planRef|asOf|sourceStamp）。
+// 父报表读回同一基线时本表不重查、页码不动；读回新基线（含换了所读计划或刷新时间/版本戳）的首帧就回到第 1 页，
+// 报表种类和筛选保留。导出与父表共享相同的无状态 as_of + source_stamp 一致性校验。
 // 同一报表翻页、排序、改筛选和重读期间，表格照画上一次读回的结果（request.shown），不塌高。
-// 两把锁：发起新查询（换报表种类、提交统计起止日、搜索、刷新与出错重试）只在父报表或本表读取进行中锁住（queryLocked），
-// 本表读取出错、父报表已落定时照样能改条件或重试；排序、翻页和导出只认当前结果（request.result），
-// 父报表或本表读取进行中、还没有当前结果时一律锁住（actionLocked），不拿旧票翻页或导出。
-// 父级换范围会收起目录、父报表读取失败会撤下本表，两者都放弃所绑读取；重新挂载时从头开始，不另做范围比对。
-function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
+// 两把锁：发起新查询只在父报表或本表读取进行中锁住（queryLocked）；排序、翻页和导出只认当前结果（request.result），
+// 父报表或本表读取进行中、还没有当前结果时一律锁住（actionLocked）。
+function Catalog({ scope, asOf, sourceStamp, parentBusy, onNavigate }) {
   const planRef = scope.plan_ref;
+  const basisKey = `${planRef}|${asOf}|${sourceStamp}`;
   const [kind, setKind] = React.useState('overdue'),
     [draft, setDraft] = React.useState({}),
     [filter, setFilter] = React.useState({}),
-    [table, setTable] = React.useState(() => ({ anchor: snapshot, page: 1, size: 10 })),
+    [table, setTable] = React.useState(() => ({ anchor: basisKey, page: 1, size: 10 })),
     [reloadEpoch, triggerReload] = React.useReducer((value) => value + 1, 0);
   const review = kind === 'official-review';
   const view =
-    table.anchor === snapshot
+    table.anchor === basisKey
       ? table
-      : { anchor: snapshot, page: 1, size: table.size, sort: table.sort, direction: table.direction };
-  const exported = useAsyncAction([kind, filter, snapshot, reloadEpoch]);
+      : { anchor: basisKey, page: 1, size: table.size, sort: table.sort, direction: table.direction };
+  const exported = useAsyncAction([kind, filter, basisKey, reloadEpoch]);
   const exportStale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const input = review
-    ? { ...scope, page: view.page, size: view.size, snapshot_ref: snapshot, topic: 'delivery' }
+    ? { ...scope, page: view.page, size: view.size, topic: 'delivery' }
     : {
         source: 'production',
         plan_ref: planRef,
@@ -53,11 +48,10 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
         size: view.size,
         sort: view.sort,
         direction: view.direction,
-        snapshot_ref: view.snapshot_ref,
       };
   const request = useQuery(
     (signal) => ReportAPI.catalog(kind, input, signal),
-    [kind, JSON.stringify(input), filter, snapshot, reloadEpoch],
+    [kind, JSON.stringify(input), filter, basisKey, reloadEpoch],
     { keep: kind },
   );
   const response = request.result,
@@ -65,30 +59,62 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
   const queryLocked = parentBusy || request.loading,
     actionLocked = queryLocked || !response;
   const sort = shown ? shown.data.page.sort[0] : { field: '', direction: 'asc' };
+  const settledPage = response ? response.data.page : null;
+  const settledSort = settledPage ? settledPage.sort[0] : null;
+  const effectiveView = settledPage
+    ? {
+        anchor: basisKey,
+        page: settledPage.number,
+        size: settledPage.size,
+        sort: settledSort.field,
+        direction: settledSort.direction,
+      }
+    : view;
   function choose(next) {
     setKind(next);
     setFilter({});
     setDraft({});
-    setTable({ anchor: snapshot, page: 1, size: 10 });
+    setTable({ anchor: basisKey, page: 1, size: 10 });
   }
   function submitFilter(event) {
     event.preventDefault();
     setFilter({ ...draft });
-    setTable({ ...view, page: 1, snapshot_ref: undefined });
+    setTable({ ...effectiveView, page: 1 });
   }
   function reload() {
-    setTable({ ...view, page: 1, snapshot_ref: undefined });
+    setTable({ ...effectiveView, page: 1 });
     triggerReload();
   }
-  // 同票翻页、排序：普通报表钉住当前结果的子表票，正式执行复盘的票就是父报表的票。
-  const turn = (patch) =>
-    setTable(review ? { ...view, ...patch } : { ...view, ...patch, snapshot_ref: response.meta.snapshot_ref });
+  const turn = (patch) => setTable({ ...effectiveView, ...patch });
   function download() {
     if (exportStale) return;
+    const exportInput = review
+      ? {
+          ...scope,
+          page: effectiveView.page,
+          size: effectiveView.size,
+          sort: effectiveView.sort,
+          direction: effectiveView.direction,
+          topic: 'delivery',
+        }
+      : {
+          source: 'production',
+          plan_ref: planRef,
+          ...filter,
+          page: effectiveView.page,
+          size: effectiveView.size,
+          sort: effectiveView.sort,
+          direction: effectiveView.direction,
+        };
     return exported.run(async (signal) => {
       const result = await ReportAPI.download(
         '/api/workbench/v1/reports/' + kind + '/export',
-        { ...input, snapshot_ref: response.meta.snapshot_ref, format: 'xlsx' },
+        {
+          ...exportInput,
+          as_of: response.meta.as_of,
+          source_stamp: response.meta.source_stamp,
+          format: 'xlsx',
+        },
         signal,
       );
       return WorkbenchTerms.download_started(result.filename) + '（完整范围）。';
@@ -157,7 +183,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
                 排序
                 <select
                   aria-label="报表排序列"
-                  value={view.sort || sort.field}
+                  value={effectiveView.sort || sort.field}
                   disabled={actionLocked}
                   onChange={(event) => turn({ page: 1, sort: event.target.value })}
                 >
@@ -172,7 +198,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
                 顺序
                 <select
                   aria-label="报表排序方向"
-                  value={view.direction || sort.direction}
+                  value={effectiveView.direction || sort.direction}
                   disabled={actionLocked}
                   onChange={(event) => turn({ page: 1, direction: event.target.value })}
                 >
@@ -201,7 +227,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
         </form>
       </div>
       <ErrorBox error={request.error || exported.error} />
-      {!review && (request.error || exported.error) && (
+      {((!review && (request.error || exported.error)) || exportStale) && (
         <Button icon="refresh-cw" disabled={queryLocked} onClick={reload}>
           刷新报表
         </Button>

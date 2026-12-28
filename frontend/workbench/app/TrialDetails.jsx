@@ -9,11 +9,6 @@ import U from './TrialControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-// 草稿写入依据失效时「保存调整」说明原因并指向本窗的「刷新草稿」；是否失效、报哪一种由编辑会话的 writeLapse 给出（TrialEditSession.useDraftWriteState）。
-const writeLapseReasons = {
-  revoked: '当前试调草稿或正式计划已更新，请点击「刷新草稿」后再保存调整',
-  expired: '当前草稿页面已过期，请点击「刷新草稿」后再保存调整',
-};
 const hoursBases = { effective_processing_hours: '有效加工工时', calendar_days: '日历天', unknown: '工时依据不明' };
 const exactTime = (value) => WorkbenchFormat.dateTime(value, { seconds: true, fractions: true });
 function pauseNoticeText(pause) {
@@ -122,7 +117,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
   const error = editing ? session.error : null;
   const pendingConflicts = editing ? session.pendingConflicts : [];
   const external = task.source === 'external';
-  const editLocked = commands.busy || !!commands.unconfirmed;
+  const editLocked = commands.busy;
   const editable = data.status === 'editing' && task.edit_context.can_change;
   const pauseConstraint = task.edit_context.pause_constraint;
   const fieldDisabled = !editable || editLocked;
@@ -136,12 +131,12 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
     active: editing,
   });
   ResourceControls.useFormErrorReveal({
-    error: commands.error,
+    error: editSession.ownError,
     scopeRef: formRef,
     feedbackRef: commandFeedbackRef,
     active: editing,
   });
-  // 有未决调整时由页面的受守卫读取按同一守卫主人确认离开一次。
+  // 刷新草稿经受守卫读取按刷新锁与请求代次推进。
   async function recheck() {
     if (commands.busy || commands.refreshing) return;
     await onRecheck();
@@ -182,7 +177,6 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
   }
   async function submit(e) {
     e.preventDefault();
-    if (commands.unconfirmed) return;
     await editSession.submit(task);
   }
   return (
@@ -329,31 +323,23 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
               )}
             </div>
           )}
-          {data.status === 'editing' && !editable && editSession.dirty && (
+          {data.status === 'editing' && !editable && editSession.localDirty && (
             <p className="tt-notice" role="status">
               当前工序已转为只读，已保留本地草稿供核对，无法提交新调整；可点击「取消编辑」放弃草稿。
             </p>
           )}
           <U.ErrorBox ref={localFeedbackRef} error={error} />
-          <U.ErrorBox ref={commandFeedbackRef} error={commands.error} />
+          <U.ErrorBox ref={commandFeedbackRef} error={editSession.ownError} />
           <div className="tt-tools">
-            <ResourceControls.CommandAction
-              pending={commands.unconfirmed}
-              busy={commands.busy}
-              locked={Boolean(commands.refreshing)}
-              onReplay={editSession.replay}
+            <U.Button
+              icon="save"
+              className="btn primary"
+              type="submit"
+              busy={editSession.ownBusy}
+              disabled={!editSession.canSubmitNew}
             >
-              <U.Button
-                icon="save"
-                className="btn primary"
-                type="submit"
-                busy={commands.busy}
-                reason={editSession.writeLapse ? writeLapseReasons[editSession.writeLapse] : ''}
-                disabled={!editSession.canSubmitNew}
-              >
-                保存调整
-              </U.Button>
-            </ResourceControls.CommandAction>
+              保存调整
+            </U.Button>
             <U.Button disabled={commands.busy} onClick={editSession.cancel}>
               取消编辑
             </U.Button>
@@ -450,7 +436,6 @@ function Detail({
             {C.hasValidExecutionAnchor(task) && <p className="tt-notice">{task.execution_anchor.message}</p>}
             <dl className="tt-facts">
               {[
-                ['分件', task.piece_id || WorkbenchTerms.shared_operation],
                 ['工序数量', U.number(task.quantity)],
                 ['批次数量', U.number(task.batch_quantity)],
                 ...(PointContract.isPoint(task)
@@ -510,8 +495,7 @@ function Detail({
             <div className="tt-tools">
               {task.predecessor_refs.map((ref) => {
                 const t = tasksByRef.get(ref);
-                const piece = t.piece_id === null ? WorkbenchTerms.shared_operation : '分件 ' + t.piece_id;
-                const label = '前序 ' + piece + ' · ' + t.process_label + ' ' + t.sequence;
+                const label = `前序 ${t.process_label} ${t.sequence}`;
                 return (
                   <U.Button
                     key={ref}

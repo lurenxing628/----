@@ -11,7 +11,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-const defaultSamplePaging = { excluded_page: 1, excluded_size: 10, unbound_page: 1, unbound_size: 10 };
+const defaultSamplePaging = { excluded_page: 1, excluded_size: 10 };
 
 function samplePagingFromDetail(detailResponse) {
   const pages = detailResponse && detailResponse.data && detailResponse.data.sample_pages;
@@ -19,8 +19,6 @@ function samplePagingFromDetail(detailResponse) {
   return {
     excluded_page: pages.excluded.number,
     excluded_size: pages.excluded.size,
-    unbound_page: pages.unbound.number,
-    unbound_size: pages.unbound.size,
   };
 }
 
@@ -68,12 +66,18 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   const currentPage = data ? data.page.number : input.page;
   const pageRef = React.useRef(currentPage);
   pageRef.current = currentPage;
-  const bound = { ...input, page: currentPage, snapshot_ref: result ? result.meta.snapshot_ref : input.snapshot_ref };
+  const bound = {
+    ...input,
+    page: currentPage,
+    ...(result ? { as_of: result.meta.as_of, source_stamp: result.meta.source_stamp } : {}),
+  };
   // 页面记忆和「执行复盘」的返回链接是同一份状态。
   const remembered = data
     ? {
         scope: Object.fromEntries(
-          Object.entries(input).filter(([key]) => !['page', 'size', 'sort', 'direction', 'snapshot_ref'].includes(key)),
+          Object.entries(input).filter(
+            ([key]) => !['page', 'size', 'sort', 'direction', 'as_of', 'source_stamp'].includes(key),
+          ),
         ),
         table: { page: currentPage, size: input.size, sort: input.sort, direction: input.direction },
         selected,
@@ -117,7 +121,8 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     const nextBound = {
       ...expectedInput,
       page: listResponse.data.page.number,
-      snapshot_ref: listResponse.meta.snapshot_ref,
+      as_of: listResponse.meta.as_of,
+      source_stamp: listResponse.meta.source_stamp,
     };
     const detailController = new AbortController();
     detailAbortRef.current = detailController;
@@ -207,20 +212,13 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     setDetailState({ loading: true, result: null, error: null });
     void loadDetail(value, currentList, inputRef.current, { ...defaultSamplePaging, sample_ref: null });
   }
-  function pageSamples(kind, patch) {
+  function pageSamples(patch) {
     const currentSelected = selectedRef.current;
     const currentList = listResultRef.current;
     if (!currentSelected || !currentList || staleRef.current) return;
     const nextPaging = { ...samplePagingRef.current };
-    if (kind === 'excluded') {
-      if (patch.size !== undefined) nextPaging.excluded_size = patch.size;
-      if (patch.page !== undefined) nextPaging.excluded_page = patch.page;
-    } else if (kind === 'unbound') {
-      if (patch.size !== undefined) nextPaging.unbound_size = patch.size;
-      if (patch.page !== undefined) nextPaging.unbound_page = patch.page;
-    } else {
-      return;
-    }
+    if (patch.size !== undefined) nextPaging.excluded_size = patch.size;
+    if (patch.page !== undefined) nextPaging.excluded_page = patch.page;
     samplePagingRef.current = nextPaging;
     setSamplePaging(nextPaging);
     void loadDetail(currentSelected, currentList, inputRef.current, { ...nextPaging, sample_ref: null });
@@ -237,7 +235,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     const capturedInput = inputRef.current;
     const capturedPage = pageRef.current;
     const targetSelected = selectedRef.current;
-    const { snapshot_ref: _snap, ...baseInput } = capturedInput;
+    const { as_of: _asOf, source_stamp: _stamp, ...baseInput } = capturedInput;
     const nextInput = { ...baseInput, page: capturedPage };
     abortAllReads();
     setListState((old) => (old.loading ? { ...old, loading: false } : old));
@@ -254,7 +252,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     const nextList = await A.readView(nextInput, signal, targetSelected);
     if (!isCurrentStage()) return undefined;
     const committedInput = { ...baseInput, page: nextList.data.page.number };
-    // 落到页面：换上新列表；所选建议仍在当前筛选里就同时换上同票读到的新详情，已离开就退选、收起详情。
+    // 落到页面：换上新列表；所选建议仍在当前筛选里就同时换上同版读到的新详情，已离开就退选、收起详情。
     const land = (nextDetail) => {
       if (!isCurrentStage()) return false;
       cancelDownload();
@@ -279,7 +277,11 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     };
     if (targetSelected === null || !nextList.data.checked_suggestion.in_scope)
       return { inScope: false, commit: () => land(null) };
-    const nextBound = { ...committedInput, snapshot_ref: nextList.meta.snapshot_ref };
+    const nextBound = {
+      ...committedInput,
+      as_of: nextList.meta.as_of,
+      source_stamp: nextList.meta.source_stamp,
+    };
     let nextDetail;
     try {
       nextDetail = await A.detail(targetSelected, nextBound, signal, {
@@ -307,7 +309,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   }, []);
   function reload() {
     cancelDownload();
-    const { snapshot_ref: _snap, ...baseInput } = inputRef.current;
+    const { as_of: _asOf, source_stamp: _stamp, ...baseInput } = inputRef.current;
     const nextInput = { ...baseInput, page: pageRef.current };
     setError(null);
     setNotice('');
@@ -316,7 +318,8 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   function change(patch) {
     unlockSidebar();
     cancelDownload();
-    const nextInput = A.input({ ...inputRef.current, ...patch, page: 1, snapshot_ref: undefined });
+    const { as_of: _asOf, source_stamp: _stamp, ...baseInput } = inputRef.current;
+    const nextInput = A.input({ ...baseInput, ...patch, page: 1 });
     selectedRef.current = null;
     setSelected(null);
     setSample(null);
@@ -327,7 +330,8 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   function page(patch) {
     if (patch.size !== undefined) return change(patch);
     unlockSidebar();
-    const nextInput = { ...inputRef.current, ...patch, snapshot_ref: result.meta.snapshot_ref };
+    const { as_of: _asOf, source_stamp: _stamp, ...baseInput } = inputRef.current;
+    const nextInput = { ...baseInput, ...patch };
     setNotice('');
     loadWorkspace(nextInput, false);
   }
@@ -505,12 +509,6 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       {notice && <p role="status">{notice}</p>}
       <div className={selected ? 'wb-detail-layout' : ''}>
         <div className="ca-list-pane">
-          {data &&
-            data.source_constraints.map((item) => (
-              <p className="ca-note" key={item.code}>
-                {item.message}
-              </p>
-            ))}
           <div className="ca-tools">
             <h3>校准明细{data ? '（' + data.page.total + ' 项）' : ''}</h3>
             <div className="ca-actions ca-actions-end">

@@ -1,12 +1,11 @@
 import { periodsText } from './CalendarContract.js';
-import { Button, CommandAction, ErrorBox, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
 import { samePeriods } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
@@ -17,8 +16,7 @@ import WorkPeriodFields from './WorkPeriodFields.jsx';
 // 时段合法性（含至少一段）只由后端准入：保存原样提交草稿，422 的 periods 错误由时段控件整组认领并聚焦，草稿保留供继续修改。
 function CalendarDefaultsDialog({ command, onClose, settlement }) {
   const request = useQuery((signal) => APSResourceAPI.forNamespace('calendar').calendarDefaults(signal), []);
-  const basis = useWriteBasis(command.ledger, request.result),
-    latest = basis.current;
+  const latest = request.result;
   const [base, setBase] = React.useState(null),
     [periods, setPeriods] = React.useState(null);
   const formRef = React.useRef(null),
@@ -26,7 +24,7 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
     formId = React.useId(),
     done = command.phase === 'done',
     disabled = command.busy || done || request.loading,
-    editLocked = disabled || command.unconfirmed;
+    editLocked = disabled;
   React.useEffect(() => {
     if (base || !latest) return;
     setBase(latest);
@@ -41,10 +39,10 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
   const showDraftChoice = localChanged && !sameAsReview;
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: 'calendar-defaults-' + formId,
-    dirty: !done && !!base && (localChanged || command.busy || command.unconfirmed),
+    dirty: !done && !!base && (localChanged || command.busy),
     message: '默认工作时间有尚未保存的修改或待核对提交。',
   });
-  const reread = useGuardedRun({ intent: command, guardOwner: owner, getSubject: () => 'calendar-defaults' });
+  const reread = useGuardedRun({ intent: command, getSubject: () => 'calendar-defaults' });
   async function close(detail) {
     if (command.busy || settlement.loading) return;
     if (
@@ -52,10 +50,9 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
       !(await WorkbenchGuards.confirmLeave({ owner }))
     )
       return;
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
-  const stale = Boolean(base && latest === base && !basis.usable(base.data.write_context.write_token));
+  const stale = Boolean(base && latest === base && command.stale);
   const refreshFailed = Boolean(base && request.error);
   const reason = !base
     ? '请先读取默认工作时间。'
@@ -68,8 +65,11 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
           : '';
   async function save(event) {
     event.preventDefault();
-    if (command.unconfirmed || disabled || reason) return;
-    await command.submit('calendar', 'defaults', 'calendar-defaults', base.data.write_context, { periods });
+    if (disabled || reason) return;
+    await command.submit('calendar', 'defaults', 'calendar-defaults', {
+      periods,
+      expected_default_revision: base.data.default_revision,
+    });
   }
   // 重读默认工作时间：replaceDraft 为真时按新读取重新填写，否则保留草稿、新读取交给核对。读取失败由 request.error 展示并锁住保存；
   // 有未决提交时受守卫的读取先确认离开，读到新设置才放弃原键，失败则保留核对出口。
@@ -108,24 +108,17 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
             {done ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <CommandAction
-              pending={command.unconfirmed}
+            <Button
+              type="submit"
+              form={formId}
+              className="btn primary"
+              icon="save"
               busy={command.busy}
-              locked={disabled}
-              onReplay={command.replay}
+              disabled={disabled || !!review}
+              reason={reason}
             >
-              <Button
-                type="submit"
-                form={formId}
-                className="btn primary"
-                icon="save"
-                busy={command.busy}
-                disabled={disabled || !!review}
-                reason={reason}
-              >
-                保存默认工作时间
-              </Button>
-            </CommandAction>
+              保存默认工作时间
+            </Button>
           )}
         </>
       }

@@ -1,22 +1,21 @@
 import {
-  nonempty,
   failure,
-  parseDecimalText,
-  sameNumText,
-  sameTrimText,
-  isBlankPySpace,
   hasSurroundingPySpace,
-  sameRefSet,
+  isBlankPySpace,
+  parseDecimalText,
   reconcileDraft,
   reconcileNotice,
+  sameNumText,
+  sameRefSet,
+  sameTrimText,
 } from './shared/contract/kit.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
 import {
   DEFAULT_SHIFT_PROFILE_LABEL,
   EMPTY_FIELD_LABEL,
   EMPTY_RELATION_LABEL,
   INACTIVE_REASON_LABELS,
 } from './shared/generated/workbench-terms.generated.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 const nodes = {
   process: { kind: 'part', label: '工艺', icon: 'database', chain: 'input', unit: '项' },
@@ -128,7 +127,7 @@ const stale = (error) => !!error && staleCodes.includes(error.code);
 const fieldErrors = (error) => (error && Array.isArray(error.fields) ? error.fields : []);
 const fieldMessages = (rows, path) =>
   Array.from(new Set(rows.filter((row) => row.path === path).map((row) => row.message)));
-// 后端每份写入上下文都带 capabilities 和 blocked_reasons（web/routes/workbench/write_context.py）；不带 action 的原因对所有动作生效。
+// 后端每份操作权限对象都带 capabilities 和 blocked_reasons（policy_capabilities）；不带 action 的原因对所有动作生效。
 function actionReason(context, kind, action) {
   const name = kind + '.' + action;
   if (context.capabilities[name] !== true) {
@@ -137,13 +136,11 @@ function actionReason(context, kind, action) {
   }
   return '';
 }
-// 列表行的写入上下文只有 capabilities 和 blocked_reasons，不带写令牌（policy_write_context）；
-// 点编辑或删除时弹窗会读这一条的详情拿写令牌，提交前再用 blocked 核对。
 function listBlocked(context, kind, action) {
   return actionReason(context, kind, action);
 }
 function missingContext(context) {
-  return !context || !nonempty(context.write_token) ? '还没读到可以保存的资料，请点「刷新最新资料」后重试。' : '';
+  return !context ? '还没读到可以保存的资料，请点「刷新最新资料」后重试。' : '';
 }
 function blocked(context, kind, action) {
   return missingContext(context) || actionReason(context, kind, action);
@@ -435,6 +432,259 @@ function removedRefs(result) {
 function emptyRelationLabel(field) {
   return field === 'shift_profile_ref' ? DEFAULT_SHIFT_PROFILE_LABEL : EMPTY_RELATION_LABEL;
 }
+// 仅当选项启停状态或工种归属明确已知不可选时标示停用/归属不符；已删除项归独立 deleted 状态，未加载状态（status === null）不谎报。
+function isChoiceUnavailable(field, item) {
+  if (!item || item.deleted) return false;
+  if (field.kind !== 'op_type' && item.status !== null && item.status !== 'active') return true;
+  const category = item.fields && item.fields.category;
+  return Boolean(field.category && category != null && ![field.category, 'both'].includes(category));
+}
+function sameShallow(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
+}
+function mergeChoiceFallbackMeta(previous, fallback) {
+  const prevFields = previous && previous.fields ? previous.fields : {};
+  const nextFields = fallback.fields && Object.keys(fallback.fields).length ? fallback.fields : prevFields;
+  return {
+    ref: fallback.ref,
+    business_code:
+      fallback.business_code !== undefined ? fallback.business_code : previous ? previous.business_code : undefined,
+    label: fallback.label || (previous && previous.label) || '原关联（未在当前选项中）',
+    status: fallback.status != null ? fallback.status : previous ? previous.status : null,
+    fields: nextFields,
+    deleted: Boolean(fallback.deleted),
+  };
+}
+// 仅同步展示资料，绝不授予或提升核实代次（无前序核实记录一律记为 -1）。
+function updateChoiceKnownDisplay(current, items, selectedSet, seq) {
+  let result = null;
+  for (const item of items) {
+    if (!selectedSet.has(item.ref)) continue;
+    const prevEntry = current[item.ref];
+    const existing = prevEntry ? prevEntry.item : null;
+    const merged = {
+      ...mergeChoiceFallbackMeta(existing, item),
+      deleted: Boolean(prevEntry && prevEntry.deleted),
+    };
+    if (
+      !existing ||
+      existing.business_code !== merged.business_code ||
+      existing.label !== merged.label ||
+      existing.status !== merged.status ||
+      !sameShallow(existing.fields, merged.fields)
+    ) {
+      if (!result) result = { ...current };
+      result[item.ref] = {
+        item: merged,
+        seq,
+        deleted: Boolean(prevEntry && prevEntry.deleted),
+        verifiedGen: prevEntry ? prevEntry.verifiedGen : -1,
+      };
+    }
+  }
+  return result || current;
+}
+// 内联目录维护仅在主动删除当前选中项时清空选值；改备注、改名称或停用保留原永久 ref，由核实态决定可否保存。
+function resolveChoiceCatalogValue(changes, value) {
+  if (!value) return value;
+  const chosen = changes.find((item) => item.ref === value);
+  return chosen && chosen.deleted ? '' : value;
+}
+// 将本窗内联目录回执写入 catalogOverlay 与已选项 known，并绑定当前 refreshVersion 代次（不跨后续外层刷新无条件放行）。
+function applyChoiceCatalogChanges({
+  currentKnown,
+  currentOverlay,
+  changes,
+  selectedRefs,
+  seq,
+  overlayGen,
+  refreshVersion,
+}) {
+  const nextKnown = { ...currentKnown };
+  const nextOverlay = { ...currentOverlay };
+  for (const item of changes) {
+    nextOverlay[item.ref] = { ...item, overlayGen, verifiedGen: refreshVersion };
+    if (item.deleted) delete nextKnown[item.ref];
+    else if (selectedRefs.includes(item.ref)) {
+      nextKnown[item.ref] = {
+        item: { ...(nextKnown[item.ref] ? nextKnown[item.ref].item : {}), ...item, deleted: false },
+        seq,
+        deleted: false,
+        verifiedGen: refreshVersion,
+      };
+    }
+  }
+  return { known: nextKnown, catalogOverlay: nextOverlay };
+}
+// 记录用户点选的选项元数据与核实代次：未在当前页/目录回执证实且无前序记录时一律记为 -1。
+function rememberChoiceSelection({ currentKnown, currentOverlay, found, inCurrentPayload, payloadRefreshGen, seq }) {
+  const overlay = currentOverlay[found.ref];
+  const prev = currentKnown[found.ref];
+  const verifiedGen =
+    overlay && !overlay.deleted
+      ? overlay.verifiedGen
+      : inCurrentPayload
+        ? Math.max(payloadRefreshGen, prev ? prev.verifiedGen : -1)
+        : prev
+          ? prev.verifiedGen
+          : -1;
+  return {
+    ...currentKnown,
+    [found.ref]: {
+      item: { ...found, deleted: Boolean(found.deleted) },
+      seq,
+      deleted: Boolean(found.deleted),
+      verifiedGen,
+    },
+  };
+}
+// 响应成功且未越界夹页时核对本次实际请求的 selected_refs：
+// 1) known 仅保留当前仍被选中的条目（彻底消除翻页无界累积）；
+// 2) requestedSelectedRefs 中未在 response.selected/items 出现且无更新目录回执的 ref 标记 deleted: true，绝不按编号偷换新身份；
+// 3) 请求发出后才新选入或有更新目录回执的项保留原条目，绝不被旧响应误标删除。
+function reconcileChoiceResponse({
+  currentKnown,
+  currentOverlay,
+  responseData,
+  requestedSelectedRefs,
+  requestOverlayGen,
+  requestRefreshGen,
+  currentSelectedRefs,
+  seq,
+}) {
+  const selectedByRef = new Map(responseData.selected.map((item) => [item.ref, item]));
+  const itemsByRef = new Map(responseData.items.map((item) => [item.ref, item]));
+  const requestedSet = new Set(requestedSelectedRefs);
+  const nextOverlay = {};
+  for (const [ref, entry] of Object.entries(currentOverlay)) {
+    if (entry.overlayGen > requestOverlayGen) nextOverlay[ref] = entry;
+  }
+  const nextKnown = {};
+  for (const ref of currentSelectedRefs) {
+    const existing = currentKnown[ref];
+    const overlay = nextOverlay[ref];
+    if (overlay) {
+      const merged = existing ? { ...existing.item, ...overlay } : { ...overlay };
+      const isDeleted = Boolean(overlay.deleted);
+      nextKnown[ref] = {
+        item: { ...merged, deleted: isDeleted },
+        seq,
+        deleted: isDeleted,
+        verifiedGen: Math.max(requestRefreshGen, overlay.verifiedGen, existing ? existing.verifiedGen : -1),
+      };
+      continue;
+    }
+    const fresh = selectedByRef.get(ref) || itemsByRef.get(ref);
+    if (fresh) {
+      nextKnown[ref] = {
+        item: { ...fresh, deleted: false },
+        seq,
+        deleted: false,
+        verifiedGen: Math.max(requestRefreshGen, existing ? existing.verifiedGen : -1),
+      };
+      continue;
+    }
+    if (requestedSet.has(ref)) {
+      if (existing && existing.verifiedGen > requestRefreshGen) {
+        nextKnown[ref] = existing;
+      } else {
+        const prevItem = existing ? existing.item : null;
+        nextKnown[ref] = {
+          item: prevItem ? { ...prevItem, deleted: true } : { ref, deleted: true, status: null, fields: {} },
+          seq,
+          deleted: true,
+          verifiedGen: requestRefreshGen,
+        };
+      }
+      continue;
+    }
+    if (existing) nextKnown[ref] = existing;
+  }
+  return { known: nextKnown, catalogOverlay: nextOverlay };
+}
+// 统一计算单个关联选择字段的核实状态：deleted > unavailable > pending/failed > valid。
+function evaluateChoiceVerification({
+  field,
+  selectedRefs,
+  known,
+  catalogOverlay,
+  responseItems,
+  responseSelected,
+  responseRefreshGen,
+  refreshVersion,
+  loading,
+  hasError,
+  originalRefs,
+  fallbackItems,
+  allowOriginalUnavailable = true,
+  hasPendingPayload = false,
+}) {
+  if (!selectedRefs.length) return 'valid';
+  const originalSet = new Set(originalRefs || []);
+  const itemsByRef = new Map((responseItems || []).map((item) => [item.ref, item]));
+  const selectedByRef = new Map((responseSelected || []).map((item) => [item.ref, item]));
+  const fallbackByRef = new Map((fallbackItems || []).map((item) => [item.ref, item]));
+  let hasDeleted = false;
+  let hasUnavailable = false;
+  let hasUnverified = false;
+  for (const ref of selectedRefs) {
+    const overlay = catalogOverlay[ref];
+    const entry = known[ref];
+    const isDeleted = Boolean((overlay && overlay.deleted) || (!overlay && entry && entry.deleted));
+    if (isDeleted) {
+      hasDeleted = true;
+      continue;
+    }
+    const item =
+      overlay ||
+      selectedByRef.get(ref) ||
+      itemsByRef.get(ref) ||
+      (entry && entry.item) ||
+      fallbackByRef.get(ref) ||
+      null;
+    if (item && isChoiceUnavailable(field, item) && !(allowOriginalUnavailable && originalSet.has(ref))) {
+      hasUnavailable = true;
+    }
+    const verified =
+      Boolean(overlay && overlay.verifiedGen >= refreshVersion) ||
+      Boolean(entry && entry.verifiedGen >= refreshVersion) ||
+      (responseRefreshGen >= refreshVersion && (selectedByRef.has(ref) || itemsByRef.has(ref)));
+    if (!verified) hasUnverified = true;
+  }
+  if (hasDeleted) return 'deleted';
+  if (hasUnavailable) return 'unavailable';
+  if (hasUnverified) {
+    if (loading || hasPendingPayload) return 'pending';
+    if (hasError) return 'failed';
+    return 'pending';
+  }
+  return 'valid';
+}
+function choiceVerificationMessage(status) {
+  if (status === 'deleted') return '所选关联项已删除，请重新选择后再保存。';
+  if (status === 'unavailable') return '所选关联项已停用或归属不符，请重新选择后再保存。';
+  if (status === 'failed') return '所选关联项未能确认，请点「刷新选项」重试后再保存。';
+  return '';
+}
+function choiceVerificationReason(statesByKey, fields) {
+  const levels = [
+    ['deleted', '所选关联项已删除，请重新选择后再保存。'],
+    ['unavailable', '所选关联项已停用或归属不符，请重新选择后再保存。'],
+    ['failed', '所选关联项未能确认，请先刷新选项后再保存。'],
+    ['pending', '正在确认所选关联项，请稍候再保存。'],
+  ];
+  for (const [level, message] of levels) {
+    const hit = fields.filter((field) => statesByKey[field.key] === level);
+    if (hit.length) {
+      if (level === 'pending') return message;
+      return hit.map((field) => field.label).join('、') + '：' + message;
+    }
+  }
+  return '';
+}
 const APSResourceContract = {
   nodes,
   statuses,
@@ -454,6 +704,16 @@ const APSResourceContract = {
   fieldLabels,
   fieldValue,
   emptyRelationLabel,
+  isChoiceUnavailable,
+  mergeChoiceFallbackMeta,
+  updateChoiceKnownDisplay,
+  resolveChoiceCatalogValue,
+  applyChoiceCatalogChanges,
+  rememberChoiceSelection,
+  reconcileChoiceResponse,
+  evaluateChoiceVerification,
+  choiceVerificationMessage,
+  choiceVerificationReason,
   draft,
   sameDraft,
   rebaseDraft,
@@ -480,6 +740,16 @@ export {
   fieldLabels,
   fieldValue,
   emptyRelationLabel,
+  isChoiceUnavailable,
+  mergeChoiceFallbackMeta,
+  updateChoiceKnownDisplay,
+  resolveChoiceCatalogValue,
+  applyChoiceCatalogChanges,
+  rememberChoiceSelection,
+  reconcileChoiceResponse,
+  evaluateChoiceVerification,
+  choiceVerificationMessage,
+  choiceVerificationReason,
   draft,
   sameDraft,
   rebaseDraft,

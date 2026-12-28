@@ -6,6 +6,8 @@ import {
   ACTUAL_DELIVERY_COMPLETION_LABELS,
   ACTUAL_DELIVERY_RISK_LABELS,
   BASELINE_KIND_LABELS,
+  BATCH_PRIORITY_LABELS,
+  BATCH_STATUS_LABELS,
   CANDIDATE_STATUS_LABELS,
   CHANGEOVER_SIDE_LABELS,
   COMPARISON_BASELINE_LABEL,
@@ -24,13 +26,17 @@ import {
   EFFORT_ROLE_LABELS,
   EFFORT_STATE_LABELS,
   EXECUTION_STATE_TEXT,
+  MACHINE_DOWNTIME_REASON_LABELS,
+  MERGE_MODE_LABELS,
   METRIC_SCOPE_LABELS,
   NOT_APPLICABLE_LABEL,
+  OP_TYPE_CATEGORY_LABELS,
   PLAN_IMPACT_ATTRIBUTION_LABELS,
   PLAN_IMPACT_COLOR_TIER_LABELS,
   PLAN_IMPACT_REASON_LABELS,
   PREPARATION_ALLOCATION_LABELS,
   PROCESS_FLAG_LABELS,
+  READY_STATUS_LABELS,
   RECOMMENDATION_STATE_LABELS,
   REPORT_ACTION_LABELS,
   REPORT_SOURCE_LABELS,
@@ -39,9 +45,12 @@ import {
   RETENTION_REASON_LABELS,
   SEARCH_STAGE_LABELS,
   SETUP_STATE_LABELS,
+  SKILL_LEVEL_LABELS,
   SORT_STRATEGY_LABELS,
+  SOURCE_TYPE_LABELS,
   STRATEGY_ROLE_LABELS,
   UNSPECIFIED_SUPPLIER_LABEL,
+  YES_NO_LABELS,
 } from './shared/generated/workbench-terms.generated.js';
 
 const sentence = (text) => (/[。！？；]$/.test(text) ? text : text + '。');
@@ -85,15 +94,15 @@ const materialStrategies = Object.freeze({ strict: '等整批物料齐套', stag
 const missingResourcePolicies = Object.freeze({ auto_assign: '自动分配', exclude: '暂不排' });
 const completedPolicies = Object.freeze({ preserve_actuals: '保留开工和完工记录' });
 // 批次优先级与齐套（Batches 与 BatchMaterials 的取值）：批次资料、排产检查、值班台、试调和历史条件共用。
-const batchPriorities = Object.freeze({ normal: '普通', urgent: '急件', critical: '特急' });
-const readyStatuses = Object.freeze({ yes: '齐套', partial: '部分齐套', no: '未齐套' });
+const batchPriorities = BATCH_PRIORITY_LABELS;
+const readyStatuses = READY_STATUS_LABELS;
 // 批次状态：后端按报工台账实时归约的执行进度，批次资料与排产检查的选批共用。“待排”专指值班台的待排批次，不作批次状态。
-const batchStatuses = Object.freeze({ pending: '未开工', processing: '加工中', completed: '已完成' });
+const batchStatuses = BATCH_STATUS_LABELS;
 // 工序来源（BatchOperations.source）。
-const operationSources = Object.freeze({ internal: '自制', external: '外协' });
+const operationSources = SOURCE_TYPE_LABELS;
 // 设备、人员、供应商原资料行的启停状态（历史条件比对保存时的资料行）；资料页按资料类型投影的状态另见 resource-contract。
 const resourceStatuses = Object.freeze({ active: '启用', inactive: '停用', maintain: '停机' });
-const mergeModes = Object.freeze({ separate: '分别设置', merged: '合并设置' });
+const mergeModes = MERGE_MODE_LABELS;
 const primaryMachine = Object.freeze({ no: '否', yes: '是' });
 // 报工执行状态、工时数量依据、保留原因与变更影响词表同源生成自后端。
 const executionStates = EXECUTION_STATE_TEXT;
@@ -105,10 +114,10 @@ const planImpactReasons = PLAN_IMPACT_REASON_LABELS;
 const strategyRoles = STRATEGY_ROLE_LABELS;
 const deliveryIssues = DELIVERY_ISSUE_LABELS;
 
-const yesNo = Object.freeze({ yes: '是', no: '否' });
+const yesNo = YES_NO_LABELS;
 // 保存条件的受控取值按字段登记业务词表；algo_mode.improve 页面保留简短叫法“精细计算”，不与后端完整描述强合。
 // status 只保存在供应商、设备、人员资料行上，共用启停状态词表。
-// 没登记的字段是数字、日期、编号或自由文本（图号、分件编号等），照原值显示；历史条件详情、候选来源记录、计算过程共用。
+// 没登记的字段是数字、日期、编号或自由文本（图号等），照原值显示；历史条件详情、候选来源记录、计算过程共用。
 const conditionValues = Object.freeze({
   sort_strategy: SORT_STRATEGY_LABELS,
   dispatch_mode: DISPATCH_MODE_LABELS,
@@ -150,7 +159,7 @@ function conditionValue(field, value) {
 // 求解阶段：求解内核的 9 个阶段码，运行进度、候选来源与计算过程共用。
 const searchStages = SEARCH_STAGE_LABELS;
 // 排产记录状态（后端 RunState）：值班台、执行排产、排产记录、方案对比、历史与试调来源列表共用。
-// 键序就是排产记录状态筛选的选项顺序；WorkbenchHistoryEntries.state 与 WorkbenchRuns.state 均已由表结构 CHECK 约束。
+// 键序就是排产记录状态筛选的选项顺序；WorkbenchRunJobs.state 已由表结构 CHECK 约束。
 const runStatuses = Object.freeze({
   queued: '等待计算',
   running: '正在计算',
@@ -219,7 +228,7 @@ const WorkbenchTerms = Object.freeze({
   // 指标覆盖与缺项计数的对象单位（member_unit）：方案比较与历史走势共用。
   member_units: Object.freeze({ batch: '批', operation: '道工序', machine: '台设备', operator: '人', record: '项' }),
   // 人员技能等级与主操设备：可操作设备、人员资料文件与关联资料文件共用。
-  skill_levels: Object.freeze({ beginner: '初级', normal: '普通', expert: '熟练' }),
+  skill_levels: SKILL_LEVEL_LABELS,
   primary_machine: primaryMachine,
   resource_views: RESOURCE_VIEW_LABELS,
   resource_metric_labels: Object.freeze({
@@ -286,7 +295,6 @@ const WorkbenchTerms = Object.freeze({
   accept_latest: '已核对，继续编辑',
   personal_calendar: '个人日历',
   name_missing: '名称未填写',
-  shared_operation: '共同工序',
   overdue: '超期',
   current_official: '当前正式',
   historical_official: '历史正式',
@@ -357,7 +365,7 @@ const WorkbenchTerms = Object.freeze({
   search_stage: (value) => searchStages[value],
   process_flag: (flag) => processFlags[flag],
   // 工种归属与外协周期规则：资料、工艺、候选工时依据共用。
-  op_type_categories: Object.freeze({ internal: '自制', external: '外协', both: '自制和外协都可' }),
+  op_type_categories: OP_TYPE_CATEGORY_LABELS,
   merge_modes: mergeModes,
   material_descriptions: Object.freeze({
     strict: '这批全部用料到齐后，再安排工序开工。',
@@ -380,13 +388,7 @@ const WorkbenchTerms = Object.freeze({
   plan_impact_reasons: planImpactReasons,
   strategy_roles: strategyRoles,
   is_retained: (row) => row.retention_reason !== 'none',
-  downtime_reasons: Object.freeze({
-    maintenance: '计划维护',
-    breakdown: '故障停机',
-    power: '停电/能耗',
-    tooling: '换刀/工装',
-    other: '其他',
-  }),
+  downtime_reasons: MACHINE_DOWNTIME_REASON_LABELS,
   // 报工记录的数据完整性：与后端报表、实际甘特导出的叫法一致。complete 在这里是“完整”，不是执行状态的“已完工”。
   data_quality: DATA_QUALITY_TEXT,
   // 交付判断：计划详情、执行排产、值班台、试调共用；与正式计划导出一致。

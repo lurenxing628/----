@@ -78,7 +78,6 @@ function initial(context) {
     'query',
     'focus',
     'as_of',
-    'snapshot_ref',
     'kind',
     'baseline_ref',
   ];
@@ -186,10 +185,10 @@ function Content({ onNavigate, initialContext }) {
   const [locateSeq, setLocateSeq] = React.useState(0);
   const printing = WorkbenchControls.usePrintLayout();
   const printState = React.useRef(false),
-    savedPrintPos = React.useRef(null),
-    restorePrintPos = React.useRef(null);
-  if (printing && !printState.current) savedPrintPos.current = position;
-  if (!printing && printState.current) restorePrintPos.current = savedPrintPos.current;
+    savedPrintTop = React.useRef(null),
+    restorePrintTop = React.useRef(null);
+  if (printing && !printState.current) savedPrintTop.current = position.top;
+  if (!printing && printState.current) restorePrintTop.current = savedPrintTop.current;
   printState.current = printing;
   const board = React.useRef(null),
     detailsPanel = React.useRef(null),
@@ -204,13 +203,7 @@ function Content({ onNavigate, initialContext }) {
   const detailLayout = React.useRef(null),
     isDetailStacked = useDetailStack(detailLayout, '.wb-gantt-detail-layout');
   const defaultWindowApplied = React.useRef(!!seed.persisted);
-  const measuredWidth = React.useRef(null),
-    zoomRef = React.useRef(zoom),
-    restoreRef = React.useRef(restore),
-    modelRef = React.useRef(null);
   const lastPlanRef = React.useRef(seed.scope.plan_ref || null);
-  zoomRef.current = zoom;
-  restoreRef.current = restore;
   const { labelWidth, viewport } = W.dimensions(position.width);
   const patch = (change) =>
     setView((previous) => {
@@ -304,7 +297,7 @@ function Content({ onNavigate, initialContext }) {
   const result = read.result,
     loading = read.loading,
     error = rangeError || read.error;
-  const exported = useAsyncAction([result && result.meta.snapshot_ref]);
+  const exported = useAsyncAction([result && result.meta.as_of, result && result.meta.source_stamp]);
   React.useEffect(
     () => () => {
       cancelAnimationFrame(frame.current);
@@ -348,7 +341,6 @@ function Content({ onNavigate, initialContext }) {
     () => (visible ? M.layoutPrepared(visible, view.collapsed, { printing }) : null),
     [visible, view.collapsed, printing],
   );
-  modelRef.current = model;
   const stats = React.useMemo(() => (data ? M.metrics(data) : null), [data]);
   const taskIndex = prepared && prepared.taskIndex;
   const selectedFact = taskIndex && taskIndex.get(view.selected),
@@ -397,37 +389,35 @@ function Content({ onNavigate, initialContext }) {
     data ? pageContext() : null,
     !!data && !loading && !error && !seed.issue && !restore,
   );
+  const width = viewport * zoom;
   const measure = () => {
     const node = board.current;
     if (!node || printState.current || window.matchMedia('print').matches) return;
-    if (restorePrintPos.current) {
-      node.scrollLeft = restorePrintPos.current.left;
-      node.scrollTop = restorePrintPos.current.top;
-      restorePrintPos.current = null;
+    if (restorePrintTop.current !== null) {
+      node.scrollTop = restorePrintTop.current;
+      restorePrintTop.current = null;
     }
-    const previousWidth = measuredWidth.current;
-    if (
-      previousWidth !== null &&
-      previousWidth !== node.clientWidth &&
-      defaultWindowApplied.current &&
-      !restoreRef.current &&
-      !pending.current &&
-      modelRef.current
-    ) {
-      const previousViewport = W.dimensions(previousWidth).viewport;
-      pending.current = {
-        centerTime: GanttViewport.centerTimeAt({
-          scrollLeft: node.scrollLeft,
-          viewport: previousViewport,
-          trackWidth: previousViewport * zoomRef.current,
-          start: modelRef.current.start,
-          end: modelRef.current.end,
-        }),
-      };
-    }
-    measuredWidth.current = node.clientWidth;
-    setPosition({ left: node.scrollLeft, top: node.scrollTop, width: node.clientWidth, height: node.clientHeight });
+    setPosition((cur) =>
+      cur.left === node.scrollLeft &&
+      cur.top === node.scrollTop &&
+      cur.width === node.clientWidth &&
+      cur.height === node.clientHeight
+        ? cur
+        : { left: node.scrollLeft, top: node.scrollTop, width: node.clientWidth, height: node.clientHeight },
+    );
   };
+  const center = GanttViewport.useGanttCenter(
+    board,
+    {
+      containerWidth: position.width,
+      viewport,
+      trackWidth: width,
+      start: model ? model.start : null,
+      end: model ? model.end : null,
+      printing,
+    },
+    measure,
+  );
   React.useLayoutEffect(() => {
     if (!board.current) return;
     measure();
@@ -435,7 +425,6 @@ function Content({ onNavigate, initialContext }) {
     resize.observe(board.current);
     return () => resize.disconnect();
   }, [data]);
-  const width = viewport * zoom;
   const renderWidth = printing ? GanttPresentation.PRINT_WIDTH : width;
   const renderLeft = printing ? 0 : position.left;
   const renderViewport = printing ? renderWidth : viewport;
@@ -462,29 +451,15 @@ function Content({ onNavigate, initialContext }) {
     };
     if (needExpand) patch({ collapsed: { ...view.collapsed, [target.groupId]: false } });
     setZoom(target.zoom);
-    if (!needExpand && target.zoom === zoom && board.current) {
-      const node = board.current;
-      node.scrollLeft = GanttViewport.scrollLeftForCenterTime({
-        centerTime: target.centerTime,
-        viewport,
-        trackWidth: width,
-        start: model.start,
-        end: model.end,
-      });
-      const focusRow =
-        (target.reportRef && model.reportLocations.get(target.reportRef)) ||
-        (target.taskRef && model.locations.get(target.taskRef)) ||
-        null;
-      if (focusRow)
-        node.scrollTop = GanttViewport.scrollTopForRow({ rowTop: focusRow.top, viewportHeight: node.clientHeight });
-      if (!printing) GanttViewport.revealBoardInPage(node);
-      pending.current = null;
-      measure();
-    }
+    setLocateSeq((n) => n + 1);
   }
   React.useLayoutEffect(() => {
     const node = board.current;
     if (!node || !model || loading || printing) return;
+    if (!center.canLocate()) {
+      measure();
+      return;
+    }
     if (!defaultWindowApplied.current) {
       defaultWindowApplied.current = true;
       const next = W.initial(model);
@@ -515,11 +490,6 @@ function Content({ onNavigate, initialContext }) {
       setZoom(next.zoom);
       if (next.zoom !== zoom) return;
     }
-    // Restore only after the measured width is rendered; the initial width can clamp scrollLeft.
-    if (restore && position.width !== node.clientWidth) {
-      measure();
-      return;
-    }
     if (restore) {
       const nextZoom = W.restoreZoom(restore, model);
       if (nextZoom !== zoom) {
@@ -528,6 +498,7 @@ function Content({ onNavigate, initialContext }) {
       }
       node.scrollLeft = W.restoreLeft(restore, viewport, model, zoom);
       node.scrollTop = restore.top;
+      center.record();
       setRestore(null);
     }
     if (pending.current) {
@@ -579,6 +550,7 @@ function Content({ onNavigate, initialContext }) {
                 : fact.baseline.start;
           node.scrollTop = GanttViewport.scrollTopForRow({ rowTop: row.top, viewportHeight: node.clientHeight });
           node.scrollLeft = Math.max(0, ((at - model.start) / (model.end - model.start)) * width - viewport / 3);
+          center.record();
           if (pending.current.revealPage || pending.current.crossPage) GanttViewport.revealBoardInPage(node);
         }
         if (pending.current.crossPage) pageLocate.consumeLocateBoard();
@@ -600,6 +572,7 @@ function Content({ onNavigate, initialContext }) {
           start: model.start,
           end: model.end,
         });
+        center.record();
         const focusRow =
           (pending.current.focusReport && model.reportLocations.get(pending.current.focusReport)) ||
           (pending.current.focusTask && model.locations.get(pending.current.focusTask)) ||
@@ -612,7 +585,18 @@ function Content({ onNavigate, initialContext }) {
       pending.current = null;
     }
     measure();
-  }, [width, model, restore, position.width, loading, printing, locateSeq, result, pageLocate.scrollRestored]);
+  }, [
+    width,
+    model,
+    restore,
+    position.width,
+    loading,
+    printing,
+    locateSeq,
+    result,
+    pageLocate.scrollRestored,
+    center.canLocate,
+  ]);
   React.useLayoutEffect(() => {
     const target = focusTargetRef.current;
     if (!target || !board.current || !model || printing) return;
@@ -664,6 +648,7 @@ function Content({ onNavigate, initialContext }) {
     const box = W.markBox(mark, model, width);
     if (box.hitLeft < node.scrollLeft + 12 || box.hitLeft + box.hitWidth > node.scrollLeft + viewport - 12) {
       node.scrollLeft = Math.max(0, box.hitLeft - Math.max(12, (viewport - box.hitWidth) / 2));
+      center.record();
     }
     measure();
   }
@@ -684,23 +669,17 @@ function Content({ onNavigate, initialContext }) {
     moveFocusTo(target.row, target.item);
   }
   function zoomTo(next) {
-    if (model) {
-      pending.current = {
-        centerTime: GanttViewport.centerTimeAt({
-          scrollLeft: board.current ? board.current.scrollLeft : position.left,
-          viewport,
-          trackWidth: width,
-          start: model.start,
-          end: model.end,
-        }),
-      };
-    }
+    center.record();
     setZoom(Math.max(1, Math.min(1024, next)));
   }
   function fitView() {
-    pending.current = model ? { centerTime: (model.start + model.end) / 2 } : null;
+    pending.current = null;
     setZoom(1);
-    pan(0);
+    if (board.current) {
+      board.current.scrollLeft = 0;
+      measure();
+    }
+    center.reset(model ? (model.start + model.end) / 2 : null);
   }
   function focusRecent() {
     if (!focusTarget || !focusTarget.available) return;
@@ -719,6 +698,7 @@ function Content({ onNavigate, initialContext }) {
   function pan(left) {
     if (board.current) {
       board.current.scrollLeft = Math.max(0, left);
+      center.record();
       measure();
     }
   }
@@ -808,6 +788,7 @@ function Content({ onNavigate, initialContext }) {
       initialJump.current = false;
       defaultWindowApplied.current = false;
       pending.current = null;
+      center.reset();
       setRestore(null);
       setScope(nextScope);
       setRangeError(null);
@@ -823,6 +804,7 @@ function Content({ onNavigate, initialContext }) {
     initialJump.current = false;
     defaultWindowApplied.current = false;
     pending.current = null;
+    center.reset();
     setRestore(null);
     setNavigationNotice(null);
     setRangeError(null);
@@ -989,7 +971,8 @@ function Content({ onNavigate, initialContext }) {
     patch({ selected: null, report: null, onlySelected: false });
   }
   const exportOptions = () => ({
-    snapshot_ref: result.meta.snapshot_ref,
+    as_of: result.meta.as_of,
+    source_stamp: result.meta.source_stamp,
     format: 'csv',
     local_query: view.query.trim(),
     late_filter: view.late,
@@ -1265,6 +1248,7 @@ function Content({ onNavigate, initialContext }) {
                   style={{ '--fg-label': labelWidth + 'px' }}
                   onScroll={() => {
                     setPick(null);
+                    center.record();
                     cancelAnimationFrame(frame.current);
                     frame.current = requestAnimationFrame(measure);
                   }}
@@ -1397,6 +1381,7 @@ function Content({ onNavigate, initialContext }) {
                     </div>
                   </details>
                   <GanttRouteList
+                    key={selected.task.batch_id}
                     index={graph}
                     targetRef={selected.task.task_ref}
                     loadedRefs={model.taskIndex}
@@ -1404,7 +1389,7 @@ function Content({ onNavigate, initialContext }) {
                     onSelect={locate}
                     collapsible
                   />
-                  {data.gantt_graph.state === 'available' && data.gantt_graph.critical_task_refs.length > 0 && (
+                  {data.gantt_graph.critical_task_refs.length > 0 && (
                     <details
                       className="wb-gantt-detail-section"
                       open={chainOpen}

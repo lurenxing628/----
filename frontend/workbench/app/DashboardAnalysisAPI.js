@@ -1,5 +1,5 @@
 import DashboardContract from './DashboardContract.js';
-import { object, ref48, token32 } from './shared/contract/kit.js';
+import { object, ref48 } from './shared/contract/kit.js';
 
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const isMachineTask = (task) => task.source === 'internal' && Boolean(task.machine_ref);
@@ -11,7 +11,7 @@ function scope(value) {
   C.check(
     object(value) &&
       Object.keys(value).every((key) =>
-        ['section', 'page', 'size', 'snapshot_ref', 'resource_ref', 'locate_batch_ref'].includes(key),
+        ['section', 'page', 'size', 'resource_ref', 'locate_batch_ref'].includes(key),
       ) &&
       sections.includes(value.section) &&
       count(value.page) &&
@@ -20,7 +20,6 @@ function scope(value) {
       count(value.size) &&
       value.size >= 1 &&
       value.size <= 100 &&
-      (value.snapshot_ref === undefined || token32(value.snapshot_ref)) &&
       (value.section === 'resource_days' ? ref48(value.resource_ref) : value.resource_ref === undefined) &&
       (value.locate_batch_ref === undefined || (value.section === 'timeline' && ref48(value.locate_batch_ref))),
     '影响分析的页码或范围无效，请重新选择。',

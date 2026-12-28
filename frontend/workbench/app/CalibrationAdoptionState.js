@@ -3,7 +3,8 @@ import A from './CalibrationAdoptionAPI.js';
 import RunAdoptionAPI from './RunAdoptionAPI.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
-import { useIntentKey, useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
+import { useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
+import T from './shared/network/transport.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
@@ -26,8 +27,6 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
   const [result, setResult] = React.useState(null);
   const [busy, setBusy] = React.useState(false),
     [failure, setFailure] = React.useState(NO_FAILURE);
-  const intentKey = useIntentKey('calibration');
-  const unconfirmed = intentKey.unconfirmed;
   const mounted = React.useRef(false),
     lock = React.useRef(false),
     source = React.useRef(null);
@@ -61,59 +60,46 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     : !detail || loading || stale
       ? '请先读取有效的所选模板和完工记录。'
       : '';
-  // 结束上一笔已确定的采用失败；结果未知（未决）时不清，原键与它的错误留给重放。
+  // 结束上一笔采用失败反馈。
   const clearRejection = React.useCallback(() => {
-    if (!intentKey.isUnconfirmed()) setFailure(NO_FAILURE);
-  }, [intentKey.isUnconfirmed]);
+    setFailure(NO_FAILURE);
+  }, []);
   // 采用预检经发布门。重检被服务端明确否决或判旧（含预检回包发现模板依据已变的 calibration_source_changed）由发布门撤下预检，
   // 结果未知的失败（500、超时）保留；新预检发布即结束上一笔采用失败（clearRejection），刷新所选模板以 null 交接，不清。
-  // 预检不收填写，经办人与原因随确认送出：确认被明确拒绝（rejection，判据见 RunAdoptionAPI.invalidatesAdoptionPreview）按票撤下这份预检，
+  // 预检不收填写，经办人与原因随确认送出：确认被明确拒绝（rejection，判据见 RunAdoptionAPI.invalidatesAdoptionPreview）按预检编号撤下这份预检，
   // 只有这两项的字段错误能在窗内改正后凭同一份预检重发。
   const sessionIntent = React.useMemo(
     () => ({
-      isUnconfirmed: intentKey.isUnconfirmed,
-      frozen: intentKey.frozen,
-      abandon: intentKey.abandon,
       runRefresh: refreshLock.runRefresh,
       rejection: failure.rejection,
       clearRejection,
     }),
-    [
-      intentKey.isUnconfirmed,
-      intentKey.frozen,
-      intentKey.abandon,
-      refreshLock.runRefresh,
-      failure.rejection,
-      clearRejection,
-    ],
+    [refreshLock.runRefresh, failure.rejection, clearRejection],
   );
   const previewSession = usePublishedPreview({
     intent: sessionIntent,
-    guardOwner: guardId,
     getSubject: () => selected,
-    tokenOf: (value) => value.write_context.write_token,
   });
   const rawPreview = previewSession.value;
-  // 模板离开筛选后不再把旧预检当可采用的结论；未确收的重放用冻结的原键，不靠它。
+  // 模板离开筛选后不再把旧预检当可采用的结论。
   const preview =
     rawPreview &&
     !lifecycle.inactive &&
-    (unconfirmed ||
-      (rawPreview.suggestion.template_operation_ref === selected &&
-        (!suggestion || equal(A.binding(suggestion), A.binding(rawPreview.suggestion)))))
+    rawPreview.suggestion.template_operation_ref === selected &&
+    (!suggestion || equal(A.binding(suggestion), A.binding(rawPreview.suggestion)))
       ? rawPreview
       : null;
   const effectiveBusy = busy || previewSession.loading || refreshLock.refreshing || settlement.loading;
-  // 离开守卫只看在途的采用提交、结果未决与没提交的填写：开窗自动预检和刷新所选模板都是只读读取，不算；
+  // 离开守卫只看在途的采用提交与没提交的填写：开窗自动预检和刷新所选模板都是只读读取，不算；
   // 填写只算填了的原因或偏离初值的经办人；确收以后（含写后重读期间）服务端已落盘，也不算。
   const draftDirty = Boolean(draft.reason) || memory.changed(draft.declared_operator);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: open && lifecycle.guardDirty(draftDirty, { done: Boolean(result), busy, unconfirmed }),
-    message: unconfirmed ? '上次定额采用结果尚未确认，离开前请先核对。' : '模板定额采用原因或经办人尚未提交。',
+    dirty: open && lifecycle.guardDirty(draftDirty, { done: Boolean(result), busy }),
+    message: '模板定额采用原因或经办人尚未提交。',
   });
   source.current = { detail, loading: Boolean(loading), stale };
-  // 宿主换上新读到的详情（含「刷新所选模板」落到页面时同票读到的详情），说明所选模板仍在当前筛选里，恢复可编辑；这是恢复的唯一入口。
+  // 宿主换上新读到的详情（含「刷新所选模板」落到页面时同版读到的详情），说明所选模板仍在当前筛选里，恢复可编辑；这是恢复的唯一入口。
   const seenDetailRef = React.useRef(detail);
   React.useLayoutEffect(() => {
     if (detail && detail !== seenDetailRef.current) lifecycle.markActive();
@@ -131,20 +117,17 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     prevSubjectRef.current = selected;
     if (bindingKey !== null) prevBindingKey.current = bindingKey;
     else if (selected !== prevSubject) prevBindingKey.current = null;
-    if (resultRef.current !== null || intentKey.isUnconfirmed()) return;
+    if (resultRef.current !== null) return;
     if (selected !== prevSubject && prevSubject !== null) {
-      intentKey.clear();
       previewSession.clear();
       setFailure(NO_FAILURE);
       setDraft(freshDraft());
     } else if (bindingKey !== null && prevBinding !== null && bindingKey !== prevBinding) {
-      intentKey.clear();
       previewSession.clear();
     }
   }, [selected, bindingKey, previewSession.clear]);
   React.useEffect(() => {
-    if (!stale || resultRef.current !== null || intentKey.isUnconfirmed()) return;
-    intentKey.clear();
+    if (!stale || resultRef.current !== null) return;
     previewSession.clear();
   }, [stale, previewSession.clear]);
 
@@ -183,34 +166,8 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
       { canCommit: () => staged.commit() },
     );
   }
-  async function dispatchAdopt(entry) {
-    const { preview: frozenPreview, values } = entry.payload;
-    lock.current = true;
-    setBusy(true);
-    setFailure(NO_FAILURE);
-    previewSession.clearError();
-    try {
-      const value = await A.adopt(frozenPreview, entry.writeToken, values, entry.requestKey);
-      intentKey.settle(null);
-      memory.confirmed(values.declared_operator);
-      if (mounted.current) {
-        resultRef.current = value;
-        previewSession.clear();
-        setResult(value);
-      }
-    } catch (e) {
-      intentKey.settle(e);
-      if (mounted.current) {
-        if (isEntityNotFound(e)) lifecycle.markOutOfScope();
-        setFailure(commandFailure(e, entry.writeToken, RunAdoptionAPI.invalidatesAdoptionPreview(e)));
-      }
-    } finally {
-      lock.current = false;
-      if (mounted.current) setBusy(false);
-    }
-  }
   async function submit() {
-    if (lock.current || refreshLock.isRefreshing() || previewSession.loading || intentKey.isUnconfirmed()) return;
+    if (lock.current || refreshLock.isRefreshing() || previewSession.loading) return;
     if (openReason || !preview || !preview.validation.can_adopt) return;
     let values;
     try {
@@ -220,15 +177,29 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
       setFailure({ ...NO_FAILURE, error: e });
       return;
     }
-    const entry = intentKey.acquire(preview.write_context.write_token, { preview, values });
-    return dispatchAdopt(entry);
-  }
-  async function replay() {
-    if (lock.current || refreshLock.isRefreshing() || previewSession.loading || !intentKey.isUnconfirmed()) return;
-    return intentKey.runReplay(dispatchAdopt, (e, entry) => {
-      previewSession.clearError();
-      if (mounted.current) setFailure(commandFailure(e, entry.writeToken, false));
-    });
+    const frozenPreview = preview;
+    const requestKey = T.requestKey('calibration');
+    lock.current = true;
+    setBusy(true);
+    setFailure(NO_FAILURE);
+    previewSession.clearError();
+    try {
+      const value = await A.adopt(frozenPreview, values, requestKey);
+      memory.confirmed(values.declared_operator);
+      if (mounted.current) {
+        resultRef.current = value;
+        previewSession.clear();
+        setResult(value);
+      }
+    } catch (e) {
+      if (mounted.current) {
+        if (isEntityNotFound(e)) lifecycle.markOutOfScope();
+        setFailure(commandFailure(e, frozenPreview.preview_ref, RunAdoptionAPI.invalidatesAdoptionPreview(e)));
+      }
+    } finally {
+      lock.current = false;
+      if (mounted.current) setBusy(false);
+    }
   }
   // 开窗即自动预检：预检不收填写，不必等原因和经办人。
   function openDialog() {
@@ -258,7 +229,6 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     )
       return;
     if (!settlement.dismiss(() => setNotice({ receipt: resultRef.current, leftScope: false }))) return;
-    intentKey.abandon();
     finish();
   }
 
@@ -272,7 +242,6 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     preview,
     busy: effectiveBusy,
     submitting: busy,
-    unconfirmed,
     error: shownError,
     inactive: lifecycle.inactive,
     openReason,
@@ -283,7 +252,6 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     inspect,
     refresh,
     submit,
-    replay,
     close,
   };
 }

@@ -1,13 +1,11 @@
-import { Button, CommandAction, ErrorBox, Icon, Modal, Status, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Icon, Modal, Status, useFormErrorReveal } from './ResourceControls.jsx';
 import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
-import { rejectSent } from './shared/session/command-session.js';
-import { useGuardedRun, usePublishedPreview } from './shared/session/preview-session.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -15,8 +13,6 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 const levels = Object.entries(WorkbenchTerms.skill_levels),
   primaries = Object.entries(WorkbenchTerms.primary_machine);
 const display = (key, value) => (key === 'skill_level' ? levels : primaries).find(([item]) => item === value)[1];
-const fields = (rows) =>
-  rows.map(({ machine_ref, skill_level, is_primary }) => ({ machine_ref, skill_level, is_primary }));
 // 设备关联草稿：rows 是本窗每台设备的属性草稿（取消勾选的设备也留着，再勾回时沿用），selected 是要提交的关系。
 const permissionDraft = (rows) => ({ rows, selected: new Set(rows.map((row) => row.machine_ref)) });
 function samePermissionRows(a, b) {
@@ -26,6 +22,50 @@ function samePermissionRows(a, b) {
     const other = rightByRef.get(row.machine_ref);
     return Boolean(other && row.skill_level === other.skill_level && row.is_primary === other.is_primary);
   });
+}
+function operatorPermissionChanges(originalRows, currentRows, filter) {
+  const origByRef = new Map(originalRows.map((row) => [row.machine_ref, row]));
+  const currByRef = new Map(currentRows.map((row) => [row.machine_ref, row]));
+  const changes = [];
+  const isHidden = (row) => Boolean(filter && !`${row.business_code} ${row.label}`.toLowerCase().includes(filter));
+  for (const row of currentRows) {
+    const prev = origByRef.get(row.machine_ref);
+    if (!prev) {
+      changes.push({
+        machine_ref: row.machine_ref,
+        business_code: row.business_code,
+        label: row.label,
+        op: 'add',
+        before_state: null,
+        after_state: { skill_level: row.skill_level, is_primary: row.is_primary },
+        hiddenByFilter: isHidden(row),
+      });
+    } else if (prev.skill_level !== row.skill_level || prev.is_primary !== row.is_primary) {
+      changes.push({
+        machine_ref: row.machine_ref,
+        business_code: row.business_code,
+        label: row.label,
+        op: 'update',
+        before_state: { skill_level: prev.skill_level, is_primary: prev.is_primary },
+        after_state: { skill_level: row.skill_level, is_primary: row.is_primary },
+        hiddenByFilter: isHidden(row),
+      });
+    }
+  }
+  for (const prev of originalRows) {
+    if (!currByRef.has(prev.machine_ref)) {
+      changes.push({
+        machine_ref: prev.machine_ref,
+        business_code: prev.business_code,
+        label: prev.label,
+        op: 'remove',
+        before_state: { skill_level: prev.skill_level, is_primary: prev.is_primary },
+        after_state: null,
+        hiddenByFilter: isHidden(prev),
+      });
+    }
+  }
+  return changes;
 }
 function mergePermissionRows(localRows, prevRows, freshRows) {
   const prevByRef = new Map(prevRows.map((row) => [row.machine_ref, row]));
@@ -140,61 +180,67 @@ function MachineGroup({ group, filter, selectedRefs, disabled, onToggle }) {
     </fieldset>
   );
 }
-// basis：宿主 ResourceWorkspace 按人员详情读取的写入依据持有者。人员详情票由它持有，本窗初读取它、重读发布给它；
-// 预检签出的确认票由本窗的预检会话持有。base 是设备关联草稿所依据的那次人员详情读取，读到新资料后由用户采用。
-function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedback }) {
+// detailResult：宿主 ResourceWorkspace 当前的人员详情读取；base 是设备关联草稿所依据的那次读取，读到新资料后由用户采用。
+// 本窗本地计算差异清单并展示「本次变更确认」（跨筛选未显示项标「当前筛选未显示」），确认后单次 POST 提交稀疏 changes。
+function OperatorMachinePermissions({
+  detailResult,
+  detailLoadFailed,
+  onDetailRefreshed,
+  onDetailLoadFailed,
+  command,
+  onClose,
+  settlement,
+  Feedback,
+}) {
   const api = APSResourceAPI.forNamespace('resources');
-  const [base, setBase] = React.useState(() => basis.current);
+  const [base, setBase] = React.useState(() => detailResult);
   const current = base.data;
   const lifecycle = useSubjectLifecycle(current.ref);
   const original = current.relationships.machine_permissions;
   const [draft, setDraft] = React.useState(() => permissionDraft(original));
   const [search, setSearch] = React.useState('');
+  const [confirming, setConfirming] = React.useState(false);
   const [error, setError] = React.useState(null);
   const bodyRef = React.useRef(null),
+    confirmRef = React.useRef(null),
     previewErrorRef = React.useRef(null),
     commandFeedbackRef = React.useRef(null);
   const guardId = 'operator-machine-permissions-' + React.useId();
-  // 预检送人员详情票，确认送预检签出的确认票；确认被拒或重检被服务端明确否决时由预检会话撤下预检（规则见 preview-session.js）。
-  const previewSession = usePublishedPreview({
-    intent: command,
-    guardOwner: guardId,
-    getSubject: () => current.ref,
-    tokenOf: (value) => value.write_context.write_token,
-  });
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => current.ref });
-  const preview = previewSession.value,
-    busy = previewSession.loading || reread.loading;
+  const reread = useGuardedRun({ intent: command, getSubject: () => current.ref });
+  const busy = reread.loading;
   const done = command.phase === 'done',
     disabled = busy || command.busy || done,
-    editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
+    editLocked = disabled || lifecycle.inactive;
   // 全部候选设备与工种一次读全（不分页）；跟着草稿所依据的人员详情读取重读，草稿里的设备都在候选里。
   const read = useQuery((signal) => api.machinePermissionChoices(current.ref, signal), [base]);
   const groups = React.useMemo(() => (read.result ? machineGroups(read.result) : []), [read.result]);
   const filter = search.trim().toLowerCase();
-  const shownError = error || previewSession.error;
-  useFormErrorReveal({ error: [error, previewSession.error], scopeRef: bodyRef, feedbackRef: previewErrorRef });
+  useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef: previewErrorRef });
   useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
-  // 待采用的最新资料是派生的：持有者现值不是草稿所依据的那次读取；重读进行中或最近一次重读失败时不提供采用。
-  const review = !reread.loading && !basis.loadFailed && basis.current !== base ? basis.current.data : null;
-  // 人员详情票被明确判过期（预检或保存时）由登记表记着；预检报“所选设备已不存在”等 404 只在本次错误里提示。
-  const stale = !basis.usable(current.write_context.write_token) || (!lifecycle.retired && C.stale(shownError));
+  React.useEffect(() => {
+    if (confirming && confirmRef.current) confirmRef.current.scrollIntoView({ block: 'nearest' });
+  }, [confirming]);
+  // 待采用的最新资料是派生的：宿主现值不是草稿所依据的那次读取；重读进行中或最近一次重读失败时不提供采用。
+  const review = !reread.loading && !detailLoadFailed && detailResult !== base ? detailResult.data : null;
+  const stale =
+    (!lifecycle.retired && command.stale && detailResult === base) || (!lifecycle.retired && C.stale(error));
   const reason = lifecycle.retired
     ? '当前人员已删除或不存在，请关闭弹窗。'
-    : basis.loadFailed
+    : detailLoadFailed
       ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
       : review
-        ? '已读取最新设备关联，请先采用最新资料后再预检。'
+        ? '已读取最新设备关联，请先采用最新资料后再保存。'
         : stale
-          ? '人员设备关联已变化，请先刷新最新资料核对后再预检。'
+          ? '人员设备关联已变化，请先刷新最新资料核对后再保存。'
           : '';
   // 要提交的关系：勾选集合里各台设备的属性草稿。
   const rows = React.useMemo(() => draft.rows.filter((row) => draft.selected.has(row.machine_ref)), [draft]);
+  const changes = React.useMemo(() => operatorPermissionChanges(original, rows, filter), [original, rows, filter]);
   const dirty = React.useMemo(() => !samePermissionRows(rows, original), [rows, original]);
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: lifecycle.guardDirty(dirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '可操作设备有尚未保存的修改或待核对提交。',
+    dirty: lifecycle.guardDirty(dirty, { done, busy: command.busy }),
+    message: '可操作设备有尚未保存的修改。',
   });
   async function close(detail) {
     if ((disabled && !done) || settlement.loading) return;
@@ -203,8 +249,6 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
       !(await WorkbenchGuards.confirmLeave({ owner }))
     )
       return;
-    previewSession.cancel();
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
   function resetCommand() {
@@ -213,7 +257,7 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
   function change(next) {
     if (!command.stale) resetCommand();
     setDraft(next);
-    previewSession.clear();
+    setConfirming(false);
     setError(null);
   }
   function edit(ref, key, value) {
@@ -242,25 +286,24 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
       : [];
     change({ rows: draft.rows.concat(added), selected });
   }
-  // 重读人员详情并发布给宿主的持有者；成功后旧预检作废。只有人员详情 404 才说明这个人已不存在。
+  // 重读人员详情并发布给宿主；只有人员详情 404 才说明这个人已不存在。
   async function reload() {
     if (disabled || lifecycle.retired) return;
     await reread.run(
       (signal) => {
         setError(null);
-        previewSession.clearError();
         return api.detail('operator', current.ref, signal);
       },
       {
         onCommit: (latest) => {
-          basis.publish(latest);
-          previewSession.clear();
+          onDetailRefreshed(latest);
+          setConfirming(false);
         },
         onError: (problem) => {
           if (isEntityNotFound(problem)) {
             lifecycle.retire();
-            if (!command.isUnconfirmed()) previewSession.clear();
-          } else basis.fail();
+            setConfirming(false);
+          } else onDetailLoadFailed();
           setError(problem);
         },
       },
@@ -271,47 +314,31 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
     resetCommand();
     const merged = mergePermissionRows(rows, original, review.relationships.machine_permissions);
     const mergedRefs = new Set(merged.rows.map((row) => row.machine_ref));
-    setBase(basis.current);
+    setBase(detailResult);
     setDraft({
       rows: merged.rows.concat(draft.rows.filter((row) => !mergedRefs.has(row.machine_ref))),
       selected: mergedRefs,
     });
-    previewSession.clear();
+    setConfirming(false);
     setError(merged.notice ? failure(merged.notice) : null);
   }
-  async function inspect() {
+  function openConfirm() {
     if (disabled || reason || lifecycle.inactive) return;
-    const token = current.write_context.write_token;
-    await previewSession.run(
-      (signal) => {
-        setError(null);
-        return api.machinePermissionsPreview(
-          current.ref,
-          { machine_permissions: fields(rows), write_token: token },
-          signal,
-        );
-      },
-      {
-        // 送出的人员详情票被明确判过期就登记它；404 可能只是所选设备已不存在，不连坐人员详情票。
-        onError: (problem) => rejectSent(command.ledger, token, problem),
-      },
-    );
-  }
-  async function replay() {
-    if (disabled || !command.unconfirmed) return;
     setError(null);
-    previewSession.clearError();
-    await command.replay();
+    setConfirming(true);
   }
   function confirmPermissions() {
-    if (disabled || reason || lifecycle.inactive || !preview) return;
+    if (disabled || reason || lifecycle.inactive) return;
     setError(null);
-    previewSession.clearError();
-    command.submit('operator', 'machine_permissions', current.ref, preview.write_context, {
-      preview_ref: preview.preview_ref,
+    command.submit('operator', 'machine_permissions', current.ref, {
+      changes: changes.map(({ machine_ref, op, before_state, after_state }) => ({
+        machine_ref,
+        op,
+        before_state,
+        after_state,
+      })),
     });
   }
-  const changed = preview ? preview.rows.filter((row) => row.result !== 'unchanged') : [];
   const anyShown =
     !filter ||
     groups.some((group) =>
@@ -330,19 +357,22 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             <Button onClick={close} disabled={command.busy || busy || settlement.loading}>
               {done || lifecycle.inactive ? '关闭' : '取消'}
             </Button>
+            {!done && confirming && (
+              <Button disabled={disabled || lifecycle.inactive} onClick={() => setConfirming(false)}>
+                返回修改
+              </Button>
+            )}
             {!done && (
-              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replay}>
-                <Button
-                  icon={preview ? 'save' : 'list-checks'}
-                  className="btn primary"
-                  reason={busy ? undefined : reason}
-                  busy={preview ? command.busy : previewSession.loading}
-                  disabled={disabled || lifecycle.inactive}
-                  onClick={preview ? confirmPermissions : inspect}
-                >
-                  {preview ? '确认保存设备关联' : '预检变更'}
-                </Button>
-              </CommandAction>
+              <Button
+                icon="save"
+                className="btn primary"
+                reason={busy ? undefined : reason}
+                busy={confirming && command.busy}
+                disabled={disabled || lifecycle.inactive}
+                onClick={confirming ? confirmPermissions : openConfirm}
+              >
+                {confirming ? '确认保存' : '保存设备关联'}
+              </Button>
             )}
           </>
         }
@@ -437,22 +467,32 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             </table>
             {!rows.length && <p className="muted">尚未设置可操作设备。</p>}
           </div>
-          {preview && !done && (
-            <section className="wb-permission-preview" aria-label="设备关联变更预检">
-              <h3>本次变更</h3>
-              {changed.length ? (
+          {confirming && !done && (
+            <section ref={confirmRef} className="wb-permission-preview" aria-label="本次变更确认">
+              <h3>本次变更确认（共 {changes.length} 项）</h3>
+              {changes.length ? (
                 <ul>
-                  {changed.map((row) => (
-                    <li key={row.entity_ref}>
-                      <strong>{{ new: '新增关联', delete: '解除关联', update: '修改关联' }[row.result]}</strong>：
-                      {row.business_code} · {row.label}
-                      {row.result === 'update' &&
-                        Object.entries(row.changes).map(([key, pair]) => (
-                          <span key={key}>
-                            ；{key === 'skill_level' ? '技能等级' : '主操设备'}：{display(key, pair.before)} →{' '}
-                            {display(key, pair.after)}
-                          </span>
-                        ))}
+                  {changes.map((item) => (
+                    <li key={item.machine_ref}>
+                      <strong>{{ add: '新增关联', remove: '解除关联', update: '修改关联' }[item.op]}</strong>：
+                      {item.business_code} · {item.label}
+                      {item.op === 'update' && (
+                        <>
+                          {item.before_state.skill_level !== item.after_state.skill_level && (
+                            <span>
+                              ；技能等级：{display('skill_level', item.before_state.skill_level)} →{' '}
+                              {display('skill_level', item.after_state.skill_level)}
+                            </span>
+                          )}
+                          {item.before_state.is_primary !== item.after_state.is_primary && (
+                            <span>
+                              ；主操设备：{display('is_primary', item.before_state.is_primary)} →{' '}
+                              {display('is_primary', item.after_state.is_primary)}
+                            </span>
+                          )}
+                        </>
+                      )}
+                      {item.hiddenByFilter && <span className="wb-badge warn">当前筛选未显示</span>}
                     </li>
                   ))}
                 </ul>
@@ -462,11 +502,11 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
               <p className="muted">保存后，新的资源分配按这份设备关联判断；已保存的计划和报工记录保留。</p>
             </section>
           )}
-          <ErrorBox ref={previewErrorRef} error={shownError} />
+          <ErrorBox ref={previewErrorRef} error={error} />
           <div ref={commandFeedbackRef}>
             <Feedback command={command} settlement={settlement} />
           </div>
-          {!done && (basis.loadFailed || shownError || command.error || stale) && (
+          {!done && (detailLoadFailed || error || command.error || stale) && (
             <Button icon="refresh-cw" busy={reread.loading} disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
             </Button>
@@ -492,6 +532,39 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
 const authorizedRefs = (operators) =>
   new Set(operators.filter((row) => row.authorization !== null).map((row) => row.operator_ref));
 const sameSet = (a, b) => a.size === b.size && Array.from(a).every((item) => b.has(item));
+function machineOperatorChanges(operators, selectedRefs, filter) {
+  const changes = [];
+  const isHidden = (row) => Boolean(filter && !`${row.business_code} ${row.label}`.toLowerCase().includes(filter));
+  for (const row of operators) {
+    const had = row.authorization !== null;
+    const has = selectedRefs.has(row.operator_ref);
+    if (!had && has) {
+      changes.push({
+        operator_ref: row.operator_ref,
+        business_code: row.business_code,
+        label: row.label,
+        op: 'add',
+        before_state: null,
+        after_state: { skill_level: 'normal', is_primary: 'no' },
+        hiddenByFilter: isHidden(row),
+      });
+    } else if (had && !has) {
+      changes.push({
+        operator_ref: row.operator_ref,
+        business_code: row.business_code,
+        label: row.label,
+        op: 'remove',
+        before_state: {
+          skill_level: row.authorization.skill_level,
+          is_primary: row.authorization.is_primary,
+        },
+        after_state: null,
+        hiddenByFilter: isHidden(row),
+      });
+    }
+  }
+  return changes;
+}
 // 设备侧三方合并：远端已解除的授权绝不复活，远端新授权的人员保留不误删；已不在最新候选中的本地新增给出冲突提示。
 function mergeOperatorSelection(localSet, prevOperators, freshOperators) {
   const prevAuth = authorizedRefs(prevOperators);
@@ -558,28 +631,25 @@ function OperatorGroup({ title, operators, filter, selectedRefs, disabled, onTog
     </fieldset>
   );
 }
-// 设备详情反向勾选人员：开窗自读该设备的全部现有授权人员（含停用、技能不匹配）与启用且合格的可新增候选，
-// 写票与列表同出一次读取；提交整份人员清单，已有人员保留原技能等级与主操，新勾人员按普通、非主操新增。
+// 设备详情反向勾选人员：开窗自读该设备的全部现有授权人员（含停用、技能不匹配）与启用且合格的可新增候选；
+// 本地计算差异清单并展示「本次变更确认」（跨筛选未显示项标「当前筛选未显示」），确认后单次 POST 提交稀疏 changes。
 function MachineOperatorPermissions({ entity, command, onClose, settlement, Feedback }) {
   const api = APSResourceAPI.forNamespace('resources');
   const lifecycle = useSubjectLifecycle(entity.ref);
-  const basis = useWriteBasis(command.ledger, null);
+  const [latestRead, setLatestRead] = React.useState(null);
+  const [readLoadFailed, setReadLoadFailed] = React.useState(false);
   const [base, setBase] = React.useState(null);
   const [autoRead, setAutoRead] = React.useState({ loading: true, error: null });
   const [selected, setSelected] = React.useState(() => new Set());
   const [search, setSearch] = React.useState('');
+  const [confirming, setConfirming] = React.useState(false);
   const [error, setError] = React.useState(null);
   const bodyRef = React.useRef(null),
+    confirmRef = React.useRef(null),
     previewErrorRef = React.useRef(null),
     commandFeedbackRef = React.useRef(null);
   const guardId = 'machine-operator-permissions-' + React.useId();
-  const previewSession = usePublishedPreview({
-    intent: command,
-    guardOwner: guardId,
-    getSubject: () => entity.ref,
-    tokenOf: (value) => value.write_context.write_token,
-  });
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
+  const reread = useGuardedRun({ intent: command, getSubject: () => entity.ref });
   const autoSeq = React.useRef(0),
     autoController = React.useRef(null);
   function cancelAutoRead() {
@@ -599,7 +669,8 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
       (latest) => {
         if (autoSeq.current !== seq) return;
         autoController.current = null;
-        basis.publish(latest);
+        setLatestRead(latest);
+        setReadLoadFailed(false);
         setBase(latest);
         setSelected(authorizedRefs(latest.data.operators));
         setAutoRead({ loading: false, error: null });
@@ -608,7 +679,7 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
         if (autoSeq.current !== seq) return;
         autoController.current = null;
         if (isEntityNotFound(problem)) lifecycle.retire();
-        else basis.fail();
+        else setReadLoadFailed(true);
         setAutoRead({ loading: false, error: problem });
       },
     );
@@ -617,6 +688,9 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     readInitial();
     return cancelAutoRead;
   }, [entity.ref]);
+  React.useEffect(() => {
+    if (confirming && confirmRef.current) confirmRef.current.scrollIntoView({ block: 'nearest' });
+  }, [confirming]);
   const data = base && base.data;
   const operators = data ? data.operators : [];
   const originalRefs = React.useMemo(() => authorizedRefs(operators), [operators]);
@@ -627,36 +701,39 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     }),
     [operators],
   );
-  const preview = previewSession.value;
-  const busy = autoRead.loading || previewSession.loading || reread.loading;
+  const busy = autoRead.loading || reread.loading;
   const done = command.phase === 'done',
     disabled = busy || command.busy || done;
-  const editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive || !data;
+  const editLocked = disabled || lifecycle.inactive || !data;
   const filter = search.trim().toLowerCase();
-  const shownError = error || previewSession.error || autoRead.error;
-  useFormErrorReveal({ error: [error, previewSession.error], scopeRef: bodyRef, feedbackRef: previewErrorRef });
+  const shownError = error || autoRead.error;
+  useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef: previewErrorRef });
   useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
   const review =
-    !autoRead.loading && !reread.loading && !basis.loadFailed && basis.current !== null && basis.current !== base
-      ? basis.current
+    !autoRead.loading && !reread.loading && !readLoadFailed && latestRead !== null && latestRead !== base
+      ? latestRead
       : null;
   const stale =
-    Boolean(data && !basis.usable(data.write_context.write_token)) || (!lifecycle.retired && C.stale(shownError));
+    (!lifecycle.retired && Boolean(data && command.stale && latestRead === base)) ||
+    (!lifecycle.retired && C.stale(shownError));
   const reason = lifecycle.retired
     ? '当前设备已删除或不存在，请关闭。'
-    : !data || basis.loadFailed
+    : !data || readLoadFailed
       ? '最新人员关联尚未读取成功，请再次刷新或取消关闭。'
       : review
-        ? '已读取最新人员关联，请先采用最新资料后再预检。'
+        ? '已读取最新人员关联，请先采用最新资料后再保存。'
         : stale
-          ? '设备人员关联已变化，请先刷新最新资料核对后再预检。'
+          ? '设备人员关联已变化，请先刷新最新资料核对后再保存。'
           : '';
-  const selectedList = React.useMemo(() => Array.from(selected).sort(), [selected]);
+  const changes = React.useMemo(
+    () => machineOperatorChanges(operators, selected, filter),
+    [operators, selected, filter],
+  );
   const dirty = React.useMemo(() => Boolean(data) && !sameSet(selected, originalRefs), [data, selected, originalRefs]);
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: lifecycle.guardDirty(dirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '可操作人员有尚未保存的修改或待核对提交。',
+    dirty: lifecycle.guardDirty(dirty, { done, busy: command.busy }),
+    message: '可操作人员有尚未保存的修改。',
   });
   async function close(detail) {
     if ((disabled && !done) || settlement.loading) return;
@@ -666,8 +743,6 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     )
       return;
     cancelAutoRead();
-    previewSession.cancel();
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
   function resetCommand() {
@@ -688,7 +763,7 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     if (!mutated) return;
     if (!command.stale) resetCommand();
     setSelected(next);
-    previewSession.clear();
+    setConfirming(false);
     setError(null);
   }
   async function reload() {
@@ -698,23 +773,23 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
         cancelAutoRead();
         setAutoRead({ loading: false, error: null });
         setError(null);
-        previewSession.clearError();
         return api.operatorPermissions(entity.ref, signal);
       },
       {
         onCommit: (latest) => {
-          basis.publish(latest);
+          setLatestRead(latest);
+          setReadLoadFailed(false);
           if (!base) {
             setBase(latest);
             setSelected(authorizedRefs(latest.data.operators));
           }
-          previewSession.clear();
+          setConfirming(false);
         },
         onError: (problem) => {
           if (isEntityNotFound(problem)) {
             lifecycle.retire();
-            if (!command.isUnconfirmed()) previewSession.clear();
-          } else basis.fail();
+            setConfirming(false);
+          } else setReadLoadFailed(true);
           setError(problem);
         },
       },
@@ -726,35 +801,26 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     const merged = mergeOperatorSelection(selected, operators, review.data.operators);
     setBase(review);
     setSelected(merged.selected);
-    previewSession.clear();
+    setConfirming(false);
     setError(merged.notice ? failure(merged.notice) : null);
   }
-  async function inspect() {
+  function openConfirm() {
     if (disabled || reason || lifecycle.inactive || !data) return;
-    const token = data.write_context.write_token;
-    await previewSession.run(
-      (signal) => {
-        setError(null);
-        return api.operatorPermissionsPreview(entity.ref, { operator_refs: selectedList, write_token: token }, signal);
-      },
-      { onError: (problem) => rejectSent(command.ledger, token, problem) },
-    );
-  }
-  async function replay() {
-    if (disabled || !command.unconfirmed) return;
     setError(null);
-    previewSession.clearError();
-    await command.replay();
+    setConfirming(true);
   }
   function confirmPermissions() {
-    if (disabled || reason || lifecycle.inactive || !preview) return;
+    if (disabled || reason || lifecycle.inactive || !data) return;
     setError(null);
-    previewSession.clearError();
-    command.submit('machine', 'operator_permissions', entity.ref, preview.write_context, {
-      preview_ref: preview.preview_ref,
+    command.submit('machine', 'operator_permissions', entity.ref, {
+      changes: changes.map(({ operator_ref, op, before_state, after_state }) => ({
+        operator_ref,
+        op,
+        before_state,
+        after_state,
+      })),
     });
   }
-  const changed = preview ? preview.rows.filter((row) => row.result !== 'unchanged') : [];
   const anyShown =
     !filter || operators.some((row) => (row.business_code + ' ' + row.label).toLowerCase().includes(filter));
   return (
@@ -770,19 +836,22 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
             <Button onClick={close} disabled={command.busy || busy || settlement.loading}>
               {done || lifecycle.inactive ? '关闭' : '取消'}
             </Button>
+            {!done && confirming && (
+              <Button disabled={disabled || lifecycle.inactive} onClick={() => setConfirming(false)}>
+                返回修改
+              </Button>
+            )}
             {!done && (
-              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replay}>
-                <Button
-                  icon={preview ? 'save' : 'list-checks'}
-                  className="btn primary"
-                  reason={busy ? undefined : reason}
-                  busy={preview ? command.busy : previewSession.loading}
-                  disabled={disabled || lifecycle.inactive}
-                  onClick={preview ? confirmPermissions : inspect}
-                >
-                  {preview ? '确认保存人员关联' : '预检变更'}
-                </Button>
-              </CommandAction>
+              <Button
+                icon="save"
+                className="btn primary"
+                reason={busy ? undefined : reason}
+                busy={confirming && command.busy}
+                disabled={disabled || lifecycle.inactive}
+                onClick={confirming ? confirmPermissions : openConfirm}
+              >
+                {confirming ? '确认保存' : '保存人员关联'}
+              </Button>
             )}
           </>
         }
@@ -834,16 +903,17 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
               {operators.length > 0 && !anyShown && <p className="muted">没有符合筛选条件的人员。</p>}
             </>
           )}
-          {preview && !done && (
-            <section className="wb-permission-preview" aria-label="人员关联变更预检">
-              <h3>本次变更</h3>
-              {changed.length ? (
+          {confirming && !done && (
+            <section ref={confirmRef} className="wb-permission-preview" aria-label="本次变更确认">
+              <h3>本次变更确认（共 {changes.length} 项）</h3>
+              {changes.length ? (
                 <ul>
-                  {changed.map((row) => (
-                    <li key={row.entity_ref}>
-                      <strong>{{ new: '新增关联', delete: '解除关联' }[row.result]}</strong>：{row.business_code} ·{' '}
-                      {row.label}
-                      {row.result === 'new' && <span className="muted">（按普通、非主操新增）</span>}
+                  {changes.map((item) => (
+                    <li key={item.operator_ref}>
+                      <strong>{{ add: '新增关联', remove: '解除关联' }[item.op]}</strong>：{item.business_code} ·{' '}
+                      {item.label}
+                      {item.op === 'add' && <span className="muted">（按普通、非主操新增）</span>}
+                      {item.hiddenByFilter && <span className="wb-badge warn">当前筛选未显示</span>}
                     </li>
                   ))}
                 </ul>
@@ -857,7 +927,7 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
           <div ref={commandFeedbackRef}>
             <Feedback command={command} settlement={settlement} />
           </div>
-          {!done && (basis.loadFailed || shownError || command.error || stale) && (
+          {!done && (readLoadFailed || shownError || command.error || stale) && (
             <Button icon="refresh-cw" busy={reread.loading} disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
             </Button>

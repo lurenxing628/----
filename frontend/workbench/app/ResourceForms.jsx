@@ -2,7 +2,6 @@ import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
 import {
   Button,
-  CommandAction,
   ErrorBox,
   Issues,
   Status,
@@ -205,8 +204,8 @@ function StockFacts({ entity }) {
     </>
   );
 }
-// basis：宿主给的写入依据持有者——新增用列表读取的持有者，既有记录用详情读取的持有者；readLatest(signal) 读回同一来源的最新资料。
-// 基础资料表单刷新成功即接纳：持有者现值换成新读取时，编辑表单按三方合并换基线，新增表单直接换用新的新增依据，不设采用按钮。
+// detailResult/detailLoadFailed/onDetailRefreshed/onDetailLoadFailed 供编辑/删除读取并同步最新详情（提交按 expected_revision）；
+// 新增走唯一业务码约束，不依赖列表写票。
 // openCatalog：宿主打开设备组、班次维护的入口；只有带维护入口的关系字段（设备组、班次）会用到。
 // settlement：宿主对这次回执的写后读结算（useWriteSettlement），确收后由 SavedResult 显示重读状态；重读进行中锁住全部关闭入口。
 function ResourceForms({
@@ -214,8 +213,10 @@ function ResourceForms({
   kind,
   category,
   action,
-  basis,
-  basisRead,
+  detailResult = null,
+  detailLoadFailed = false,
+  onDetailRefreshed,
+  onDetailLoadFailed,
   readLatest,
   command,
   onClose,
@@ -223,11 +224,10 @@ function ResourceForms({
   stockOnly = false,
 }) {
   const creating = action === 'create';
-  // opened 是开窗时的资料，base 是表单当前所依据的那次读取。
-  const [opened] = React.useState(() => basis.current);
+  // opened 是开窗时的资料，base 是表单当前所依据的那次读取（新增为 null）。
+  const [opened] = React.useState(() => (creating ? null : detailResult));
   const [base, setBase] = React.useState(opened);
   const entity = creating ? null : base.data;
-  const writeContext = creating ? base.data.create_context : entity.write_context;
   const lifecycle = useSubjectLifecycle(creating ? null : entity.ref);
   const [baseline, setBaseline] = React.useState(() => C.draft(kind, entity, category));
   const [draft, setDraft] = React.useState(baseline);
@@ -238,60 +238,66 @@ function ResourceForms({
   const [error, setError] = React.useState(null),
     [catalogBusy, setCatalogBusy] = React.useState(false);
   const [localReadError, setLocalReadError] = React.useState(null);
+  const [refreshVersion, setRefreshVersion] = React.useState(0);
+  const [choiceStates, setChoiceStates] = React.useState({});
+  const handleChoiceVerification = React.useCallback((fieldKey, status) => {
+    setChoiceStates((current) => {
+      if (status === null) {
+        if (!(fieldKey in current)) return current;
+        const next = { ...current };
+        delete next[fieldKey];
+        return next;
+      }
+      if (current[fieldKey] === status) return current;
+      return { ...current, [fieldKey]: status };
+    });
+  }, []);
   const guardId = 'resource-form-' + React.useId();
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity && entity.ref });
+  const reread = useGuardedRun({ intent: command, getSubject: () => entity && entity.ref });
   const done = command.phase === 'done';
-  const contextError = done ? null : basisRead ? basisRead.error : localReadError;
-  const contextBusy = reread.loading || Boolean(basisRead?.loading);
-  const contextFailed = basis.loadFailed || Boolean(contextError);
-  // 持有者现值换成新读取就接纳；新增保存后父列表重读期间现值暂空，表单继续用原依据显示回执。
+  const contextError = done ? null : localReadError;
+  const contextBusy = reread.loading;
+  const contextFailed = Boolean(!creating && (detailLoadFailed || contextError));
+  // 编辑/删除时宿主详情换成新读取就接纳并按三方合并换基线。
   React.useLayoutEffect(() => {
-    const latest = basis.current;
-    if (latest === null || latest === base) return;
-    if (!creating) {
-      const merged = C.rebaseDraft(kind, draft, baseline, latest.data, category);
-      setBaseline(merged.baseline);
-      setDraft(merged.draft);
-      setError(merged.notice ? failure(merged.notice) : null);
-    } else {
-      setError(null);
-      if (!done && !command.unconfirmed) command.clearRejection({ includeStale: true });
-    }
-    setBase(latest);
-  }, [basis.current]);
+    if (creating || detailResult === null || detailResult === base) return;
+    const merged = C.rebaseDraft(kind, draft, baseline, detailResult.data, category);
+    setBaseline(merged.baseline);
+    setDraft(merged.draft);
+    setError(merged.notice ? failure(merged.notice) : null);
+    setBase(detailResult);
+    setRefreshVersion((value) => value + 1);
+  }, [detailResult]);
   const formId = React.useId();
   const opCategory = draft.fields.category;
   const adjustingStock = stockOnly && kind === 'material' && action === 'update';
   const disabled = command.busy || done || catalogBusy || contextBusy,
     closeLocked = command.busy || catalogBusy || contextBusy || settlement.loading,
-    editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
-  // 成功读到的列表和详情必带写入上下文和写票；能否发起新保存只看持有者：最近一次刷新失败、或这张票已被明确判过期都要先刷新。
-  const tokenUnavailable = !basis.usable(writeContext.write_token);
+    editLocked = disabled || lifecycle.inactive;
   const showRefresh =
+    !creating &&
     !done &&
     !command.busy &&
     !lifecycle.retired &&
-    (contextBusy ||
-      contextFailed ||
-      tokenUnavailable ||
-      command.stale ||
-      Boolean(command.error && !C.fieldErrors(command.error).length));
+    (contextBusy || contextFailed || command.stale || Boolean(command.error && !C.fieldErrors(command.error).length));
+  const activeRelationFields = action === 'delete' || adjustingStock ? [] : C.relations[kind];
+  const choiceReason = C.choiceVerificationReason(choiceStates, activeRelationFields);
   const reason = lifecycle.retired
     ? '当前资料已删除或不存在，请关闭弹窗。'
     : contextBusy || contextFailed
       ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-      : tokenUnavailable
+      : !creating && command.stale
         ? '当前资料已变化，请先点「刷新最新资料」核对后再保存。'
         : action === 'delete'
-          ? C.blocked(writeContext, kind, 'delete')
-          : '';
+          ? C.blocked(entity, kind, 'delete')
+          : choiceReason;
   const currentError = error || command.error;
   // 单条删除只靠危险色的「确认删除」按钮确认，删除窗里没有可填写的内容，不算草稿。
   const draftDirty = action !== 'delete' && !C.sameDraft(kind, draft, baseline);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: lifecycle.guardDirty(draftDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '基础资料里有尚未保存的填写内容或待核对提交。',
+    dirty: lifecycle.guardDirty(draftDirty, { done, busy: command.busy }),
+    message: '基础资料里有尚未保存的填写内容。',
   });
   useFormErrorReveal({ error, scopeRef: form, feedbackRef: errorRef, active: !catalogBusy });
   useFormErrorReveal({ error: command.error, scopeRef: form, feedbackRef, active: !catalogBusy });
@@ -326,11 +332,10 @@ function ResourceForms({
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
     )
       return;
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
-  // 读回最新资料并发布给宿主的持有者；有待核对提交时先确认离开，读取成功才放弃它。
   function readContext() {
+    if (creating || !readLatest) return;
     return reread.run(
       (signal) => {
         setLocalReadError(null);
@@ -339,18 +344,18 @@ function ResourceForms({
       {
         onCommit: (read) => {
           command.reset();
-          basis.publish(read);
+          if (onDetailRefreshed) onDetailRefreshed(read);
         },
         onError: (problem) => {
-          if (!creating && isEntityNotFound(problem)) lifecycle.retire();
-          else basis.fail();
-          if (!basisRead) setLocalReadError(problem);
+          if (isEntityNotFound(problem)) lifecycle.retire();
+          else if (onDetailLoadFailed) onDetailLoadFailed();
+          setLocalReadError(problem);
         },
       },
     );
   }
   async function reloadContext() {
-    if (command.busy || catalogBusy || contextBusy || lifecycle.retired) return;
+    if (creating || command.busy || catalogBusy || contextBusy || lifecycle.retired) return;
     await readContext();
   }
   function change(section, key, value) {
@@ -364,15 +369,20 @@ function ResourceForms({
   }
   async function submit(event) {
     event.preventDefault();
-    if (command.unconfirmed || disabled || reason) return;
+    if (disabled || reason) return;
     try {
       const badInput = findBadNativeInputs(event.currentTarget);
       if (badInput) throw badInput;
       const inputDraft = adjustingStock ? C.draft(kind, entity, category) : draft;
       if (adjustingStock) inputDraft.fields.stock_qty = draft.fields.stock_qty;
-      const input = action === 'delete' ? {} : C.input(kind, inputDraft, entity, category);
+      const input =
+        action === 'delete'
+          ? { expected_revision: entity.revision }
+          : action === 'update'
+            ? { ...C.input(kind, inputDraft, entity, category), expected_revision: entity.revision }
+            : C.input(kind, inputDraft, null, category);
       setError(null);
-      await command.submit(kind, action, entity ? entity.ref : null, writeContext, input, category);
+      await command.submit(kind, action, entity ? entity.ref : null, input, category);
     } catch (failure) {
       setError(failure);
     }
@@ -380,12 +390,12 @@ function ResourceForms({
   function catalog(field, applyCatalogChanges) {
     setCatalogBusy(true);
     setError(null);
-    // 设备组、班次改过后：新增表单直接消费宿主列表刷新带回的 create_context（不再额外发 api.list 双读）；
-    // 编辑既有记录的详情不随宿主列表刷新，仍重读一次详情拿新的写票。
+    // 设备组、班次改过后：编辑既有记录重读一次详情同步关联状态；新增表单刷新选项版本即可。
     const completed = (_receipt, changes) => {
       setCatalogBusy(false);
       applyCatalogChanges(changes);
-      if (!creating) readContext();
+      if (creating) setRefreshVersion((value) => value + 1);
+      else readContext();
     };
     try {
       openCatalog(field.kind, { onCommitted: completed, onClosed: () => setCatalogBusy(false) });
@@ -472,27 +482,17 @@ function ResourceForms({
             {done || lifecycle.inactive ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <CommandAction
-              pending={command.unconfirmed}
+            <Button
+              form={formId}
+              type="submit"
+              icon={action === 'delete' ? 'trash-2' : 'check'}
+              className={action === 'delete' ? 'btn danger' : 'btn primary'}
+              reason={reason}
               busy={command.busy}
-              locked={catalogBusy || contextBusy || Boolean(command.refreshing)}
-              onReplay={() => {
-                setError(null);
-                command.replay();
-              }}
+              disabled={editLocked}
             >
-              <Button
-                form={formId}
-                type="submit"
-                icon={action === 'delete' ? 'trash-2' : 'check'}
-                className={action === 'delete' ? 'btn danger' : 'btn primary'}
-                reason={reason}
-                busy={command.busy}
-                disabled={editLocked}
-              >
-                {action === 'delete' ? '确认删除' : '保存'}
-              </Button>
-            </CommandAction>
+              {action === 'delete' ? '确认删除' : '保存'}
+            </Button>
           )}
         </>
       }
@@ -581,9 +581,14 @@ function ResourceForms({
                   field={field}
                   value={draft.relationships[field.key]}
                   original={entity}
+                  allowOriginalUnavailable={
+                    !(kind === 'operator' && field.key === 'shift_profile_ref' && draft.fields.status === 'active')
+                  }
+                  refreshVersion={refreshVersion}
                   disabled={editLocked}
                   error={currentError}
                   onChange={(value) => change('relationships', field.key, value)}
+                  onVerificationChange={handleChoiceVerification}
                   onCatalog={catalog}
                 />
                 {kind === 'operator' &&
@@ -689,7 +694,7 @@ function Detail({
             <Button
               icon="trash-2"
               className="btn danger wb-resource-delete"
-              reason={C.blocked(entity.write_context, kind, 'delete')}
+              reason={C.blocked(entity, kind, 'delete')}
               onClick={onDelete}
             >
               删除
@@ -783,12 +788,11 @@ function Detail({
             )}
             {kind === 'op_type' && (
               <ResourceDetailRelations
-                key={entity.ref + ':' + result.meta.snapshot_ref}
+                key={`${entity.ref}:${entity.revision}:${result.meta.as_of}`}
                 entity={entity}
                 onOpen={onRelated}
               />
             )}
-            <Issues issues={result.warnings} />
             <p className="wb-resource-read-time">
               {WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(result.meta.as_of))}
             </p>

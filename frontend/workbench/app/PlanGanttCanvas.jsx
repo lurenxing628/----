@@ -69,7 +69,6 @@ function DenseRow({
                   sequence: task.sequence,
                   process: task.process_label,
                   batch: task.batch_id,
-                  piece: M.pieceLabel(task),
                   resource: M.executorText(
                     task,
                     V.laneResource(model.mode, (kind) => M.barLabel(item, kind)),

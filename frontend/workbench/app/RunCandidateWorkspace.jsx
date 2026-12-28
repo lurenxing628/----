@@ -9,12 +9,11 @@ import RunCandidateGantt from './RunCandidateGantt.jsx';
 import RunCandidateModel from './RunCandidateModel.js';
 import D from './RunDecisionAPI.js';
 import RunDecisionComparison from './RunDecisionComparison.jsx';
-import { Reasons } from './RunReasons.jsx';
 import { failure, ref48 } from './shared/contract/kit.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import React from './shared/runtime/react.js';
 import { useAsyncAction } from './shared/session/async-action.js';
-import { useQuery } from './shared/session/query.js';
+import { useQuery, useReadSeq } from './shared/session/query.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
@@ -24,11 +23,10 @@ import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 // One 导出 button opens the format dialog, the same walk as the plan, trial and actual-gantt exports.
-// result 只收当前读取结果：刷新期间是 null，导出按钮保留但不可点；调用方按快照 key 重建本组件，打开的对话框随之收起。
-function Export({ result, scope, query, onRefresh }) {
+// result 只收当前读取结果：刷新期间是 null，导出按钮保留但不可点；调用方按读取序号 key 重建本组件，打开的对话框随之收起。
+function Export({ result, scope, query }) {
   const [format, setFormat] = React.useState(null);
   const exported = useAsyncAction();
-  const stale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const d = result && result.data;
   const extraDelivery = d ? A.extraDeliveryCount(d) : 0;
   function cancel() {
@@ -36,13 +34,10 @@ function Export({ result, scope, query, onRefresh }) {
     setFormat(null);
   }
   function save() {
-    if (!d || exported.busy || !format || stale) return;
+    if (!d || exported.busy || !format) return;
     const fmt = format;
     return exported.run(async (signal, isCurrent) => {
-      const file = A.download(
-        await A.export(d.candidate.candidate_ref, scope, result.meta.snapshot_ref, fmt, signal),
-        result,
-      );
+      const file = A.download(await A.export(d.candidate.candidate_ref, scope, result.meta.as_of, fmt, signal), result);
       if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob);
       setFormat(null);
@@ -68,7 +63,7 @@ function Export({ result, scope, query, onRefresh }) {
           disabled={!d || exported.busy}
           onClick={() => {
             setFormat('csv');
-            if (!stale) exported.clear();
+            exported.clear();
           }}
         >
           导出
@@ -84,25 +79,7 @@ function Export({ result, scope, query, onRefresh }) {
           footer={
             <>
               <Button onClick={cancel}>{exported.busy ? '取消导出' : '取消'}</Button>
-              {stale && (
-                <Button
-                  icon="refresh-cw"
-                  onClick={() => {
-                    cancel();
-                    onRefresh();
-                  }}
-                >
-                  刷新后重新核对
-                </Button>
-              )}
-              <Button
-                transfer="export"
-                className="btn primary"
-                busy={exported.busy}
-                disabled={stale}
-                reason={stale ? '候选数据已更新，请先刷新后重新核对导出条数。' : ''}
-                onClick={save}
-              >
+              <Button transfer="export" className="btn primary" busy={exported.busy} onClick={save}>
                 下载 {format.toUpperCase()}
               </Button>
             </>
@@ -120,7 +97,7 @@ function Export({ result, scope, query, onRefresh }) {
                     name="rc-export-format"
                     value={key}
                     checked={format === key}
-                    disabled={exported.busy || stale}
+                    disabled={exported.busy}
                     onChange={() => setFormat(key)}
                   />
                   {text}
@@ -257,8 +234,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
         locate: '完整保存范围定位',
         onLocate: resetScope,
       };
-  // 候选目录同一次排产内翻页、筛选、刷新的读取进行中继续显示上一页（directory.shown）；目录忙时翻页、筛选、查看都不可用，
-  // 翻页沿用的快照票只认当前读取的 directory.result。
+  // 候选目录同一次排产内翻页、筛选、刷新的读取进行中继续显示上一页（directory.shown）；目录忙时翻页、筛选、查看都不可用。
   const directory = useQuery((signal) => A.catalog(runRef, catalogQuery, signal), [runRef, catalogQuery, revision], {
     enabled: !!runRef && !invalid && !isReference,
     keep: runRef,
@@ -282,6 +258,8 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   );
   const result = read.shown,
     data = result && result.data;
+  const readSeq = useReadSeq(read.result),
+    shownSeq = useReadSeq(result);
   React.useEffect(() => {
     if (data && !runRef) setRunRef(data.candidate.run_ref);
   }, [data, runRef]);
@@ -294,7 +272,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   // 子读取等主结果就绪后才发起。同一候选原地刷新时，完整依据和采用记录经 keep 继续显示上一次结果（shown），
   // 可比较状态、变化工序集合和「只看变化」不在刷新期间假翻转，甘特画板不因此归零；取消读取、出错或换候选时保留值清空。
   // 依赖主读取当前结果的跳转与定位只认 live 和各子读取当前的 result（analysisReady / History busy）。
-  // 采用记录只属于候选本身，不随主读取的读取范围或快照票重读；刷新与采用确收（historyRead.reload）时才重读。
+  // 采用记录只属于候选本身，不随主读取的读取范围重读；刷新与采用确收（historyRead.reload）时才重读。
   const analysisRead = useQuery(
     (signal) => A.analysis(candidateRef, signal),
     [candidateRef, revision, analysisPaused],
@@ -502,7 +480,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     'batch_ref',
     'sort',
     'order',
-    'snapshot_ref',
     'selected_row_ref',
     'selected_segment_index',
     'operation_ref',
@@ -677,11 +654,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     onNavigate(target.view, { ...ctx, return_to: back }, target.locate_board ? { locateBoard: true } : undefined);
   }
   function reload() {
-    setCatalogQuery((q) => {
-      const value = { ...q };
-      delete value.snapshot_ref;
-      return value;
-    });
     setSelected(null);
     setBaselineSelected(null);
     setLocateRequest(null);
@@ -792,7 +764,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                 ...q,
                 ...change,
                 page: paging ? change.page : 1,
-                snapshot_ref: paging ? directory.result.meta.snapshot_ref : undefined,
               }))
             }
             onSelect={choose}
@@ -860,7 +831,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
           ) : (
             <C.Generation key={shown.candidate.candidate_ref} data={shown} analysis={analysis} meta={result.meta} />
           )}
-          <Reasons rows={result.warnings} />
           <C.ErrorBox error={analysisPaused ? null : analysisRead.error} />
         </>
       )}
@@ -880,11 +850,10 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
               </Button>
               {shown && !isReference && (
                 <Export
-                  key={read.result ? read.result.meta.snapshot_ref : 'unavailable'}
+                  key={readSeq !== null ? readSeq : 'unavailable'}
                   result={read.result}
                   scope={scope}
                   query={query}
-                  onRefresh={reload}
                 />
               )}
             </div>
@@ -1073,7 +1042,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                 )
               ) : (
                 <RunCandidateGantt.TaskList
-                  key={tab + ':' + query + ':' + result.meta.snapshot_ref}
+                  key={tab + ':' + query + ':' + shownSeq}
                   tasks={tab === 'tasks' ? tasks : unplanned}
                   selected={chosen}
                   busy={!live}

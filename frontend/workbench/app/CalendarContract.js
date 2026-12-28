@@ -10,7 +10,7 @@ import {
 } from './shared/contract/kit.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 const path = '/api/workbench/v1/calendar';
 const keys = ['type', 'periods', 'eff', 'allowNormal', 'allowUrgent', 'note'];
 // 工厂日历日的判定与算术（isDate、monthDays、moveDay 等）统一在 shared/contract/kit.js。
@@ -36,9 +36,9 @@ function periodsText(periods) {
   );
 }
 // 工作日却没有可排工时：全局日历和个人日历编辑这一天时按草稿实时显示，不拦保存。事实句与日历文件导入预检
-// （calendar_files/files.py 的 zero_hour_workday_note）相同，后半句的操作提示针对表单控件：只补时段、两项许可都不允许仍排不了产。
+// （calendar_files/files.py 的 calendar_row_note）同源，后半句的操作提示针对表单控件：只补时段、两项许可都不允许仍排不了产。
 const zeroHoursNote =
-  '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要设为工作日请填写工作时间，并把要排的类别设为允许；要休息请改选休息日。';
+  '这一天本条班次配置的可排工时是 0（前夜跨入班次与个人安排另计）。要按本条配置排产请填写工作时间，并把要排的类别设为允许；要休息请改选休息日。';
 function isZeroSchedulableWorkday(draft) {
   return (
     draft.type === 'work' && (draft.periods.length === 0 || (draft.allowNormal === 'no' && draft.allowUrgent === 'no'))

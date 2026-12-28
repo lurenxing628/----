@@ -633,13 +633,6 @@ body.aps-workbench .fg-toolbar .fg-search {
   flex-wrap: wrap;
   gap: var(--space-2);
 }
-.fg-live .gantt-route {
-  padding-block: var(--space-3);
-  border-block: 1px solid var(--ui-border);
-}
-.fg-live .gantt-route h3 {
-  margin-bottom: var(--space-2);
-}
 .fg-live .fg-chain-strip {
   min-width: 0;
 }

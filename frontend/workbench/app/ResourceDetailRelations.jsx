@@ -15,10 +15,10 @@ function Association({ entity, relation, onOpen }) {
   const data = read.result && read.result.data,
     title = names[relation];
   function refresh() {
-    setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
+    setScope((current) => ({ ...current, page: 1 }));
   }
   function next(page) {
-    setScope((current) => ({ ...current, page, snapshot_ref: read.result.meta.snapshot_ref }));
+    setScope((current) => ({ ...current, page }));
   }
   return (
     <section className="wb-resource-association" aria-label={title}>
@@ -107,7 +107,6 @@ function Association({ entity, relation, onOpen }) {
           {data.page.pages > 1 && (
             <Pager page={data.page} sizes={[5]} unit="项" label={title} disabled={read.loading} onPage={next} />
           )}
-          <Issues issues={read.result.warnings} />
         </>
       )}
     </section>

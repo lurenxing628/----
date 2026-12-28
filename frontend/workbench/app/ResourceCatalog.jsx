@@ -1,15 +1,6 @@
 import Editor from './ResourceCatalogEditor.jsx';
 import M from './ResourceCatalogModel.js';
-import {
-  Button,
-  CommandAction,
-  EmptyState,
-  ErrorBox,
-  Issues,
-  Modal,
-  Pager,
-  useFormErrorReveal,
-} from './ResourceControls.jsx';
+import { Button, EmptyState, ErrorBox, Modal, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
@@ -19,7 +10,6 @@ import S from './shared/session/command-session.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
@@ -28,7 +18,7 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
   const [search, setSearch] = React.useState(''),
     data = list.result && list.result.data;
   function filter(patch) {
-    setScope((current) => ({ ...current, ...patch, page: 1, snapshot_ref: undefined }));
+    setScope((current) => ({ ...current, ...patch, page: 1 }));
   }
   return (
     <>
@@ -67,7 +57,7 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
           disabled={disabled}
           busy={list.loading}
           onClick={() => {
-            if (scope.page === 1 && scope.snapshot_ref === undefined) list.reload();
+            if (scope.page === 1) list.reload();
             else filter({});
           }}
         />
@@ -76,7 +66,7 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
           icon="plus"
           className="btn primary"
           disabled={disabled}
-          reason={C.missingContext(data && data.create_context)}
+          reason={C.missingContext(data)}
           onClick={() => onOpen('create')}
         >
           新增{M.names[kind]}
@@ -86,7 +76,6 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
       {list.loading && <EmptyState kind="loading" title="正在读取列表" />}
       {data && (
         <>
-          <Issues issues={list.result.warnings} />
           <div className="wb-table-frame rc-list-scroll" data-sticky-head data-sticky-actions>
             <table className="tbl wb-table rc-list">
               <caption className="wb-visually-hidden">{M.names[kind]}列表</caption>
@@ -133,7 +122,7 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
                           aria-label={'删除 ' + entity.business_code}
                           disabled={disabled}
                           reasonDisplay="tooltip"
-                          reason={C.listBlocked(entity.write_context, kind, 'delete')}
+                          reason={C.listBlocked(entity, kind, 'delete')}
                           onClick={() => onOpen('delete', entity.ref)}
                         >
                           删除
@@ -171,19 +160,21 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
             unit="条"
             label="列表"
             disabled={disabled || list.loading}
-            onPage={(page) => setScope({ ...scope, page, snapshot_ref: list.result.meta.snapshot_ref })}
+            onPage={(page) => setScope({ ...scope, page })}
           />
         </>
       )}
     </>
   );
 }
-// 目录维护开新增窗直接消费宿主已读列表的 create_context，编辑/删除读该记录详情；写入依据的持有者留在窗内：
-// editor.read 是草稿所依据的那次读取，窗内“刷新最新资料”读到的新资料发布给持有者，用户采用后成为新的 editor.read。
+// 目录维护新增走唯一业务码约束直写，编辑/删除读该记录详情按 expected_revision 提交；
+// editor.read 是草稿所依据的那次读取，窗内“刷新最新资料”读到的新资料由用户采用后成为新的 editor.read。
 function ResourceCatalog({ kind, onClose, onCommitted }) {
   const api = APSResourceAPI.forNamespace('catalog');
   const [scope, setScope] = React.useState(initialScope),
     [editor, setEditor] = React.useState(null);
+  const [latestRead, setLatestRead] = React.useState(null),
+    [loadFailed, setLoadFailed] = React.useState(false);
   const [busy, setBusy] = React.useState(false),
     [error, setError] = React.useState(null);
   const [lastReceipt, setLastReceipt] = React.useState(null);
@@ -196,9 +187,8 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     feedbackRef = React.useRef(null),
     formId = React.useId();
   const changesRef = React.useRef(new Map());
-  const basis = useWriteBasis(command.ledger, editor && editor.read);
   const guardId = 'resource-catalog-' + formId;
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => editor && editor.ref });
+  const reread = useGuardedRun({ intent: command, getSubject: () => editor && editor.ref });
   React.useEffect(() => {
     alive.current = true;
     return () => {
@@ -208,18 +198,18 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
   }, []);
   const done = command.phase === 'done';
   const locked = command.busy || command.refreshing || busy || reread.loading,
-    editLocked = locked || command.unconfirmed || lifecycle.inactive,
+    editLocked = locked || lifecycle.inactive,
     showList = !editor && !command.busy && !done;
-  const base = editor && editor.ref ? editor.read.data : null;
-  const context = editor && (editor.ref ? base.write_context : editor.read.data.create_context);
-  const review = editor && !reread.loading && !basis.loadFailed && basis.current !== editor.read ? basis.current : null;
+  const base = editor?.ref ? editor.read.data : null;
+  const review =
+    editor?.ref && !reread.loading && !loadFailed && latestRead !== null && latestRead !== editor.read
+      ? latestRead
+      : null;
   const draftDirty = Boolean(editor && editor.action !== 'delete' && M.isDirty(kind, editor.draft, editor.baseline));
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty:
-      Boolean(editor) &&
-      lifecycle.guardDirty(draftDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: M.names[kind] + '有尚未保存的填写内容或待核对提交。',
+    dirty: Boolean(editor) && lifecycle.guardDirty(draftDirty, { done, busy: command.busy }),
+    message: `${M.names[kind]}有尚未保存的填写内容。`,
   });
   useFormErrorReveal({ error, scopeRef: root, feedbackRef: errorRef });
   useFormErrorReveal({ error: command.error, scopeRef: root, feedbackRef });
@@ -252,15 +242,18 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     );
   }, [command.phase, command.result]);
   async function open(action, ref = null) {
-    if (locked || (!ref && !list.result)) return;
+    if (locked) return;
     const ticket = ++generation.current;
     setBusy(true);
     setError(null);
+    setLatestRead(null);
+    setLoadFailed(false);
     try {
-      const result = ref ? await api.detail(kind, ref) : list.result;
+      const result = ref ? await api.detail(kind, ref) : null;
       const defaults = kind === 'shift_profile' && action !== 'delete' ? await api.calendarDefaults() : null;
       if (!alive.current || ticket !== generation.current) return;
       const draft = M.draft(ref ? result.data : null);
+      setLatestRead(result);
       setEditor({
         action,
         ref,
@@ -283,12 +276,13 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
   }
   function back(target) {
     if (locked) return;
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     setEditor(null);
+    setLatestRead(null);
+    setLoadFailed(false);
     setError(null);
     if (target === 'close') finish();
-    else setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
+    else setScope((current) => ({ ...current, page: 1 }));
   }
   async function requestClose(target = 'close', options = {}) {
     if (locked) return;
@@ -305,20 +299,21 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     command.clearRejection();
   }
   async function reloadReview() {
-    if (locked || lifecycle.retired) return;
+    if (locked || lifecycle.retired || !editor.ref) return;
     const ref = editor.ref;
     await reread.run(
       (signal) => {
         setError(null);
-        return ref
-          ? api.detail(kind, ref, signal)
-          : api.list(kind, { ...scope, page: 1, snapshot_ref: undefined }, signal);
+        return api.detail(kind, ref, signal);
       },
       {
-        onCommit: (read) => basis.publish(read),
+        onCommit: (read) => {
+          setLatestRead(read);
+          setLoadFailed(false);
+        },
         onError: (problem) => {
-          if (ref && isEntityNotFound(problem)) lifecycle.retire();
-          else basis.fail();
+          if (isEntityNotFound(problem)) lifecycle.retire();
+          else setLoadFailed(true);
           setError(problem);
         },
       },
@@ -326,61 +321,56 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
   }
   function acceptReview() {
     if (!review || locked || lifecycle.inactive || !command.reset()) return;
+    const fresh = review.data;
+    let nextDraft, freshDraft;
     let notice = '';
-    if (editor.ref) {
-      const fresh = review.data;
-      let nextDraft, freshDraft;
-      if (editor.action === 'update') {
-        const merged = M.reconcile(kind, editor.draft, editor.baseline, fresh);
-        nextDraft = merged.draft;
-        freshDraft = merged.baseline;
-        notice = merged.notice;
-      } else {
-        freshDraft = M.draft(fresh);
-        nextDraft = freshDraft;
-      }
-      setEditor((current) => ({
-        ...current,
-        read: review,
-        draft: nextDraft,
-        baseline: freshDraft,
-        baselineVersion: current.baselineVersion + 1,
-      }));
+    if (editor.action === 'update') {
+      const merged = M.reconcile(kind, editor.draft, editor.baseline, fresh);
+      nextDraft = merged.draft;
+      freshDraft = merged.baseline;
+      notice = merged.notice;
     } else {
-      setEditor((current) => ({ ...current, read: review }));
+      freshDraft = M.draft(fresh);
+      nextDraft = freshDraft;
     }
+    setEditor((current) => ({
+      ...current,
+      read: review,
+      draft: nextDraft,
+      baseline: freshDraft,
+      baselineVersion: current.baselineVersion + 1,
+    }));
     setError(notice ? failure(notice) : null);
   }
-  // 打开编辑器读到的详情或新增列表必带写入上下文和写票；能否发起新保存只看持有者：最近一次刷新失败、或这张票已被明确判过期都要先刷新。
-  const tokenUnavailable = Boolean(editor && !basis.usable(context.write_token));
   const showRefresh =
-    Boolean(editor) &&
+    Boolean(editor && editor.ref) &&
     !done &&
     !command.busy &&
     !lifecycle.retired &&
-    (reread.loading ||
-      basis.loadFailed ||
-      tokenUnavailable ||
-      command.stale ||
-      Boolean(command.error && !C.fieldErrors(command.error).length));
+    (reread.loading || loadFailed || command.stale || Boolean(command.error && !C.fieldErrors(command.error).length));
   const reason = editor
     ? lifecycle.retired
       ? '当前资料已删除或不存在，请关闭弹窗。'
       : review
         ? '请先核对最新资料。'
-        : reread.loading || basis.loadFailed
+        : reread.loading || loadFailed
           ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-          : tokenUnavailable
+          : editor.ref && command.stale
             ? WorkbenchTerms.outcomes.stale
             : editor.action === 'delete'
-              ? C.blocked(context, kind, 'delete')
+              ? C.blocked(base, kind, 'delete')
               : ''
     : '';
   async function submit(event) {
     event.preventDefault();
-    if (command.unconfirmed || locked || done || !editor || lifecycle.inactive || reason) return;
+    if (locked || done || !editor || lifecycle.inactive || reason) return;
     try {
-      const input = editor.action === 'delete' ? {} : M.input(kind, editor.draft, base);
+      const input =
+        editor.action === 'delete'
+          ? { expected_revision: base.revision }
+          : editor.action === 'update'
+            ? { ...M.input(kind, editor.draft, base), expected_revision: base.revision }
+            : M.input(kind, editor.draft, null);
       const changeMeta =
         editor.action === 'delete'
           ? { action: 'delete' }
@@ -391,7 +381,7 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
               fields: { remark: editor.draft.remark.trim() || null },
             };
       setError(null);
-      await command.submit(kind, editor.action, editor.ref, context, input, undefined, changeMeta);
+      await command.submit(kind, editor.action, editor.ref, input, null, changeMeta);
     } catch (failure) {
       setError(failure);
     }
@@ -421,28 +411,18 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
                 <Button onClick={() => requestClose('list')} disabled={locked}>
                   返回列表
                 </Button>
-                <CommandAction
-                  pending={command.unconfirmed}
+                <Button
                   busy={command.busy}
-                  locked={locked}
-                  onReplay={() => {
-                    setError(null);
-                    command.replay();
-                  }}
+                  type="submit"
+                  form={formId}
+                  className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')}
+                  icon={editor.action === 'delete' ? 'trash-2' : 'check'}
+                  reason={reason}
+                  reasonDisplay={reason === WorkbenchTerms.outcomes.stale ? 'tooltip' : 'inline'}
+                  disabled={locked || lifecycle.inactive}
                 >
-                  <Button
-                    busy={command.busy}
-                    type="submit"
-                    form={formId}
-                    className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')}
-                    icon={editor.action === 'delete' ? 'trash-2' : 'check'}
-                    reason={reason}
-                    reasonDisplay={reason === WorkbenchTerms.outcomes.stale ? 'tooltip' : 'inline'}
-                    disabled={locked || lifecycle.inactive}
-                  >
-                    {editor.action === 'delete' ? '确认删除' : '保存'}
-                  </Button>
-                </CommandAction>
+                  {editor.action === 'delete' ? '确认删除' : '保存'}
+                </Button>
               </>
             )}
             {done && (

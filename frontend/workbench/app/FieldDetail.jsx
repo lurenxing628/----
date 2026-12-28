@@ -14,7 +14,6 @@ import { failure } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import { useQuery } from './shared/session/query.js';
 import { isEntityNotFound } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import WorkbenchControls from './WorkbenchControls.jsx';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
@@ -59,8 +58,7 @@ function Timeline({ task }) {
       Math.max(...points),
       rawRows.some((row) => row.point),
     );
-    const piece = C.pieceLabel(task),
-      range = bounds.end - bounds.start;
+    const range = bounds.end - bounds.start;
     const position = (ms) => ((ms - bounds.start) / range) * 100;
     return {
       plan: planRow,
@@ -76,8 +74,6 @@ function Timeline({ task }) {
               : '实际报工时段') +
           '\n' +
           task.operation_label +
-          ' · ' +
-          piece +
           '\n' +
           row.detail +
           '\n' +
@@ -87,7 +83,7 @@ function Timeline({ task }) {
         const left = row.startMs !== null ? position(row.startMs) : 0;
         const span = row.end ? position(row.endMs) - left : 0;
         const lines = V.taskLines(
-          { process: task.operation_label, batch: row.detail, piece },
+          { process: task.operation_label, batch: row.detail },
           'machine',
           (span / 100) * width,
         );
@@ -567,29 +563,33 @@ function ProgressPanel({ task, p, progress, disabled }) {
     </div>
   );
 }
-// snapshot / scope 是屏上列表的读票与范围（宿主列表读取的展示值）：同一版本的列表刷新进行中仍是上一次读回的，详情不断开；列表读回新的一份就按新票重读。
-// 详情读取按 taskRef 保留展示值：同一道工序换票重读期间屏上接着显示上一次读回（task，标 aria-busy）；换工序时宿主按 key 重挂，展示值随之清空。
-// 写入依据、连续报工核对与出域判断只认这次读取的结果（current）：列表重读（refreshing）或详情重读还没读回时，
-// 新建、补齐、更正、撤销报工与跳转现场实际甘特一律禁用（reading），连续报工也等新读回后再核对。
+// listReady / listReadSeq / listSourceStamp / scope 由宿主列表读取提供：详情读取按 taskRef + 父戳保留展示值，
+// 仅接收与父列表同戳的结果（matchedResult / matchedShown），切戳或异戳时绝不同时显示两套进度或用旧写依据提交。
+// 详情异戳或返回 409 task_filtered_out 时，先撤销可写性并由宿主执行任务级单次自动重读对齐；二次失配或网络失败显示手动重试。
 function FieldDetail({
   taskRef,
   scope,
   returnContext,
-  snapshot,
+  listReady,
+  listReadSeq,
+  listSourceStamp,
   listFailed,
+  listError,
   command,
   editor,
   retained,
-  guardOwner,
-  taskOutOfScope,
+  taskFilteredOut,
+  taskDeleted,
   reportRetired,
   onTaskStatus,
+  onLocateFilteredTask,
   onDraft,
   onEdit,
   onCloseEditor,
   onNavigate,
   nextDraft,
   onContinueReady,
+  onAutoSync,
   onRefresh,
   isCurrentOfficial,
   refreshing,
@@ -598,36 +598,71 @@ function FieldDetail({
   const [historyRef, setHistoryRef] = React.useState(null);
   const [timeline, setTimeline] = React.useState(false);
   const detail = React.useRef(null);
+  const statusErrorRef = React.useRef(null);
   const progressLocked = progress.locked;
-  const request = useQuery(
-    (signal) => FieldAPI.detail(taskRef, { ...scope, snapshot_ref: snapshot }, signal),
-    [taskRef, scope, snapshot],
-    { enabled: Boolean(snapshot), keep: taskRef },
-  );
-  // 这道工序的写入依据只来自本详情读取：任务与每条报工的写票都随这次读取供给编辑器，能否发起新写入只问 basis。
-  const basis = useWriteBasis(command.ledger, request.result);
-  const waiting = (!snapshot && !listFailed) || request.loading;
-  const current = basis.current && basis.current.data.task,
+  const request = useQuery((signal) => FieldAPI.detail(taskRef, scope, signal), [taskRef, scope, listReadSeq], {
+    enabled: listReady,
+    keep: listSourceStamp ? taskRef + '|' + listSourceStamp : taskRef,
+  });
+  const resultStamp = request.result ? request.result.meta.source_stamp : null;
+  const shownStamp = request.shown ? request.shown.meta.source_stamp : null;
+  const stampMismatch = Boolean(request.result && listSourceStamp && resultStamp !== listSourceStamp);
+  const matchedResult = request.result && listSourceStamp && resultStamp === listSourceStamp ? request.result : null;
+  const matchedShown = request.shown && listSourceStamp && shownStamp === listSourceStamp ? request.shown : null;
+  const filteredOutError = Boolean(request.error && request.error.code === 'task_filtered_out');
+  const needsSync = Boolean(!refreshing && listReady && !request.loading && (stampMismatch || filteredOutError));
+  const syncBlocked = command.busy || command.phase === 'done' || progressLocked;
+  const [autoSyncAttempted, setAutoSyncAttempted] = React.useState(false);
+  const autoSyncPending = Boolean(needsSync && !syncBlocked && !autoSyncAttempted);
+
+  const [detailVersion, setDetailVersion] = React.useState(0);
+  const seenDetailResultRef = React.useRef(matchedResult);
+  React.useLayoutEffect(() => {
+    if (!matchedResult) return;
+    if (autoSyncAttempted) setAutoSyncAttempted(false);
+    if (matchedResult === seenDetailResultRef.current) return;
+    const hadPrevious = seenDetailResultRef.current !== null;
+    seenDetailResultRef.current = matchedResult;
+    if (hadPrevious) setDetailVersion((value) => value + 1);
+  }, [matchedResult, autoSyncAttempted]);
+  React.useEffect(() => {
+    if (!autoSyncPending) return;
+    setAutoSyncAttempted(true);
+    onAutoSync(taskRef);
+  }, [autoSyncPending, onAutoSync, taskRef]);
+  function handleManualRefresh() {
+    onRefresh(() => setAutoSyncAttempted(false));
+  }
+  const waiting = (!listReady && !listFailed) || refreshing || request.loading || autoSyncPending;
+  const current = matchedResult?.data.task,
     reading = refreshing || !current;
-  const task = request.shown && request.shown.data.task,
+  const task = matchedShown && matchedShown.data.task,
     p = task && task.execution;
   const report = task && editor && p.reports.find((row) => row.report_ref === editor.reportRef);
   const missingOriginal = Boolean(task && editor && editor.reportRef && !report);
   const isReportRetired = Boolean(editor && editor.reportRef && (missingOriginal || reportRetired));
+  const syncError = stampMismatch
+    ? failure('现场记录已更新，当前列表与详情数据不一致，请点「刷新详情」重新核对。', { code: 'snapshot_stale' })
+    : null;
+  const displayError = request.error || syncError || listError;
   React.useLayoutEffect(() => {
     if (waiting) return;
     if (current) {
-      onTaskStatus({ taskOutOfScope: false, reportRetired: Boolean(missingOriginal) });
+      onTaskStatus({ taskFilteredOut: false, taskDeleted: false, reportRetired: Boolean(missingOriginal) });
       return;
     }
     if (!request.error || request.error.name === 'AbortError') return;
-    if (isEntityNotFound(request.error)) onTaskStatus({ taskOutOfScope: true });
+    if (request.error.code === 'task_filtered_out') {
+      onTaskStatus({ taskFilteredOut: true, taskDeleted: false });
+    } else if (isEntityNotFound(request.error)) {
+      onTaskStatus({ taskFilteredOut: false, taskDeleted: true });
+    }
   }, [waiting, current, missingOriginal, request.error, onTaskStatus]);
   React.useEffect(() => {
     if (!nextDraft || waiting || refreshing) return;
     if (current) onContinueReady(current);
-    else if (request.error || listFailed) onContinueReady(null);
-  }, [nextDraft, waiting, refreshing, current, request.error, listFailed, onContinueReady]);
+    else if (request.error || stampMismatch || listFailed) onContinueReady(null);
+  }, [nextDraft, waiting, refreshing, current, request.error, stampMismatch, listFailed, onContinueReady]);
   React.useEffect(() => {
     if (!current || !detail.current || editor || nextDraft) return;
     // Only bring the detail into view when it is off screen; scrolling an already visible detail pushed the toolbar away.
@@ -636,50 +671,63 @@ function FieldDetail({
     if (box.top < bounds.top || box.top > bounds.bottom - 120)
       detail.current.scrollIntoView({ block: 'start', inline: 'nearest' });
   }, [current, editor, nextDraft]);
-  const keepVoidEditor = Boolean(editor && editor.action === 'report_void' && !taskOutOfScope && !isReportRetired);
+  const keepVoidEditor = Boolean(
+    editor && editor.action === 'report_void' && !taskDeleted && !taskFilteredOut && !isReportRetired,
+  );
+  const loadingText =
+    autoSyncPending || (refreshing && (stampMismatch || filteredOutError))
+      ? '正在同步最新现场记录…'
+      : '正在读取逐次报工…';
   const statusBox = task ? null : waiting ? (
     editor ? (
       <div className="field-note" role="status">
-        正在读取逐次报工…
+        {loadingText}
         <Button onClick={onCloseEditor} disabled={command.busy}>
           取消暂存编辑
         </Button>
       </div>
     ) : (
       <div className="field-note" role="status">
-        正在读取逐次报工…
+        {loadingText}
       </div>
     )
   ) : (
-    <div className="field-error">
-      <ErrorBox error={request.error} />
-      <Button
-        icon="refresh-cw"
-        onClick={() => (!snapshot || request.error?.code === 'snapshot_stale' ? onRefresh() : request.reload())}
-        disabled={command.busy || progressLocked}
-      >
+    <div ref={statusErrorRef} className="field-error">
+      <ErrorBox error={displayError} />
+      <Button icon="refresh-cw" onClick={handleManualRefresh} disabled={command.busy || progressLocked}>
         刷新详情
       </Button>
+      {editor && filteredOutError && (
+        <Button className="btn primary" onClick={onLocateFilteredTask} disabled={command.busy}>
+          保留草稿并定位该任务
+        </Button>
+      )}
       {editor && (
         <Button onClick={onCloseEditor} disabled={command.busy}>
-          取消暂存编辑
+          {filteredOutError ? '放弃暂存草稿' : '取消暂存编辑'}
         </Button>
       )}
     </div>
   );
+  useFormErrorReveal({
+    error: displayError,
+    scopeRef: statusErrorRef,
+    feedbackRef: statusErrorRef,
+    active: Boolean(statusBox && !waiting && displayError),
+  });
   if (statusBox && !keepVoidEditor) return statusBox;
   return (
     <section
       ref={detail}
       className="field-detail"
       aria-label={task ? '逐次报工 ' + task.batch_id : '逐次报工'}
-      aria-busy={reading}
+      aria-busy={statusBox ? waiting : reading}
     >
       {statusBox || (
         <>
           <div className="field-detail-heading">
             <h3 className="field-detail-title">
-              {task.batch_id} · {task.operation_label} · {C.pieceLabel(task)}
+              {task.batch_id} · {task.operation_label}
             </h3>
             <State value={p.execution_state} />
             <div className="wb-actions wb-action-row">
@@ -688,12 +736,8 @@ function FieldDetail({
               </Button>
               <Button
                 icon="plus"
-                disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || progressLocked || reading}
-                reason={
-                  p.execution_state === 'complete'
-                    ? '工序已完工，请补齐原记录或做更正。'
-                    : C.blocked(p.write_context, 'create')
-                }
+                disabled={command.busy || !!editor || !!nextDraft || taskDeleted || progressLocked || reading}
+                reason={C.blocked(p, 'create')}
                 onClick={() => onEdit({ taskRef, action: 'create' })}
               >
                 新增本次报工
@@ -749,7 +793,7 @@ function FieldDetail({
               task={task}
               p={p}
               progress={progress}
-              disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || reading}
+              disabled={command.busy || !!editor || !!nextDraft || taskDeleted || reading}
             />
           )}
           {timeline && <Timeline task={task} />}
@@ -833,8 +877,8 @@ function FieldDetail({
                               className={action === 'report_void' ? 'mini danger' : 'mini'}
                               aria-label={label + ' ' + record.report_no}
                               reasonDisplay="tooltip"
-                              reason={C.blocked(record.write_context, action)}
-                              disabled={command.busy || !!editor || taskOutOfScope || progressLocked || reading}
+                              reason={C.blocked(record, action)}
+                              disabled={command.busy || !!editor || taskDeleted || progressLocked || reading}
                               onClick={() => onEdit({ taskRef, reportRef: record.report_ref, action })}
                             >
                               {label}
@@ -862,15 +906,26 @@ function FieldDetail({
               </tbody>
             </table>
           </div>
-          {taskOutOfScope && editor && (
+          {taskFilteredOut && editor && (
             <div className="field-note">
-              <p role="alert">当前正在编辑的任务已不在当前筛选范围内，暂存编辑无法继续。</p>
+              <p role="alert">正在编辑的任务状态已变化，已不在当前筛选范围内；您的暂存报工草稿已保留。</p>
+              <Button className="btn primary" onClick={onLocateFilteredTask} disabled={command.busy}>
+                保留草稿并定位该任务
+              </Button>
+              <Button onClick={onCloseEditor} disabled={command.busy}>
+                放弃暂存草稿
+              </Button>
+            </div>
+          )}
+          {taskDeleted && editor && (
+            <div className="field-note">
+              <p role="alert">当前正在编辑的任务已不在当前计划中，暂存编辑无法继续。</p>
               <Button onClick={onCloseEditor} disabled={command.busy}>
                 取消暂存编辑
               </Button>
             </div>
           )}
-          {!taskOutOfScope && isReportRetired && (
+          {!taskFilteredOut && !taskDeleted && isReportRetired && (
             <div className="field-note">
               <p role="alert">原记录已失效，暂存编辑无法保存。请刷新后重选。</p>
               <Button onClick={onCloseEditor} disabled={command.busy}>
@@ -886,17 +941,17 @@ function FieldDetail({
           record={statusBox ? null : report}
           command={command}
           retained={retained}
-          guardOwner={guardOwner}
           refreshing={reading}
           onDraft={onDraft}
-          onRefresh={onRefresh}
+          onRefresh={handleManualRefresh}
           onClose={onCloseEditor}
         />
       )}
       {!statusBox &&
         editor &&
         editor.action !== 'report_void' &&
-        !taskOutOfScope &&
+        !taskFilteredOut &&
+        !taskDeleted &&
         !isReportRetired &&
         (editor.action === 'create' || report) && (
           <FieldEditor
@@ -904,12 +959,12 @@ function FieldDetail({
             task={task}
             record={report}
             action={editor.action}
-            basis={basis}
             command={command}
             retained={retained}
             refreshing={reading}
+            refreshVersion={detailVersion}
             onDraft={onDraft}
-            onRefresh={onRefresh}
+            onRefresh={handleManualRefresh}
             onClose={onCloseEditor}
           />
         )}

@@ -268,7 +268,7 @@ function Scope({ value, onChange, choices = {}, busy }) {
   );
 }
 
-// disabled：报表读取进行中或还没有当前结果，换专题要接着当前结果的数据版本票，这时不放开。
+// disabled：报表读取进行中或还没有当前结果，这时不放开换专题。
 // 页签发起的切换会让按下的页签随即禁用、丢掉焦点：读回放开后把焦点还给当前专题页签；读取期间焦点已挪到别处就不抢回。
 function Tabs({ topic, onChange, disabled = false }) {
   const items = ReportAPI.topicDefs;
@@ -333,7 +333,7 @@ function Page({ page, onChange, busy }) {
   );
 }
 
-// disabled：同 Tabs，改排序要接着当前结果的数据版本票。
+// disabled：同 Tabs，报表读取进行中或还没有当前结果时不放开改排序。
 function Sort({ topic, state, onChange, disabled = false }) {
   return (
     <>

@@ -110,11 +110,6 @@ body.aps-workbench .wb-gantt-point-swatch {
 .wb-gantt-route-swatch {
   border-top: 1px solid var(--wb-gantt-route);
 }
-.wb-gantt-graph-note {
-  padding: 8px 10px;
-  color: var(--ui-info-muted);
-  font-size: var(--font-size-1);
-}
 .wb-gantt-graph-lines {
   position: absolute;
   pointer-events: none;
@@ -182,11 +177,6 @@ body.aps-workbench .wb-gantt-point-swatch {
   color: var(--ui-info-muted);
   font-size: var(--font-size-2);
   line-height: 18px;
-}
-.gantt-route-group h4 {
-  margin: 12px 0 6px;
-  font-size: var(--font-size-1);
-  font-weight: 500;
 }
 .gantt-route-list {
   list-style: none;

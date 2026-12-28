@@ -7,9 +7,9 @@ import SystemMaintenanceRecords from './SystemMaintenanceRecords.jsx';
 import SystemRestorePanel from './SystemRestorePanel.jsx';
 import SystemRestoreStatus from './SystemRestoreStatus.js';
 import { failure } from './shared/contract/kit.js';
+import T from './shared/network/transport.js';
 import React from './shared/runtime/react.js';
-import { useIntentKey, useRefreshLock } from './shared/session/command-session.js';
-import { useBasisLedger } from './shared/session/write-basis.js';
+import { useRefreshLock } from './shared/session/command-session.js';
 import { errorText } from './WorkbenchErrorCopy.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
@@ -18,7 +18,7 @@ const HOST_FAILED = '维护状态查询失败，请点「重新查询」。';
 
 // 文件维护操作的完整内存会话保存在模块级状态中（不落 localStorage/sessionStorage）：
 // - 发送前即生成合法 32 位十六进制 job_ref 并写入 inFlight 广播，组件在途卸载重挂载仍保持 busy=true、阻止并发重发；
-// - 未知结果或卸载后迟到超时直接转入 unconfirmed，并按该精确 job_ref 调用 lookupJob 核对结果；
+// - 未知结果或卸载后迟到超时直接转入 pendingJob，并按该精确 job_ref 调用 lookupJob 核对结果；
 // - 查回真实落盘终态（terminal === true）后允许用户点击「已核对维护记录」清锁；
 // - 查回 not_recorded 且宿主 state === 'ready' 时保留结果未知提示，允许点击「刷新状态并结束本次等待」，
 //   显式 await 重读宿主状态与备份清单且确认宿主就绪可用后才清锁；未结束或宿主停机仍保持未决守卫。
@@ -35,7 +35,7 @@ const EMPTY_VERIFY = Object.freeze({
 });
 let fileSession = Object.freeze({
   inFlight: null,
-  unconfirmed: null,
+  pendingJob: null,
   verify: EMPTY_VERIFY,
   outcome: null,
 });
@@ -48,8 +48,8 @@ function publishFileSession(patch) {
   fileSession = Object.freeze({ ...fileSession, ...patch });
   for (const listener of fileSessionListeners) listener(fileSession);
 }
-async function runVerifyUnconfirmedFile() {
-  const pending = fileSession.unconfirmed;
+async function runVerifyPendingFile() {
+  const pending = fileSession.pendingJob;
   if (!pending) return null;
   const seq = ++verifySeq;
   publishFileSession({
@@ -105,9 +105,8 @@ function useCommand(onChanged, revision) {
   const [hostReadMode, setHostReadMode] = React.useState('inspect');
   const [releaseError, setReleaseError] = React.useState(null);
   const [session, setSession] = React.useState(() => fileSession);
-  const configKey = useIntentKey('system');
-  // 写入依据登记表：配置保存、备份新增/删除/恢复送出的票被明确判过期即登记。只有之后重新读到的配置或备份清单才恢复写入资格，「确认结果」只清本次反馈。
-  const ledger = useBasisLedger();
+  const [staleConfigRead, setStaleConfigRead] = React.useState(null);
+  const [staleBackupsRead, setStaleBackupsRead] = React.useState(null);
   const hostSequence = React.useRef(0),
     hostReadModeRef = React.useRef('inspect'),
     running = React.useRef(false),
@@ -142,16 +141,14 @@ function useCommand(onChanged, revision) {
     return next;
   }
 
-  function clearUnconfirmedSession() {
+  function clearPendingSession() {
     verifySeq++;
-    publishFileSession({ unconfirmed: null, verify: EMPTY_VERIFY, outcome: null });
+    publishFileSession({ pendingJob: null, verify: EMPTY_VERIFY, outcome: null });
     if (mounted.current) {
       setReleaseError(null);
-      if (!configKey.isUnconfirmed()) {
-        setIntent(null);
-        setResult(null);
-        setError(null);
-      }
+      setIntent(null);
+      setResult(null);
+      setError(null);
     }
   }
 
@@ -167,8 +164,8 @@ function useCommand(onChanged, revision) {
       setHostError(null);
       if (releaseTarget) {
         const sameTarget = () =>
-          fileSession.unconfirmed &&
-          fileSession.unconfirmed.jobRef === releaseTarget.jobRef &&
+          fileSession.pendingJob &&
+          fileSession.pendingJob.jobRef === releaseTarget.jobRef &&
           fileSession.verify.seq === releaseTarget.verifySeq &&
           fileSession.verify.status === 'pending' &&
           fileSession.verify.answer &&
@@ -188,7 +185,7 @@ function useCommand(onChanged, revision) {
         if (!isCurrent() || !sameTarget()) return false;
         if (!hostRef.current || hostRef.current.state !== 'ready' || !hostRef.current.operations_available)
           return false;
-        clearUnconfirmedSession();
+        clearPendingSession();
         changed.current();
         return true;
       }
@@ -266,7 +263,7 @@ function useCommand(onChanged, revision) {
     if (outcome.didChange || outcome.unknown) changed.current();
   }, [session.outcome]);
 
-  async function dispatchConfig(entry, retry) {
+  async function dispatchConfig(sourceRead, input) {
     running.current = true;
     cancelHostRead();
     if (fileSession.outcome) publishFileSession({ outcome: null });
@@ -278,20 +275,24 @@ function useCommand(onChanged, revision) {
       didChange = false,
       succeeded = false;
     try {
-      value = await A.command('config', entry.writeToken, entry.payload.input, entry.requestKey);
+      const requestKey = T.requestKey('system');
+      value = await A.command(
+        'config',
+        { ...input, expected_config_digest: sourceRead.data.config_digest },
+        requestKey,
+      );
       succeeded = true;
       didChange = A.hasChanged(value);
     } catch (problem) {
-      configKey.settle(problem);
-      if (stale(problem)) ledger.reject(entry.writeToken);
+      if (stale(problem) && mounted.current) setStaleConfigRead(sourceRead);
       if (mounted.current) setError(problem);
     }
-    const shouldRefresh = succeeded && (didChange || retry);
+    const shouldRefresh = succeeded && didChange;
     try {
       if (succeeded) {
-        configKey.settle(null);
         if (mounted.current) {
-          setResult(Object.freeze({ ...value, sourceRead: entry.meta, submittedValues: entry.payload.input }));
+          setStaleConfigRead(null);
+          setResult(Object.freeze({ ...value, sourceRead, submittedValues: input }));
           if (shouldRefresh) changed.current();
         }
       }
@@ -308,7 +309,7 @@ function useCommand(onChanged, revision) {
     if (
       running.current ||
       fileSession.inFlight ||
-      fileSession.unconfirmed ||
+      fileSession.pendingJob ||
       !host ||
       hostError ||
       host.state !== 'ready' ||
@@ -316,11 +317,9 @@ function useCommand(onChanged, revision) {
     )
       return undefined;
     if (action === 'config') {
-      if (configRefreshLock.isRefreshing() || configKey.isUnconfirmed()) return undefined;
-      const entry = configKey.acquire(target.data.write_context.write_token, { input }, target);
-      return dispatchConfig(entry, false);
+      if (configRefreshLock.isRefreshing()) return undefined;
+      return dispatchConfig(target, input);
     }
-    const token = target;
     running.current = true;
     cancelHostRead();
     const summary = A.actions[action];
@@ -338,7 +337,7 @@ function useCommand(onChanged, revision) {
       unknown = false,
       outcome = null;
     try {
-      value = await A.command(action, token, commandInput);
+      value = await A.command(action, commandInput);
       didChange = A.hasChanged(value);
       outcome = Object.freeze({
         seq: ++outcomeSeq,
@@ -353,7 +352,7 @@ function useCommand(onChanged, revision) {
       publishFileSession({ inFlight: null, outcome });
     } catch (problem) {
       unknown = problem.confirmedUncommitted !== true;
-      if (stale(problem)) ledger.reject(token);
+      if (stale(problem) && mounted.current) setStaleBackupsRead(target);
       outcome = Object.freeze({
         seq: ++outcomeSeq,
         intent: { action, summary },
@@ -367,11 +366,11 @@ function useCommand(onChanged, revision) {
       if (unknown) {
         publishFileSession({
           inFlight: null,
-          unconfirmed: Object.freeze({ action, summary, filename, jobRef, note }),
+          pendingJob: Object.freeze({ action, summary, filename, jobRef, note }),
           verify: EMPTY_VERIFY,
           outcome,
         });
-        runVerifyUnconfirmedFile();
+        runVerifyPendingFile();
       } else {
         publishFileSession({ inFlight: null, outcome });
       }
@@ -393,51 +392,28 @@ function useCommand(onChanged, revision) {
     return value;
   }
 
-  async function replayConfig() {
-    if (
-      running.current ||
-      configRefreshLock.isRefreshing() ||
-      fileSession.inFlight ||
-      fileSession.unconfirmed ||
-      !configKey.isUnconfirmed() ||
-      maintenanceRequired
-    )
-      return undefined;
-    return configKey.runReplay(
-      (entry) => dispatchConfig(entry, true),
-      (problem) => {
-        if (mounted.current) {
-          setIntent({ action: 'config', summary: A.actions.config });
-          setResult(null);
-          setError(problem);
-        }
-        return undefined;
-      },
-    );
-  }
-
   const hostBusy = hostReadMode === 'inspect';
   const fileBusy = Boolean(session.inFlight);
   const effectiveBusy = busy || fileBusy;
-  const unconfirmedFile = session.unconfirmed;
+  const pendingFile = session.pendingJob;
   const fileOutcome = session.outcome;
-  const unconfirmedVerifying = Boolean(unconfirmedFile && session.verify.status === 'loading');
-  const unconfirmedVerifyError = unconfirmedFile ? session.verify.error : null;
-  const unconfirmedAnswer = unconfirmedFile ? session.verify.answer : null;
-  const unconfirmedReleasing = Boolean(unconfirmedFile && hostReadMode === 'release');
-  const unconfirmedReleaseError = unconfirmedFile ? releaseError : null;
+  const pendingVerifying = Boolean(pendingFile && session.verify.status === 'loading');
+  const pendingVerifyError = pendingFile ? session.verify.error : null;
+  const pendingAnswer = pendingFile ? session.verify.answer : null;
+  const pendingReleasing = Boolean(pendingFile && hostReadMode === 'release');
+  const pendingReleaseError = pendingFile ? releaseError : null;
   React.useEffect(() => {
     const verify = session.verify;
-    const answer = session.unconfirmed ? verify.answer : null;
+    const answer = session.pendingJob ? verify.answer : null;
     const nextHost = answer && answer.host ? applyHost(answer.host, { preserveAvailability: true }) : hostRef.current;
-    if (!session.unconfirmed || verify.status !== 'verified' || handledVerifySeq >= verify.seq) return;
+    if (!session.pendingJob || verify.status !== 'verified' || handledVerifySeq >= verify.seq) return;
     handledVerifySeq = verify.seq;
     if (nextHost && nextHost.state !== 'ready') {
       if (answer && answer.kind === 'file_operation') setResult(answer);
       return;
     }
     changed.current();
-  }, [session.unconfirmed, session.verify]);
+  }, [session.pendingJob, session.verify]);
   const effectiveIntent =
     intent ||
     (session.inFlight
@@ -472,21 +448,11 @@ function useCommand(onChanged, revision) {
     readReason ||
     (effectiveBusy
       ? '正在执行维护操作。'
-      : unconfirmedFile
-        ? '上次「' + unconfirmedFile.summary + '」结果待确认，请按维护编号核对结果后再继续。'
+      : pendingFile
+        ? `上次「${pendingFile.summary}」结果待确认，请按维护编号核对结果后再继续。`
         : !host.operations_available
           ? '当前维护操作暂不可用，请重新查询状态。'
           : '');
-  const configReplayReason = maintenanceRequired
-    ? host && host.state !== 'ready'
-      ? SystemRestoreStatus.hostLabels[host.state]
-      : '正在执行数据库恢复。'
-    : effectiveBusy
-      ? '正在执行维护操作。'
-      : unconfirmedFile
-        ? '上次「' + unconfirmedFile.summary + '」结果待确认，请按维护编号核对结果后再继续。'
-        : '';
-  const configReplayLocked = Boolean(configReplayReason);
 
   function acknowledgeOutcome() {
     if (
@@ -494,8 +460,7 @@ function useCommand(onChanged, revision) {
       running.current ||
       configRefreshLock.isRefreshing() ||
       fileSession.inFlight ||
-      fileSession.unconfirmed ||
-      configKey.isUnconfirmed()
+      fileSession.pendingJob
     )
       return;
     if (fileSession.outcome) publishFileSession({ outcome: null });
@@ -505,55 +470,46 @@ function useCommand(onChanged, revision) {
   }
 
   function clearOutcome() {
-    if (running.current || fileSession.inFlight || fileSession.unconfirmed || !fileSession.outcome) return;
+    if (running.current || fileSession.inFlight || fileSession.pendingJob || !fileSession.outcome) return;
     publishFileSession({ outcome: null });
     setResult((current) => (current && current.kind === 'file_operation' ? null : current));
   }
 
   const showReleaseNotRecorded = Boolean(
-    unconfirmedFile &&
+    pendingFile &&
       session.verify.status === 'pending' &&
-      unconfirmedAnswer &&
-      unconfirmedAnswer.kind === 'not_recorded' &&
-      unconfirmedAnswer.host.state === 'ready',
+      pendingAnswer &&
+      pendingAnswer.kind === 'not_recorded' &&
+      pendingAnswer.host.state === 'ready',
   );
-  const canVerifyUnconfirmed = Boolean(unconfirmedFile && !unconfirmedVerifying && !unconfirmedReleasing);
-  const canAcknowledgeUnconfirmed = Boolean(
-    !suspended && !effectiveBusy && unconfirmedFile && session.verify.status === 'verified' && !unconfirmedReleasing,
+  const canVerifyPending = Boolean(pendingFile && !pendingVerifying && !pendingReleasing);
+  const canAcknowledgePending = Boolean(
+    !suspended && !effectiveBusy && pendingFile && session.verify.status === 'verified' && !pendingReleasing,
   );
-  const canReleaseNotRecorded = Boolean(
-    !suspended && !effectiveBusy && showReleaseNotRecorded && !unconfirmedReleasing,
-  );
+  const canReleaseNotRecorded = Boolean(!suspended && !effectiveBusy && showReleaseNotRecorded && !pendingReleasing);
 
-  function verifyUnconfirmedFile() {
-    if (!fileSession.unconfirmed || fileSession.verify.status === 'loading' || hostReadModeRef.current === 'release')
+  function verifyPendingFile() {
+    if (!fileSession.pendingJob || fileSession.verify.status === 'loading' || hostReadModeRef.current === 'release')
       return Promise.resolve(null);
     if (mounted.current) setReleaseError(null);
-    return runVerifyUnconfirmedFile();
+    return runVerifyPendingFile();
   }
 
-  function acknowledgeUnconfirmedFile() {
-    if (!canAcknowledgeUnconfirmed || hostReadModeRef.current === 'release') return;
-    clearUnconfirmedSession();
+  function acknowledgePendingFile() {
+    if (!canAcknowledgePending || hostReadModeRef.current === 'release') return;
+    clearPendingSession();
   }
 
-  function releaseNotRecordedUnconfirmed() {
+  function releaseNotRecordedPending() {
     if (!canReleaseNotRecorded || hostReadModeRef.current === 'release') return Promise.resolve(false);
-    const pending = fileSession.unconfirmed;
+    const pending = fileSession.pendingJob;
     return readHost({ jobRef: pending.jobRef, verifySeq: fileSession.verify.seq });
-  }
-
-  function abandonConfig() {
-    if (running.current) return;
-    configKey.abandon();
-    setIntent(null);
-    setResult(null);
-    setError(null);
   }
 
   // 仅清除本次配置保存对应的拒绝错误，绝不误清其他文件维护操作的错误或结果。
   function clearConfigRejection() {
-    if (running.current || configKey.isUnconfirmed()) return;
+    if (running.current) return;
+    setStaleConfigRead(null);
     setError(null);
     if (!result) setIntent(null);
   }
@@ -575,38 +531,30 @@ function useCommand(onChanged, revision) {
     selection: effectiveSelection,
     lockedReason,
     locked: !!lockedReason,
-    configReplayLocked,
-    configReplayReason,
-    ledger,
-    configUnconfirmed: configKey.unconfirmed,
+    isConfigStale: (read) => Boolean(read && staleConfigRead === read),
+    isBackupsStale: (read) => Boolean(read && staleBackupsRead === read),
     configRefreshing: configRefreshLock.refreshing,
     isConfigBusy: () => running.current || configRefreshLock.isRefreshing(),
-    // 配置刷新交给受守卫的读取的意图会话：未决的就是这次配置保存的原键，刷新锁与保存、重放、「确认结果」共用同一把。
     configSession: {
-      isUnconfirmed: configKey.isUnconfirmed,
-      frozen: configKey.frozen,
-      abandon: abandonConfig,
       runRefresh: configRefreshLock.runRefresh,
     },
-    unconfirmedFile,
-    unconfirmedVerifying,
-    unconfirmedVerifyError,
-    unconfirmedAnswer,
-    unconfirmedReleasing,
-    unconfirmedReleaseError,
+    pendingFile,
+    pendingVerifying,
+    pendingVerifyError,
+    pendingAnswer,
+    pendingReleasing,
+    pendingReleaseError,
     showReleaseNotRecorded,
-    canVerifyUnconfirmed,
-    canAcknowledgeUnconfirmed,
+    canVerifyPending,
+    canAcknowledgePending,
     canReleaseNotRecorded,
-    verifyUnconfirmedFile,
-    releaseNotRecordedUnconfirmed,
+    verifyPendingFile,
+    releaseNotRecordedPending,
     clearConfigRejection,
     clearOutcome,
-    replayConfig,
-    abandonConfig,
     execute,
     acknowledgeOutcome,
-    acknowledgeUnconfirmedFile,
+    acknowledgePendingFile,
   };
 }
 
@@ -635,8 +583,8 @@ function SystemMaintenanceWorkspace({
     command.fileBusy || (command.busy && command.intent && command.intent.action !== 'config'),
   );
   WorkbenchGuards.useDirtyGuard({
-    dirty: fileOpBusy || Boolean(command.unconfirmedFile),
-    message: command.unconfirmedFile
+    dirty: fileOpBusy || Boolean(command.pendingFile),
+    message: command.pendingFile
       ? '上次系统维护文件操作结果尚未确认，离开页面前请先核对维护记录。'
       : '正在执行系统维护文件操作，结果尚未确认；离开页面可能导致无法及时核对结果，确认离开吗？',
   });
@@ -649,8 +597,7 @@ function SystemMaintenanceWorkspace({
   React.useEffect(() => {
     if (enabled && ['backups', 'logs', 'config'].includes(tab)) setVisited((value) => ({ ...value, [tab]: true }));
   }, [enabled, tab]);
-  const configKeepVisible = !command.maintenanceRequired && visited.config && command.configUnconfirmed;
-  const configActive = (enabled || configKeepVisible) && tab === 'config';
+  const configActive = enabled && tab === 'config';
   return (
     <div className="sm-maintenance-workspace sm-maintenance-workspace-flush plana" data-system-maintenance="v1">
       {command.maintenanceRequired ? (
@@ -676,7 +623,7 @@ function SystemMaintenanceWorkspace({
               </Button>
             </div>
           )}
-          <Outcome command={command} showConfigReplay={!configActive} />
+          <Outcome command={command} configActive={configActive} />
         </>
       )}
       {!command.maintenanceRequired && command.hostBusy && (

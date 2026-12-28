@@ -6,6 +6,9 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
+const RESTART_POLL_INTERVAL_MS = 400;
+const RESTART_TIMEOUT_MS = 30000;
+
 function pickActiveRecord(candidates, hostJob) {
   return (
     candidates
@@ -32,9 +35,13 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
     [activeError, setActiveError] = React.useState(null),
     [downloadError, setDownloadError] = React.useState(null),
     [busy, setBusy] = React.useState(false),
+    [restarting, setRestarting] = React.useState(false),
     [notice, setNotice] = React.useState('');
   const screen = React.useRef(null),
     controller = React.useRef(null),
+    restartController = React.useRef(null),
+    restartTimer = React.useRef(null),
+    restartBusyRef = React.useRef(false),
     problemRef = React.useRef(null),
     activeErrorRef = React.useRef(null),
     downloadErrorRef = React.useRef(null);
@@ -50,6 +57,15 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
     return () => {
       if (root) root.inert = previous;
       if (controller.current) controller.current.abort();
+      if (restartTimer.current) {
+        clearTimeout(restartTimer.current);
+        restartTimer.current = null;
+      }
+      if (restartController.current) {
+        restartController.current.abort();
+        restartController.current = null;
+      }
+      restartBusyRef.current = false;
       if (focus && focus.isConnected) focus.focus();
     };
   }, []);
@@ -59,7 +75,10 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
   const activeRecord = pickActiveRecord([queriedResult, activeResult, command.result], hostJob);
   const activeOp = activeRecord ? activeRecord.operation : null;
   const description = R.describe(host, op, activeOp, inFlightRestore),
-    waiting = busy || command.busy || command.hostBusy;
+    waiting = busy || command.busy || command.hostBusy || restarting;
+  const canRestart = Boolean(
+    host && host.state === 'restart_required' && !description.uncertain && host.restart_supported === true,
+  );
   const problem = error || command.hostError || command.error;
   useFormErrorReveal({ error: [error, command.hostError, command.error], scopeRef: screen, feedbackRef: problemRef });
   useFormErrorReveal({ error: activeError, scopeRef: screen, feedbackRef: activeErrorRef });
@@ -108,6 +127,76 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
     } finally {
       if (!nextController.signal.aborted && controller.current === nextController) setBusy(false);
     }
+  }
+  async function restartHost() {
+    if (restartBusyRef.current || waiting || !canRestart) return;
+    restartBusyRef.current = true;
+    setRestarting(true);
+    setError(null);
+    setDownloadError(null);
+    setNotice('');
+    if (restartTimer.current) {
+      clearTimeout(restartTimer.current);
+      restartTimer.current = null;
+    }
+    if (restartController.current) restartController.current.abort();
+    const nextController = new AbortController();
+    restartController.current = nextController;
+    let previousInstanceId = '';
+    try {
+      const receipt = await SystemMaintenanceAPI.restartRestoreHost(nextController.signal);
+      if (nextController.signal.aborted || restartController.current !== nextController) return;
+      previousInstanceId = receipt.previous_instance_id;
+    } catch (restartProblem) {
+      if (
+        nextController.signal.aborted ||
+        restartController.current !== nextController ||
+        restartProblem.name === 'AbortError'
+      )
+        return;
+      restartController.current = null;
+      restartBusyRef.current = false;
+      setRestarting(false);
+      setError(restartProblem);
+      return;
+    }
+    const deadline = Date.now() + RESTART_TIMEOUT_MS;
+    const poll = async () => {
+      if (nextController.signal.aborted || restartController.current !== nextController) return;
+      try {
+        const res = await SystemMaintenanceAPI.probeHealth(nextController.signal);
+        if (nextController.signal.aborted || restartController.current !== nextController) return;
+        if (
+          res &&
+          res.status === 200 &&
+          res.body &&
+          res.body.status === 'ok' &&
+          res.body.instance_id &&
+          res.body.instance_id !== previousInstanceId
+        ) {
+          restartTimer.current = null;
+          window.location.replace('/workbench?view=dashboard');
+          return;
+        }
+      } catch (probeProblem) {
+        if (
+          nextController.signal.aborted ||
+          restartController.current !== nextController ||
+          probeProblem.name === 'AbortError'
+        )
+          return;
+      }
+      if (Date.now() >= deadline) {
+        restartTimer.current = null;
+        restartController.current = null;
+        restartBusyRef.current = false;
+        setRestarting(false);
+        setNotice('软件未在 30 秒内完成重启，请手动关闭并重新启动软件，或点「重新查询状态」核对。');
+        return;
+      }
+      restartTimer.current = setTimeout(poll, RESTART_POLL_INTERVAL_MS);
+    };
+    restartTimer.current = setTimeout(poll, RESTART_POLL_INTERVAL_MS);
   }
   const fileLabel =
     op && op.action === 'create' ? '新增备份文件' : op && op.action === 'delete' ? '目标备份文件' : '选定备份';
@@ -177,7 +266,13 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
               <WorkbenchError error={activeError} />
             </div>
           )}
-          {waiting && <p role="status">正在查询维护状态…</p>}
+          {restarting ? (
+            <p className="sm-notice" role="status">
+              正在重启软件，完成后将自动重新进入工作台，请稍候…
+            </p>
+          ) : (
+            waiting && <p role="status">正在查询维护状态…</p>
+          )}
           {notice && <p role="status">{notice}</p>}
           {downloadError && (
             <div ref={downloadErrorRef} data-restore-download-error>
@@ -214,6 +309,17 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
             </>
           )}
           <div className="sm-actions">
+            {canRestart && (
+              <Button
+                icon="refresh-cw"
+                className="btn primary"
+                disabled={waiting}
+                busy={restarting}
+                onClick={restartHost}
+              >
+                立即重启服务并重新进入
+              </Button>
+            )}
             <Button
               icon="refresh-cw"
               disabled={waiting}

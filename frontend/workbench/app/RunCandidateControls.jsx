@@ -451,14 +451,6 @@ function Detail({
     ? [
         ['零件', task.part_label],
         ['工序顺序', M.number(task.sequence)],
-        [
-          '分件',
-          task.piece_id === null
-            ? task.data_gaps.some((g) => g.field === 'piece_id')
-              ? '分件未记录'
-              : '共同工序'
-            : task.piece_id,
-        ],
         ['本工序目标量', M.quantityLabel(task)],
         ['归档整批量', M.quantityLabel(task, 'batch_quantity')],
         ['交期', WorkbenchTerms.due_date(task.due_date, task.due_state, task.due_issue)],
@@ -575,6 +567,7 @@ function Detail({
             <RunOperationEffort.Detail value={task.operation_effort} compact={compact} />
             {!compact && reference}
             <GanttRouteList
+              key={task.batch_ref}
               index={prepared.graph}
               targetRef={task.row_ref}
               loadedRefs={prepared.taskIndex}
@@ -731,16 +724,9 @@ function Delivery({ data, onLast, busy, onDiagnosisTarget }) {
                           className="mini"
                           disabled={busy}
                           onClick={() => onLast(task)}
-                          aria-label={
-                            '定位末端工序 ' +
-                            row.batch_id +
-                            ' ' +
-                            task.sequence +
-                            (task.piece_id ? ' ' + task.piece_id : '')
-                          }
+                          aria-label={`定位末端工序 ${row.batch_id} ${task.sequence}`}
                         >
                           {M.number(task.sequence)} {task.process_label}
-                          {task.piece_id && ' · ' + task.piece_id}
                         </Button>
                       ))
                     )}

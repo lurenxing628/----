@@ -5,12 +5,11 @@ import { Export } from './RunDecisionExport.jsx';
 import { Metric, CompactValue, deltaText, deltaDirectionText, referenceNotice } from './RunDecisionMetrics.jsx';
 import { Reasons } from './RunReasons.jsx';
 import E from './RunOperationEffort.jsx';
-import M from './RunCandidateModel.js';
 import T from './WorkbenchTerms.js';
 import F from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import RunDecisionAPI from './RunDecisionAPI.js';
-import { useQuery } from './shared/session/query.js';
+import { useQuery, useReadSeq } from './shared/session/query.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 
 const prepKeys = [
@@ -45,7 +44,6 @@ const queryKeys = [
   'allocation_state',
   'work_scope',
   'event_side',
-  'snapshot_ref',
 ];
 function definition(key, definitions) {
   return definitions.find((row) => row.key === key);
@@ -348,11 +346,20 @@ function Locate({ drill, onDrill }) {
     </div>
   );
 }
-function PreparationTable({ data, onDrill }) {
+function PreparationTable({ data, liveData, locateOperationRef, onLocateConsumed, onDrill }) {
   const [openOperation, setOpenOperation] = React.useState(null);
+  const prevDataRef = React.useRef(data);
   React.useEffect(() => {
-    setOpenOperation(null);
-  }, [data]);
+    const dataChanged = prevDataRef.current !== data;
+    prevDataRef.current = data;
+    if (liveData && locateOperationRef) {
+      const matched = liveData.items.some((row) => row.operation_ref === locateOperationRef);
+      setOpenOperation(matched ? locateOperationRef : null);
+      onLocateConsumed();
+      return;
+    }
+    if (dataChanged) setOpenOperation(null);
+  }, [data, liveData, locateOperationRef, onLocateConsumed]);
   return (
     <>
       <p className="rd-preparation-direction">工时：对比基准 → 所选方案；相同值显示一次。</p>
@@ -394,9 +401,7 @@ function PreparationTable({ data, onDrill }) {
                     >
                       {row.batch_label} · {E.amount(row.sequence)} {row.process_label}
                     </Button>
-                    <small>
-                      {row.part_label} · {M.pieceLabel(row)}
-                    </small>
+                    <small>{row.part_label}</small>
                   </td>
                   {['setup_standard_hours', 'processing_standard_hours', 'required_standard_hours'].map((key) => (
                     <td key={key} className="rd-preparation-hours">
@@ -605,8 +610,19 @@ function ChangeoverTable({ data, onDrill }) {
     </div>
   );
 }
+
 // stale：result 是方案对比页读取进行中的过渡展示值（见 RunDecisionComparison.Workspace）。
-function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
+function Pane({
+  result,
+  stale,
+  section,
+  query,
+  onQuery,
+  onDrill,
+  locateOperationRef,
+  onClearLocateOperation,
+  enabled,
+}) {
   const overview = result.data,
     scope = overview.scope,
     runRef = overview.run.run_ref,
@@ -623,7 +639,7 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
     q = RunDecisionAPI.preparationScope(runRef, { ...stored, ...shared }, section);
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const key = JSON.stringify(q),
-    queryDeps = [runRef, key, section, result.meta.snapshot_ref];
+    queryDeps = [runRef, key, section, result];
   const queryIdentity = React.useMemo(() => ({}), queryDeps);
   const [pausedIdentity, setPausedIdentity] = React.useState(null);
   const paused = pausedIdentity === queryIdentity;
@@ -631,16 +647,17 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
     enabled: enabled && !stale && !paused,
     keep: runRef + ':' + section + ':' + q.selected_candidate_ref,
   });
-  // detail 是展示值：本面板换范围、换筛选的读取进行中继续显示上一次结果。定位甘特、导出、翻页和续票只认 liveDetail——
+  // detail 是展示值：本面板换范围、换筛选的读取进行中继续显示上一次结果。定位甘特、导出、翻页和自动展开定位目标只认 liveDetail——
   // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。
   const detail = read.shown,
     data = detail && detail.data,
     liveDetail = stale ? null : read.result,
+    detailSeq = useReadSeq(liveDetail),
+    liveData = liveDetail && liveDetail.data,
     drill = liveDetail ? onDrill : null;
   function apply(change, paging = false) {
+    if (preparation) onClearLocateOperation();
     const next = { ...q, ...change, page: paging ? change.page : 1 };
-    delete next.snapshot_ref;
-    if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     setPausedIdentity(null);
     onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
   }
@@ -789,11 +806,10 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
         <div className="rc-tools rd-detail-actions">
           {data && (
             <Export
-              key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'}
+              key={detailSeq !== null ? detailSeq : 'unavailable'}
               result={liveDetail}
               initialSection={section}
               filterQuery={q}
-              onRefresh={reload}
             />
           )}
           <Button icon="refresh-cw" aria-label="刷新准备与切换明细" disabled={stale || read.loading} onClick={reload} />
@@ -816,10 +832,15 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
       {data && (
         <>
           <Summary data={data} definitions={overview.metric_definitions} section={section} />
-          <Reasons rows={detail.warnings} />
           {data.items.length ? (
             preparation ? (
-              <PreparationTable data={data} onDrill={drill} />
+              <PreparationTable
+                data={data}
+                liveData={liveData}
+                locateOperationRef={locateOperationRef}
+                onLocateConsumed={onClearLocateOperation}
+                onDrill={drill}
+              />
             ) : (
               <ChangeoverTable data={data} onDrill={drill} />
             )

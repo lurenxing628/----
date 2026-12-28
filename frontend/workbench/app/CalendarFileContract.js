@@ -28,9 +28,9 @@ const hints = {
   },
 };
 // 导出请求体在这里统一构造并校验日期与人员范围；一次能导出多少天由后端校验，路径与后端 400 同一口径挂在 range 下。
-function exportBody(kind, shared, request, selected) {
+function exportBody(kind, shared, request, selected, format) {
   const range = dateRange(selected, 'range.'),
-    body = { range };
+    body = { format, range };
   if (kind === PEOPLE_KIND) {
     if (!['all', 'selected'].includes(selected.people)) throw failure('请先选好要导出哪些人员。');
     if (selected.people === 'selected') {
@@ -56,14 +56,13 @@ function create(kind) {
       import: 'calendar-files/' + kind + '/preview',
       retained: 'calendar-files/' + kind + '/preview-retained',
       errors: 'calendar-files/' + kind + '/import-errors',
-      export: 'calendar-files/' + kind + '/export-preview',
-      download: 'calendar-files/' + kind + '/export',
+      export: 'calendar-files/' + kind + '/export',
       template: 'calendar-files/' + kind + '/template',
     },
     templateHint: '空白表头模板，只有列名，没有示例数据。',
-    requestBody(mode, request, selected) {
+    requestBody(mode, request, selected, format) {
       if (mode !== 'export') throw failure('日历文件只支持导入和按日期范围导出。');
-      return exportBody(kind, shared, request, selected);
+      return exportBody(kind, shared, request, selected, format);
     },
   };
 }

@@ -155,31 +155,31 @@ function Route({ prepared, graph, graphSlice, selected, onRelated, disabled, col
         <p className="plan-muted">切换到当前安排查看完整工艺路线。</p>
       </section>
     );
-  if (graph.graph.state === 'available' && graph.graph.nodes_complete === false) {
-    return (
-      <DetailSection title="完整工艺路线" collapsible={collapsible}>
-        {graphSlice.error ? (
-          <>
-            <p className="plan-muted">{errorText(graphSlice.error, '工序衔接图读取失败。')}</p>
-            <Button icon="refresh-cw" onClick={graphSlice.request}>
-              重试工序衔接图
-            </Button>
-          </>
-        ) : (
-          <p className="plan-muted">{graphSlice.loading ? '正在读取完整工艺路线…' : '正在准备完整工艺路线…'}</p>
-        )}
-      </DetailSection>
-    );
-  }
+  const pending =
+    graph.graph.nodes_complete === false ? (
+      graphSlice.error ? (
+        <>
+          <p className="plan-muted">{errorText(graphSlice.error, '工序衔接图读取失败。')}</p>
+          <Button icon="refresh-cw" onClick={graphSlice.request}>
+            重试工序衔接图
+          </Button>
+        </>
+      ) : (
+        <p className="plan-muted">{graphSlice.loading ? '正在读取完整工艺路线…' : '正在准备完整工艺路线…'}</p>
+      )
+    ) : null;
   return (
     <GanttRouteList
+      key={selected.task.batch_id}
       index={graph}
       targetRef={selected.task.task_ref}
       loadedRefs={prepared.taskIndex}
       onSelect={onRelated}
       disabled={disabled}
       collapsible={collapsible}
-    />
+    >
+      {pending}
+    </GanttRouteList>
   );
 }
 function resourceSequenceLabel(entries, kind) {
@@ -279,24 +279,12 @@ function TaskDetail({
     shownSelection.current = selectionKey;
     if (previous && previous !== selectionKey) bodyRef.current.scrollTop = 0;
   }, [selectionKey]);
-  const taskRange = task && (task.start || task.end) ? F.rangeParts(task.start, task.end) : null;
+  const taskRange = task ? F.rangeParts(task.start, task.end) : null;
   const beforeRange =
-    comparison && comparison.before && (comparison.before.start || comparison.before.end)
-      ? F.rangeParts(comparison.before.start, comparison.before.end)
-      : null;
-  const afterRange =
-    comparison && comparison.after && (comparison.after.start || comparison.after.end)
-      ? F.rangeParts(comparison.after.start, comparison.after.end)
-      : null;
+    comparison && comparison.before ? F.rangeParts(comparison.before.start, comparison.before.end) : null;
+  const afterRange = comparison && comparison.after ? F.rangeParts(comparison.after.start, comparison.after.end) : null;
   const isContinuation = Boolean(task && task.retention_reason === 'wip_continuation');
-  const isPausedRemainder = Boolean(
-    task &&
-      !isContinuation &&
-      task.retention_reason !== 'report_protected' &&
-      (task.slot_quantity != null ||
-        (Array.isArray(task.occupied_segments) && task.occupied_segments.length > 1) ||
-        (task.remaining_quantity != null && task.quantity != null && task.remaining_quantity < task.quantity)),
-  );
+  const isPausedRemainder = Boolean(task && task.is_paused_remainder);
   return (
     <aside
       ref={panel}
@@ -330,7 +318,6 @@ function TaskDetail({
               <p className="plan-wrap">{task.process_label}</p>
               <Facts
                 items={[
-                  ['分件', <span className="plan-wrap">{M.pieceLabel(task)}</span>],
                   ...(task.retention_reason && task.retention_reason !== 'none'
                     ? [['保留原因', T.retention_reasons[task.retention_reason]]]
                     : []),

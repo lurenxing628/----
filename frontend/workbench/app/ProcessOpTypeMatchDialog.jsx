@@ -1,12 +1,10 @@
 import A from './ProcessActionContract.js';
 import APSProcessAPI from './ProcessAPI.js';
 import P from './ProcessContract.js';
-import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import { useSnapshotTicket } from './shared/session/query.js';
-import { useWriteExpiry } from './shared/session/write-basis.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 
@@ -166,13 +164,9 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
 
   const preview = usePublishedPreview({
     intent: command,
-    guardOwner: guardId,
     getSubject: () => request,
-    tokenOf: (value) => value.data.write_context.write_token,
+    previewRefOf: (value) => value.data.preview_ref,
   });
-  const ticket = useSnapshotTicket(request.snapshot_ref, (signal) =>
-    APSProcessAPI.refreshPartSnapshot(request, signal),
-  );
 
   useFormErrorReveal({ error: [error, preview.error], scopeRef: bodyRef, feedbackRef: topErrorRef });
   useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
@@ -180,17 +174,14 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
   const saved = done ? command.result.data : null;
   const result = preview.value,
     data = result && result.data;
-  // 预检是开窗自动做的、窗里没有用户填写：离开提醒只看在途确认与结果未决（R13）。
-  const dirty = !done && (command.busy || Boolean(command.unconfirmed));
+  // 预检是开窗自动做的、窗里没有用户填写：离开提醒只看在途确认（R13）。
+  const dirty = !done && command.busy;
   const locked = command.busy;
-  const { expired, checkExpired } = useWriteExpiry(data ? data.expires_at : null);
 
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty,
-    message: command.unconfirmed
-      ? '上次自动匹配工种操作尚未收到结果，可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。'
-      : '自动匹配工种的确认正在提交，离开将放弃本次核对。',
+    message: '自动匹配工种的确认正在提交，离开将放弃本次核对。',
   });
 
   React.useEffect(() => {
@@ -198,10 +189,6 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     notified.current = command.result.receipt_ref;
     onCommitted(command.result);
   }, [done, command.result, onCommitted]);
-
-  React.useEffect(() => {
-    if (command.stale) ticket.markStale();
-  }, [command.stale, ticket]);
 
   async function preflight() {
     if (locked || done || preview.loading) return;
@@ -214,10 +201,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     }
     await preview.run((signal) => {
       setError(null);
-      return ticket.withFresh((snap) => APSProcessAPI.matchOpTypesPreview({ ...body, snapshot_ref: snap }, signal), {
-        isAlive: () => !signal.aborted,
-        signal,
-      });
+      return APSProcessAPI.matchOpTypesPreview(body, signal);
     });
   }
 
@@ -232,28 +216,19 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     const confirmed = Boolean(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner);
     if (!done && !confirmed && !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
     preview.cancel();
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     onClose();
-  }
-
-  function replay() {
-    if (locked || done || preview.loading || !command.unconfirmed) return;
-    setError(null);
-    preview.clearError();
-    return command.replay();
   }
 
   let reason = A.blocked(result);
   if (!reason && data && data.summary.update === 0) reason = '当前范围内没有可自动匹配的已登记工种。';
-  if (!reason && expired) reason = '预检已过期，请重新预检。';
 
   function confirm() {
-    if (command.unconfirmed || locked || done || preview.loading) return;
-    if (!data || reason || checkExpired()) return;
+    if (locked || done || preview.loading) return;
+    if (!data || reason) return;
     setError(null);
     preview.clearError();
-    command.submit('process_bulk', 'match_op_types', data.preview_ref, data.write_context, {
+    command.submit('process_bulk', 'match_op_types', data.preview_ref, {
       preview_ref: data.preview_ref,
     });
   }
@@ -280,26 +255,17 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
                 重新预检
               </Button>
             )}
-            {!done && (
-              <CommandAction
-                pending={command.unconfirmed}
+            {!done && data && (
+              <Button
                 busy={command.busy}
-                locked={locked || preview.loading}
-                onReplay={replay}
+                icon="check"
+                className="btn primary"
+                disabled={locked || preview.loading}
+                reason={reason}
+                onClick={confirm}
               >
-                {data && (
-                  <Button
-                    busy={command.busy}
-                    icon="check"
-                    className="btn primary"
-                    disabled={locked || preview.loading}
-                    reason={reason}
-                    onClick={confirm}
-                  >
-                    确认匹配
-                  </Button>
-                )}
-              </CommandAction>
+                确认匹配
+              </Button>
             )}
           </>
         }
@@ -314,7 +280,6 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
             <ErrorBox error={error} />
             <ErrorBox error={preview.error} />
           </div>
-          <Issues issues={(result && result.warnings) || []} />
           {data && <MatchPreview key={data.preview_ref} data={data} />}
           <div ref={commandFeedbackRef}>
             <Feedback command={command} />

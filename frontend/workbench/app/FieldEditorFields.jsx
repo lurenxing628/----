@@ -31,6 +31,8 @@ function FieldEditorFields({
   refreshedResources,
   suggestions,
   disabled,
+  refreshVersion = 0,
+  onChoiceVerificationChange,
   first,
   change,
   error,
@@ -38,18 +40,24 @@ function FieldEditorFields({
 }) {
   const Field = ResourceControls.Field;
   const readonly = (key) => disabled || C.fieldReadonly(task, record, action, key);
-  const choices = (key, label, kind) => (
-    <ResourceControls.Choice
-      field={{ key, label, kind }}
-      value={draft[key]}
-      disabled={readonly(key)}
-      error={error}
-      sharedErrorId={sharedErrorId}
-      selectedMeta={selectedResources[key] || null}
-      refreshedMeta={(refreshedResources && refreshedResources[key]) || null}
-      onChange={(value, meta) => change(key, value, meta)}
-    />
-  );
+  const choices = (key, label, kind) => {
+    const fieldReadonly = C.fieldReadonly(task, record, action, key);
+    return (
+      <ResourceControls.Choice
+        field={{ key, label, kind }}
+        value={draft[key]}
+        originalRefs={record && record[key] ? [record[key]] : []}
+        refreshVersion={fieldReadonly ? 0 : refreshVersion}
+        disabled={disabled || fieldReadonly}
+        error={error}
+        sharedErrorId={sharedErrorId}
+        selectedMeta={selectedResources[key] || null}
+        refreshedMeta={(refreshedResources && refreshedResources[key]) || null}
+        onChange={(value, meta) => change(key, value, meta)}
+        onVerificationChange={fieldReadonly ? undefined : onChoiceVerificationChange}
+      />
+    );
+  };
   const amount = (value) => parseDecimalText(value);
   const quantity = amount(draft.completed_quantity),
     effectiveHours = amount(draft.effective_processing_hours);

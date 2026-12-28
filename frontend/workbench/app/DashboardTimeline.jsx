@@ -1,6 +1,7 @@
 import M from './DashboardTimelineModel.js';
 import V from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
+import GanttViewport from './GanttViewport.js';
 import PointGantt from './PointGantt.jsx';
 import PointGanttModel from './PointGanttModel.js';
 import { EmptyState, TimelineZoom } from './ResourceControls.jsx';
@@ -10,6 +11,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 const ZOOM_MAX = 64;
+const POINT_RADIUS = 7;
 
 // 一条安排或零工时点；悬浮提示与读屏说明同一 title（DashboardTimelineModel.title）。条按钮不接指针（样式 .dy-timeline-track > .dy-analysis-bar），
 // 悬停与点击由轨道按绘制几何统一命中；按钮保留聚焦提示、读屏与键盘激活，ArrowLeft / ArrowRight / Home / End 交给行内逐条切换（onStep）。
@@ -101,10 +103,9 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
     [pick, setPick] = React.useState(null),
     focusKey = React.useRef(null);
   const [position, setPosition] = React.useState({ left: 0, top: 0, width: 900, height: 330 });
-  const pendingCenter = React.useRef(null),
-    selection = React.useRef(null),
+  const selection = React.useRef(null),
     labelWidth = position.width < 550 ? 140 : 170;
-  const viewport = Math.max(80, position.width - labelWidth),
+  const viewport = GanttViewport.trackViewport(position.width, labelWidth, 80),
     width = viewport * zoom;
   const prepared = React.useMemo(() => M.prepare(data), [data]);
   const grouped = React.useMemo(() => M.groupPrepared(prepared), [prepared]);
@@ -125,26 +126,39 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
   }, [model.tasks]);
   const measure = () => {
     const node = board.current;
-    if (node)
-      setPosition({ left: node.scrollLeft, top: node.scrollTop, width: node.clientWidth, height: node.clientHeight });
+    if (!node) return;
+    setPosition((cur) =>
+      cur.left === node.scrollLeft &&
+      cur.top === node.scrollTop &&
+      cur.width === node.clientWidth &&
+      cur.height === node.clientHeight
+        ? cur
+        : { left: node.scrollLeft, top: node.scrollTop, width: node.clientWidth, height: node.clientHeight },
+    );
   };
+  const center = GanttViewport.useGanttCenter(
+    board,
+    {
+      containerWidth: position.width,
+      viewport,
+      trackWidth: width,
+      start: model.start,
+      end: model.end,
+      printing: false,
+    },
+    measure,
+  );
   React.useLayoutEffect(() => {
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(board.current);
     return () => observer.disconnect();
   }, []);
-  React.useLayoutEffect(() => {
-    if (pendingCenter.current !== null) {
-      board.current.scrollLeft = Math.max(0, pendingCenter.current * width - viewport / 2);
-      pendingCenter.current = null;
-    }
-    measure();
-  }, [width]);
   React.useEffect(() => {
     setHover(null);
     setPick(null);
   }, [position.left, position.top, mode, disabled]);
+  const scale = width / (model.end - model.start);
   React.useEffect(() => {
     if (
       !selection.current ||
@@ -158,21 +172,28 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
       task = focused && focused.batch_ref === selectedBatch ? focused : picker.firstByBatch.get(selectedBatch);
     const location =
       task && model.barLocations.get(SegmentLaneModel.barKey(task.task_ref, task === focused ? focusSegment : null));
-    if (!location || !board.current) return;
+    if (!location || !board.current || !center.canLocate()) return;
     board.current.scrollTop = Math.max(0, location.top - 60);
-    const left = ((location.item.start - model.start) / (model.end - model.start)) * width;
-    if (left < position.left || left > position.left + viewport)
-      board.current.scrollLeft = Math.max(0, left - viewport / 3);
+    const { item, row } = location;
+    const curLeft = board.current.scrollLeft;
+    const left = (item.start - model.start) * scale;
+    const inView = model.rows[row].point
+      ? left - POINT_RADIUS >= curLeft && left + POINT_RADIUS <= curLeft + viewport
+      : V.isBarPaintedInViewport(item.start, item.end, curLeft, curLeft + viewport, model.start, scale, true);
+    if (!inView) {
+      board.current.scrollLeft = Math.max(0, Math.min(width - viewport, left - viewport / 3));
+      center.record();
+      measure();
+    }
     selection.current.located = true;
     // Wait for the selected task's page, then locate once; later data, zoom and resize keep the user's position.
-  }, [selectedBatch, focusTask, focusSegment, picker, model]);
+  }, [selectedBatch, focusTask, focusSegment, picker, model, center.canLocate, width, viewport, scale]);
   const axis = React.useMemo(
     () => V.axis({ start: model.start, end: model.end, width, left: position.left, viewport }),
     [model.start, model.end, width, position.left, viewport],
   );
   const visible = React.useMemo(() => {
     const rows = M.visibleRows(model.rows, Math.max(0, position.top - 60), position.top + position.height + 60);
-    const scale = width / (model.end - model.start);
     const rangeStart = model.start + position.left / scale,
       rangeEnd = model.start + (position.left + viewport) / scale;
     return rows.map((row) => ({
@@ -206,7 +227,6 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
   // 一行的轨道按绘制几何命中条（GanttPresentation.paintedBarsAt：横坐标与条身纵向几何 barBody 二维命中），命中按选中身份（批次）去重：
   // 0 条清除条的提示；1 个批次悬停写完整信息、点击直接选中这个批次；多个批次悬停写重叠摘要（只为前三条生成选项）、点击在指针附近列出供选择。
   // 停机块自己接指针：指针落在条上下方露出的停机阴影上时不归条，保留停机提示、点击也不选批次。
-  const scale = width / (model.end - model.start);
   function batchHits(event, items) {
     const box = event.currentTarget.getBoundingClientRect(),
       batches = new Map();
@@ -277,16 +297,16 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
     onSelect(target.task.batch_ref);
   }
   function zoomTo(next) {
-    pendingCenter.current = (position.left + viewport / 2) / width;
+    center.record();
     setZoom(next);
   }
   function fit() {
-    pendingCenter.current = 0.5;
     setZoom(1);
     if (board.current) {
       board.current.scrollLeft = 0;
       measure();
     }
+    center.reset((model.start + model.end) / 2);
   }
   function zoomKeys(event) {
     V.handleBoardHotkeys(event, { zoom, maxZoom: ZOOM_MAX, onZoom: zoomTo, onFit: fit });
@@ -335,7 +355,10 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
       <div
         className="dy-timeline-board"
         ref={board}
-        onScroll={measure}
+        onScroll={() => {
+          center.record();
+          measure();
+        }}
         tabIndex={0}
         style={{ '--dy-label-width': labelWidth + 'px', height: Math.max(120, Math.min(330, model.height + 52)) }}
       >

@@ -1,6 +1,6 @@
 import FieldAPI from './FieldAPI.js';
 import C from './FieldContract.js';
-import FieldControls, { Button, CommandAction, ErrorBox, Feedback, Issues } from './FieldControls.jsx';
+import FieldControls, { Button, ErrorBox, Feedback, Issues } from './FieldControls.jsx';
 import ResourceControls, { useFormErrorReveal } from './ResourceControls.jsx';
 import { stale } from './resource-contract.js';
 import { failure } from './shared/contract/kit.js';
@@ -12,11 +12,10 @@ import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 // 「刷新最新报工」在这条报工的当前事实已变时出现：共同过期（被更正 context_stale、报工或工序已删 entity_not_found 等），
 // 或已结案、已无当前安排（plan_not_writable）。旧预检撤不撤由预检会话统一回答，与这个入口无关。
 const outdated = (problem) => stale(problem) || (problem !== null && problem.code === 'plan_not_writable');
-const voidToken = (value) => value.write_context.write_token;
 
 // refreshing：宿主列表或这道工序的详情正在重读（详情照常显示上一次读回），这期间填写、查看撤销影响与确认都锁住，读回后再按最新记录继续。
 // 确收后由 FieldWorkspace 收起撤销窗并重读，这里不另行收口。
-function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, onDraft, onRefresh, onClose }) {
+function FieldVoidEditor({ record, command, retained, refreshing, onDraft, onRefresh, onClose }) {
   // 经办人按“开窗初值 + 确收后写”：开窗读一次本机记忆预填，草稿与脏判断基线共用这一个初值，只有改过原因或经办人
   // 才算有未保存内容；服务端确收后才写回。
   const memory = WorkbenchHandlerMemory.useFormMemory();
@@ -52,13 +51,11 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   }
   const subject = lastSubject.current;
   // 撤销影响预检绑定最后一次真实详情的 (report_ref, revision_ref)：详情回读在途（record === null）沿用该主体，
-  // 修订变了时晚到结果不发布，已发布旧票按回包 target_report 精确撤下（不中止新修订在途请求）；改原因、经办人仍用 clearPreview 撤下。
-  // 能否确认只由预检会话回答：确认被拒按票撤下；重检被服务端明确否决或判过期撤下并保留错误，结果未知的失败保留旧预检。
+  // 修订变了时晚到结果不发布，已发布旧预检按回包 target_report 精确撤下（不中止新修订在途请求）；改原因、经办人仍用 clearPreview 撤下。
+  // 能否确认只由预检会话回答：确认被拒按预检编号撤下；重检被服务端明确否决或判过期撤下并保留错误，结果未知的失败保留旧预检。
   const previewSession = usePublishedPreview({
     intent: command,
-    guardOwner,
     getSubject: () => subject,
-    tokenOf: voidToken,
   });
   const published = previewSession.value;
   const oldValue =
@@ -78,7 +75,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
       (baseline.report_ref !== record.report_ref || baseline.revision_ref !== record.revision_ref),
   );
   const busyLocked = command.busy || command.phase === 'done' || reading || refreshing,
-    editLocked = busyLocked || command.unconfirmed;
+    editLocked = busyLocked;
   const confirmable = !editLocked && hasRecord && !changed && preview !== null && preview.can_confirm;
   const edited = draft.reason !== initialDraft.reason || draft.declared_operator !== initialDraft.declared_operator;
   React.useEffect(() => {
@@ -86,9 +83,9 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
       setBaseline({ report_ref: record.report_ref, revision_ref: record.revision_ref });
   }, [baseline, hasRecord, record]);
   React.useLayoutEffect(() => {
-    // 草稿只算改过的原因、经办人与在途、未决的提交；查看撤销影响要先填原因，预检本身不另算草稿。
-    if (baseline) onDraft({ draft, initialDraft, baseline, dirty: edited || command.busy || command.unconfirmed });
-  }, [draft, initialDraft, baseline, edited, command.busy, command.unconfirmed, onDraft]);
+    // 草稿只算改过的原因、经办人与在途提交；查看撤销影响要先填原因，预检本身不另算草稿。
+    if (baseline) onDraft({ draft, initialDraft, baseline, dirty: edited || command.busy });
+  }, [draft, initialDraft, baseline, edited, command.busy, onDraft]);
   React.useEffect(() => {
     if (!hasRecord || focused.current || !form.current || !inputRef.current) return;
     focused.current = true;
@@ -133,11 +130,13 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
       },
     );
   }
-  // 确认只认当前已发布且可确认的预检；结果未知时由操作区 CommandAction 脱离预检按冻结原键重放。
+  // 确认只认当前已发布且可确认的预检。
   async function save() {
     if (!confirmable || !validateDraft()) return;
     previewSession.clearError();
-    await command.submit('execution', 'report_void', record.report_ref, preview.write_context, input());
+    await command.submit('execution', 'report_void', record.report_ref, { preview_ref: preview.preview_ref }, null, {
+      handler: draft.declared_operator.trim(),
+    });
   }
   const shownError = localError || error || command.error,
     mapped = ['reason', 'declared_operator'];
@@ -263,18 +262,11 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
         <Button type="submit" icon="list-checks" busy={reading} disabled={editLocked}>
           {changed ? '按最新报工重新查看撤销影响' : '查看撤销影响'}
         </Button>
-        <CommandAction
-          pending={command.unconfirmed}
-          busy={command.busy}
-          locked={command.phase === 'done' || reading || refreshing || Boolean(command.refreshing)}
-          onReplay={command.replay}
-        >
-          {preview && (
-            <Button icon="rotate-ccw" className="btn danger" busy={command.busy} disabled={!confirmable} onClick={save}>
-              确认撤销这次报工
-            </Button>
-          )}
-        </CommandAction>
+        {preview && (
+          <Button icon="rotate-ccw" className="btn danger" busy={command.busy} disabled={!confirmable} onClick={save}>
+            确认撤销这次报工
+          </Button>
+        )}
       </div>
     </form>
   );

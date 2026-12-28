@@ -1,4 +1,5 @@
 import React from './shared/runtime/react.js';
+import B from './BatchContract.js';
 import F from './WorkbenchFormat.js';
 import T from './WorkbenchTerms.js';
 import { Issues } from './ResourceControls.jsx';
@@ -295,6 +296,12 @@ function displayTitle(value, key, context) {
 function formatScalar(value, key, context) {
   const dt = dateTimeDisplay(value, key, context);
   if (dt) return dt;
+  if ((key === 'required_quantity' || key === 'available_quantity') && context) {
+    const frac = context[`${key}_fraction`];
+    if (frac !== null && frac !== undefined) {
+      return { text: B.approxAmount(value, frac), title: B.approxTitle(frac) };
+    }
+  }
   return { text: display(value, key, context), title: displayTitle(value, key, context) };
 }
 

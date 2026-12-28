@@ -275,7 +275,6 @@ function Panel({ state, rows, chosen, onChoose, workspace, printing, disabled })
                     </div>
                     {d.baseline.reason && <div>{d.baseline.reason.message}</div>}
                     {d.data_gaps
-                      .concat(state.result.warnings)
                       .filter((g) => g.code !== 'not_an_optimization_score')
                       .map((g, i) => (
                         <div key={i}>{g.message}</div>

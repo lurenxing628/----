@@ -2,7 +2,7 @@ import A from './ProcessActionContract.js';
 import APSProcessAPI from './ProcessAPI.js';
 import F from './ProcessFileContract.js';
 import { ProcessFilePreview, ProcessFileReceipt } from './ProcessFilePreview.jsx';
-import { Button, CommandAction, ErrorBox, Icon, Issues, Modal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Icon, Issues, Modal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import M from './ResourceMaterialContract.js';
 import { failure, ref48 } from './shared/contract/kit.js';
@@ -10,7 +10,6 @@ import React from './shared/runtime/react.js';
 import { useAsyncAction } from './shared/session/async-action.js';
 import S from './shared/session/command-session.js';
 import { useIssueSheet, useOneStepExport, usePublishedPreview } from './shared/session/preview-session.js';
-import { useSnapshotTicket } from './shared/session/query.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { ImportFilePicker, ImportFormatToggle, ImportTemplateRow } from './shared/ui/ImportDialogShell.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
@@ -37,9 +36,8 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
   // 导出不经预检会话：一次点击走 useOneStepExport。
   const preview = usePublishedPreview({
     intent: command,
-    guardOwner: guardId,
     getSubject: () => request,
-    tokenOf: (value) => value.data.write_context.write_token,
+    previewRefOf: (value) => value.data.preview_ref,
     withdrawOnAnyFailure: importing,
   });
   const exporter = useOneStepExport();
@@ -48,15 +46,12 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       if (preview.withdraw((value) => value.data.preview_ref === previewRef)) setGroups([]);
     },
   });
-  const ticket = useSnapshotTicket(request.snapshot_ref, (signal) =>
-    APSProcessAPI.refreshPartSnapshot(request, signal),
-  );
   const result = preview.value,
     data = result && result.data,
     busy = preview.loading;
   const locked = command.busy || template.busy || exporter.busy;
   const controlsDisabled = locked || command.phase === 'done' || busy;
-  const editLocked = controlsDisabled || Boolean(command.unconfirmed);
+  const editLocked = controlsDisabled;
 
   // 用户更换合规新文件或换导出范围时放弃上一份预检，连同它确认被拒的反馈（含过期类）一起结束；未决命令的原键与冻结参数 clearRejection 不动。
   function invalidate() {
@@ -73,14 +68,9 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     formats: ['xlsx', 'csv'],
     command,
     preview,
-    expiresAt: data ? data.expires_at : null,
     dirty: importing && Boolean(selectedFile),
     guardId,
-    guardMessage: label + '导入文件尚未保存或提交结果待核对。',
-    unconfirmedMessage:
-      '上次' +
-      label +
-      '导入操作尚未收到结果，导入可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。',
+    guardMessage: `${label}导入文件尚未保存。`,
     extraErrors: [error, template.error, exporter.error, sheet.error],
     onCommitted,
     onClose,
@@ -90,7 +80,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       template.cancel();
     },
   });
-  const { templateFormat, setTemplateFormat, expired, checkExpired, replayExpired, done, guardOwner } = flow;
+  const { templateFormat, setTemplateFormat, done, guardOwner } = flow;
   const saved = done ? command.result.data : null;
 
   async function runPreflight(targetJob, signal) {
@@ -104,7 +94,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       if (!ref48(request.target_ref)) throw failure('当前零件已无法核对，请返回列表重新选择。');
       body.append('target_ref', request.target_ref);
     }
-    return APSProcessAPI.filePreview(kind, mode, body, signal);
+    return APSProcessAPI.filePreview(kind, body, signal);
   }
 
   function close(detail) {
@@ -140,27 +130,16 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
   }
   function exportFile() {
     if (controlsDisabled) return;
-    // 点击时冻结范围与格式：在途改选不影响这一次导出。
+    // 点击时冻结范围与格式：单步 POST 导出，在途改选不影响这一次导出。
     const job = { selection, format: templateFormat };
     setError(null);
     return exporter.start({
-      ticket,
-      attempt: async (snap, signal) => {
-        const approved = await APSProcessAPI.filePreview(
-          kind,
-          mode,
-          F.exportBody({ ...request, snapshot_ref: snap }, job.selection, job.format),
-          signal,
-        );
-        const file = await APSProcessAPI.fileDownload(kind, false, { export_ref: approved.data.export_ref }, signal);
-        return { download: file, count: approved.data.row_count };
-      },
+      attempt: (signal) => APSProcessAPI.fileExport(kind, F.exportBody(request, job.selection, job.format), signal),
       save: (file) => M.saveDownload(file, job.format),
       onDone: onClose,
     });
   }
   let reason = importing ? A.blocked(result) : '';
-  if (!reason && expired) reason = '预检已过期，请重新预检。';
   let confirmInput = null;
   if (data && importing && !reason) {
     try {
@@ -169,26 +148,19 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       reason = errorText(problem);
     }
   }
-  function replayImport() {
-    if (!importing || controlsDisabled || !command.unconfirmed) return;
-    setError(null);
-    template.clear();
-    preview.clearError();
-    return command.replay();
-  }
   function confirm() {
-    if (!importing || controlsDisabled || command.unconfirmed) return;
-    if (!data || reason || checkExpired()) return;
+    if (!importing || controlsDisabled) return;
+    if (!data || reason) return;
     setError(null);
     template.clear();
     preview.clearError();
-    command.submit('process_' + kind + '_import', 'confirm', data.preview_ref, data.write_context, confirmInput);
+    command.submit('process_' + kind + '_import', 'confirm', data.preview_ref, confirmInput);
   }
   function downloadTemplate() {
     if (controlsDisabled) return;
     setError(null);
     return template.run(async (signal, isCurrent) => {
-      const response = await APSProcessAPI.fileDownload(kind, true, { format: templateFormat }, signal);
+      const response = await APSProcessAPI.fileTemplate(kind, templateFormat, signal);
       if (!isCurrent()) return;
       return WorkbenchTerms.download_started(M.saveDownload(response, templateFormat));
     });
@@ -219,26 +191,17 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                 {result || preview.error || sheet.error || command.phase === 'rejected' ? '重新预检' : '开始预检'}
               </Button>
             )}
-            {importing && !done && !replayExpired && (
-              <CommandAction
-                pending={command.unconfirmed}
+            {importing && !done && data && (
+              <Button
                 busy={command.busy}
-                locked={controlsDisabled}
-                onReplay={replayImport}
+                transfer="import"
+                className="btn primary"
+                disabled={controlsDisabled}
+                reason={reason}
+                onClick={confirm}
               >
-                {data && (
-                  <Button
-                    busy={command.busy}
-                    transfer="import"
-                    className="btn primary"
-                    disabled={controlsDisabled}
-                    reason={reason}
-                    onClick={confirm}
-                  >
-                    确认导入
-                  </Button>
-                )}
-              </CommandAction>
+                确认导入
+              </Button>
             )}
             {!importing && (
               <Button
@@ -313,7 +276,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
             <ErrorBox error={exporter.error} />
             <ErrorBox error={sheet.error} />
           </div>
-          <Issues issues={(result && result.warnings) || []} />
+          <Issues issues={(data && data.notices) || []} />
           {data && !done && (
             <>
               <p className="iohint">{data.instructions}</p>
@@ -322,7 +285,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                 data={data}
                 groups={groups}
                 onGroups={setGroups}
-                disabled={editLocked || expired}
+                disabled={editLocked}
               />
               <p>本批整体确认；任何一行不能提交，本批全部不修改。</p>
             </>
@@ -340,7 +303,6 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                 transfer="export"
                 busy={sheet.busy}
                 disabled={controlsDisabled}
-                reason={expired ? '预检已过期，请重新预检。' : ''}
                 onClick={() => sheet.download(F.issuesPath(kind), data.preview_ref)}
               >
                 下载问题清单

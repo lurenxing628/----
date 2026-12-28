@@ -7,7 +7,7 @@ import PlanDetailsUI, { Conflicts, ProjectionTables, TaskDetail } from './PlanDe
 import PlanExportUI from './PlanExportUI.jsx';
 import PlanGantt, { PlanGanttSource } from './PlanGantt.jsx';
 import M from './PlanGanttModel.js';
-import { Button, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, ErrorBox } from './ResourceControls.jsx';
 import SegmentLaneModel from './SegmentLaneModel.js';
 import { failure } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
@@ -167,6 +167,13 @@ function WorkspaceSession({
   });
   const result = read.result,
     data = result && result.data;
+  const readSeqRef = React.useRef(0);
+  const countedResultRef = React.useRef(null);
+  if (result && result !== countedResultRef.current) {
+    countedResultRef.current = result;
+    readSeqRef.current += 1;
+  }
+  const readSeq = result ? readSeqRef.current : 0;
   const displayResult = read.shown,
     displayData = displayResult && displayResult.data;
   const taskFacts = React.useMemo(() => (displayData ? M.prepareTasks(displayData) : null), [displayData]);
@@ -192,37 +199,97 @@ function WorkspaceSession({
   );
   // 三份按需子读取都依附这次读取的结果身份（useResultSlice），各自只表达触发条件和产出：原安排对照要有人要（request、
   // 打开详情、恢复等对照的焦点）才读；工序衔接图读到后建索引；班表时段一次给出班表与负荷。
-  const snapshotScope = () => ({ ...scope, snapshot_ref: result.meta.snapshot_ref });
   const baselineSlice = useResultSlice(read, {
     when: (requested) =>
       data.projections.baseline.state === 'available' &&
       data.projections.baseline.items_complete === false &&
       data.projections.baseline.item_count > 0 &&
       (requested || (chosen && detailsOpen) || focusNeedsBaseline),
-    load: (signal) =>
-      APSPlanAPI.baseline(data.plan.plan_ref, snapshotScope(), signal).then((response) => response.data.items),
+    load: (signal) => APSPlanAPI.baseline(data.plan.plan_ref, scope, signal).then((response) => response.data.items),
   });
   const graphSlice = useResultSlice(read, {
     when: () =>
-      data.gantt_graph.state === 'available' &&
       data.gantt_graph.nodes_complete === false &&
       (view === 'gantt' || (detailsOpen && chosen && !chosen.before) || relatedTarget),
     load: (signal) =>
-      APSPlanAPI.ganttGraph(data.plan.plan_ref, snapshotScope(), signal).then((response) =>
+      APSPlanAPI.ganttGraph(data.plan.plan_ref, scope, signal).then((response) =>
         GanttGraph.create(response.data.gantt_graph),
       ),
   });
-  const capacitySlice = useResultSlice(read, {
+  const rawCapacitySlice = useResultSlice(read, {
     when: () =>
       data.projections.calendar.state !== 'unavailable' &&
       data.projections.calendar.windows_complete === false &&
       view !== 'gantt' &&
       projectionTab === 'calendar',
-    load: (signal) =>
-      APSPlanAPI.capacity(data.plan.plan_ref, snapshotScope(), signal).then((response) => response.data),
+    load: (signal) => APSPlanAPI.capacity(data.plan.plan_ref, scope, signal),
   });
+  const displayStamp = displayResult?.meta.source_stamp;
+  const capacityResponse = rawCapacitySlice.value;
+  const capacityStamp = capacityResponse?.meta.source_stamp;
+  const capacityMatched = Boolean(capacityResponse && displayStamp && capacityStamp === displayStamp);
+  const capacityData = capacityMatched ? capacityResponse.data : null;
+  const capacityStale = Boolean(
+    result &&
+      capacityResponse &&
+      capacityStamp !== result.meta.source_stamp &&
+      view !== 'gantt' &&
+      projectionTab === 'calendar',
+  );
+  const capacitySlice = React.useMemo(
+    () => ({
+      ...rawCapacitySlice,
+      value: capacityData,
+      loading: rawCapacitySlice.loading || (capacityResponse !== null && !capacityMatched),
+    }),
+    [
+      rawCapacitySlice.loading,
+      rawCapacitySlice.error,
+      rawCapacitySlice.request,
+      capacityData,
+      capacityResponse,
+      capacityMatched,
+    ],
+  );
+  const syncCapacityRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!capacityStale || syncCapacityRef.current === capacityResponse) return;
+    syncCapacityRef.current = capacityResponse;
+    if (chosen && !initialFocus.current) {
+      initialFocus.current = {
+        ref: chosen.task.task_ref,
+        side: chosen.before ? 'before' : 'current',
+        ...(chosen.segIndex !== null ? { segIndex: chosen.segIndex } : {}),
+      };
+    }
+    const fetchedCapacity = capacityResponse;
+    const fetchedStamp = fetchedCapacity.meta.source_stamp;
+    read
+      .reloadAndWait(async (signal) => {
+        const fresh = await APSPlanAPI.workspace(planRef, scope, signal);
+        const calendar = fresh.data.projections.calendar;
+        if (calendar.state === 'unavailable' || calendar.windows_complete !== false) return fresh;
+        if (fresh.meta.source_stamp === fetchedStamp) {
+          return {
+            ...fresh,
+            data: {
+              ...fresh.data,
+              projections: {
+                ...fresh.data.projections,
+                calendar: fetchedCapacity.data.calendar,
+                occupancy: fetchedCapacity.data.occupancy,
+              },
+            },
+          };
+        }
+        throw failure('计划与班表资料在读取期间再次发生变化，请点「刷新重试」。', {
+          code: 'snapshot_stale',
+        });
+      })
+      .catch(() => {});
+  }, [capacityStale, capacityResponse, planRef, scope]);
   const effectiveData = React.useMemo(() => {
-    if (!displayData || (baselineSlice.value === null && graphSlice.value === null && capacitySlice.value === null))
+    if (!displayData || (baselineSlice.value === null && graphSlice.value === null && capacityData === null))
       return displayData;
     return {
       ...displayData,
@@ -232,12 +299,10 @@ function WorkspaceSession({
         ...(baselineSlice.value !== null
           ? { baseline: { ...displayData.projections.baseline, items: baselineSlice.value, items_complete: true } }
           : {}),
-        ...(capacitySlice.value !== null
-          ? { calendar: capacitySlice.value.calendar, occupancy: capacitySlice.value.occupancy }
-          : {}),
+        ...(capacityData !== null ? { calendar: capacityData.calendar, occupancy: capacityData.occupancy } : {}),
       },
     };
-  }, [displayResult, baselineSlice.value, graphSlice.value, capacitySlice.value]);
+  }, [displayResult, baselineSlice.value, graphSlice.value, capacityData]);
   const baselineFacts = React.useMemo(
     () => (displayData ? M.prepareBaseline(displayData, taskFacts, baselineSlice.value) : null),
     [displayData, taskFacts, baselineSlice.value],
@@ -246,10 +311,10 @@ function WorkspaceSession({
     () =>
       !displayData
         ? null
-        : capacitySlice.value !== null
-          ? M.prepareOccupancy(displayData, capacitySlice.value.occupancy)
+        : capacityData !== null
+          ? M.prepareOccupancy(displayData, capacityData.occupancy)
           : baseOccupancy,
-    [displayData, baseOccupancy, capacitySlice.value],
+    [displayData, baseOccupancy, capacityData],
   );
   const effectiveGraph = graphSlice.value || baseGraph;
   const effectivePrepared = React.useMemo(
@@ -320,7 +385,7 @@ function WorkspaceSession({
   // 本会话尚未落定任何成功主读时，先把已准入的入口意图（含主动换版/跟随最新正式计划与当前子签、分组轴）只写进当前历史条目，
   // 避免读取在途、取消或失败时切子签/离开重入退回上一会话旧版；侧栏记忆等主读落定后才发布。已落定后再换范围或刷新在途/取消/失败时
   // 暂停写入，保留本会话上一次读通的有效范围与工序焦点。
-  const settled = Boolean(data && !read.loading && !read.error && !paused);
+  const settled = Boolean(data && !read.loading && !read.error && !paused && !capacityStale);
   const hasSettledRef = React.useRef(false);
   if (settled) hasSettledRef.current = true;
   const entrySnapshot = { ...initialContext, projection_tab: projectionTab, gantt_mode: ganttMode };
@@ -374,7 +439,7 @@ function WorkspaceSession({
   }
   // 分析表上按结果身份做的动作（风险批次定位、负荷与班表行跳转）只在当前结果读通时开放；重读期间表格照常展示上一份结果（shown）。
   // result 非空即当前读取已读通（读取在途时 result 为空，读通时 read.shown 就是它，见 query.js）。
-  const live = result !== null;
+  const live = result !== null && !capacityStale;
   // 用户改选或清空选中：替换掉还没恢复的入口焦点，也就放弃了入口的跨页定位。
   function selectTask(task, before = false, locate = false, segIndex = null, openDetails = false) {
     initialFocus.current = null;
@@ -574,7 +639,7 @@ function WorkspaceSession({
     changeScope(next, null);
   }
   const risks = data && data.projections.delivery_risks.items;
-  const ready = !!data;
+  const ready = !!data && !capacityStale;
   const scopeWindow = data ? M.scopeWindow(data) : null;
   const scopeCaption = scopeWindow ? scopeWindow.caption : '';
   const provenanceRange =
@@ -650,7 +715,7 @@ function WorkspaceSession({
               </Button>
               {trial({ planRef, scope, query, disabled: !ready || read.loading })}
               <PlanExportUI
-                key={result ? result.meta.snapshot_ref : 'unavailable'}
+                key={result ? String(readSeq) : 'unavailable'}
                 result={result}
                 taskFacts={taskFacts}
                 query={query}
@@ -743,13 +808,12 @@ function WorkspaceSession({
                   计划编号: data.plan.plan_ref,
                   来源编号: data.provenance.source_ref,
                   排产记录编号: data.provenance.run_ref,
-                  数据版本编号: result.meta.snapshot_ref,
                 }}
               />
             </div>
           )}
         </details>
-        {(locateError || read.error || restoringFocus || (result && result.warnings.length > 0) || !data || paused) && (
+        {(locateError || read.error || restoringFocus || !data || paused) && (
           <div className="wb-surface-body plan-read-state">
             <ErrorBox error={locateError} />
             <ErrorBox error={read.error} />
@@ -757,7 +821,6 @@ function WorkspaceSession({
             {restoringFocus && baselineSlice.loading && !baselineSlice.error && (
               <p className="plan-muted">正在加载原安排对照…</p>
             )}
-            {result && <Issues issues={result.warnings} />}
             {!data && !read.error && (
               <WorkbenchControls.EmptyState
                 kind={read.loading ? 'loading' : 'empty'}

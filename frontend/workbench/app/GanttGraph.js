@@ -6,16 +6,13 @@ function create(graph) {
     operations = new Map(),
     batchFacts = new Map(),
     missingPredecessors = new Map();
-  for (const [order, node] of graph.nodes.entries()) {
+  for (const node of graph.nodes) {
     nodes.set(node.task_ref, node);
     operations.set(node.operation_ref, node);
     if (!batchFacts.has(node.batch_id)) {
       const facts = {
         nodes: [],
-        pieces: new Map(),
         edges: [],
-        commonEdges: [],
-        pieceEdges: new Map(),
         previous: new Map(),
         route: null,
       };
@@ -24,10 +21,7 @@ function create(graph) {
     const facts = batchFacts.get(node.batch_id);
     facts.nodes.push(node);
     facts.previous.set(node.task_ref, []);
-    if (!facts.pieces.has(node.piece_id)) facts.pieces.set(node.piece_id, []);
-    facts.pieces.get(node.piece_id).push({ node, order });
   }
-  let order = 0;
   for (const to of graph.nodes) {
     const facts = batchFacts.get(to.batch_id);
     let missing = 0;
@@ -38,15 +32,7 @@ function create(graph) {
         continue;
       }
       facts.previous.get(to.task_ref).push(from);
-      const edge = { from_task_ref: from.task_ref, to_task_ref: to.task_ref, edge_type: 'process' };
-      const record = { edge, order: order++ };
-      facts.edges.push(record);
-      if (from.piece_id === null && to.piece_id === null) facts.commonEdges.push(record);
-      else {
-        const piece = from.piece_id === null ? to.piece_id : from.piece_id;
-        if (!facts.pieceEdges.has(piece)) facts.pieceEdges.set(piece, []);
-        facts.pieceEdges.get(piece).push(record);
-      }
+      facts.edges.push({ from_task_ref: from.task_ref, to_task_ref: to.task_ref, edge_type: 'process' });
     }
     missingPredecessors.set(to.task_ref, missing);
   }
@@ -71,7 +57,7 @@ function edgeIndex(edges) {
 }
 function selection(index, { enabled = false, targetRef = null } = {}) {
   const { graph, critical } = index,
-    ready = graph.state === 'available' && graph.nodes_complete !== false,
+    ready = graph.nodes_complete !== false,
     target = ready ? index.nodes.get(targetRef) || null : null;
   if (ready && enabled)
     return {
@@ -83,26 +69,14 @@ function selection(index, { enabled = false, targetRef = null } = {}) {
     };
   if (!target) return { mode: 'idle', target, critical, highlighted: null, adjacency: index.empty };
   let selected = index.selected;
-  if (!selected || selected.batch !== target.batch_id || selected.piece !== target.piece_id) {
+  if (!selected || selected.batch !== target.batch_id) {
     const facts = index.batchFacts.get(target.batch_id),
       related = new Set();
-    // A piece shares its common operations, but those operations must not lead into sibling pieces.
-    const members =
-      target.piece_id === null
-        ? facts.nodes
-        : [...(facts.pieces.get(null) || []), ...facts.pieces.get(target.piece_id)]
-            .sort((a, b) => a.order - b.order)
-            .map((item) => item.node);
-    members.forEach((node) => related.add(node.task_ref));
-    const selectedEdges =
-      target.piece_id === null
-        ? facts.edges
-        : [...facts.commonEdges, ...(facts.pieceEdges.get(target.piece_id) || [])].sort((a, b) => a.order - b.order);
+    facts.nodes.forEach((node) => related.add(node.task_ref));
     selected = {
       batch: target.batch_id,
-      piece: target.piece_id,
       related,
-      adjacency: edgeIndex(selectedEdges.map(({ edge }) => ({ ...edge, kind: 'related' }))),
+      adjacency: edgeIndex(facts.edges.map((edge) => ({ ...edge, kind: 'related' }))),
     };
     index.selected = selected;
   }
@@ -118,7 +92,7 @@ function route(index, targetRef) {
   if (facts.route) return { target, ...facts.route };
   const { nodes, previous } = facts,
     next = new Map(nodes.map((node) => [node.task_ref, []])),
-    groups = new Map();
+    ordered = [];
   for (const node of nodes) for (const parent of previous.get(node.task_ref)) next.get(parent.task_ref).push(node);
   const pending = new Map(nodes.map((node) => [node.task_ref, previous.get(node.task_ref).length]));
   const compare = (a, b) => a.sequence - b.sequence;
@@ -126,8 +100,7 @@ function route(index, targetRef) {
   while (layer.length) {
     const following = [];
     for (const node of layer.sort(compare)) {
-      if (!groups.has(node.piece_id)) groups.set(node.piece_id, []);
-      groups.get(node.piece_id).push(node);
+      ordered.push(node);
       for (const child of next.get(node.task_ref)) {
         const count = pending.get(child.task_ref) - 1;
         pending.set(child.task_ref, count);
@@ -139,9 +112,7 @@ function route(index, targetRef) {
   facts.route = {
     count: nodes.length,
     previous,
-    groups: Array.from(groups, ([pieceId, items]) => ({ pieceId, nodes: items })).sort((a, b) =>
-      a.pieceId === null ? -1 : b.pieceId === null ? 1 : a.pieceId.localeCompare(b.pieceId, 'zh-CN', { numeric: true }),
-    ),
+    nodes: ordered,
   };
   return { target, ...facts.route };
 }
@@ -157,11 +128,10 @@ function anchorPoint(row, start, end, markTop, markHeight) {
     bottom: row.top + row.height,
   };
 }
-// 每道工序的连线端点：in 是真实最早开工段（入边落点），out 是真实最晚完工段（出边起点），split 标出这道工序是否按实占段登记了 segments，
-// boxes 是本画布已绘的全部条。计划与候选的条由 SegmentLaneModel.bars 定型：分段条带自己的段序号，批次视图的整道条带它代表的段序号
-// segIndexes（落在日期窗内、且在资源焦点上的段，可能一段也没有），首末段显示在甘特上时才是 entry / exit；这里直接按条上的段序号登记，
-// 不再从全部实占段推。没有展开段的整道条（如超报工上限回退）segIndexes 为 null，保持 split 为 false，使资源边仍回退到整道 out / in 不断链。
-// 端点段没绘在当前画布（日期窗、单资源筛选或其他维度）时对应端为空，这道工序的入边或出边省略，不改连到剩下的其他段。
+// 每道工序的连线端点：in 是真实最早开工段（入边落点），out 是真实最晚完工段（出边起点），segments 按实占段序号登记已绘条，
+// boxes 是本画布已绘的全部条。计划与候选的条由 SegmentLaneModel.bars 定型：分段条带自己的段序号，批次视图的整道条带各段真实区间
+// segmentSpans（落在日期窗内、且在资源焦点上的段，可能一段也没有），首末段显示在甘特上时才是 entry / exit；这里直接按条上的段区间登记，
+// 批次视图的段锚点以整道条为 backingBoxes，不再从全部实占段推。端点段没绘在当前画布（日期窗、单资源筛选或其他维度）时对应端为空，这道工序的入边或出边省略，不改连到剩下的其他段。
 // 条的纵向几何与绘制同一份（GanttPresentation.barBody）；零工时点取菱形上下沿。candidate 只决定工序身份读安排行编号（row_ref）还是计划任务编号（task_ref）。
 function locations(model, { candidate = false } = {}) {
   const result = new Map();
@@ -173,16 +143,19 @@ function locations(model, { candidate = false } = {}) {
       const ref = item.task[candidate ? 'row_ref' : 'task_ref'],
         box = anchorPoint(row, item.start, item.end, markTop, markHeight);
       let point = result.get(ref);
-      if (!point) result.set(ref, (point = { in: null, out: null, split: false, segments: new Map(), boxes: [] }));
+      if (!point) result.set(ref, (point = { in: null, out: null, segments: new Map(), boxes: [] }));
       point.boxes.push(box);
       if (item.entry) point.in = box;
       if (item.exit) point.out = box;
       if (Number.isInteger(item.segIndex)) {
-        point.split = true;
         point.segments.set(item.segIndex, box);
-      } else if (item.segIndexes) {
-        point.split = true;
-        for (const segIndex of item.segIndexes) point.segments.set(segIndex, box);
+      } else if (item.segmentSpans) {
+        for (const [segIndex, span] of item.segmentSpans) {
+          point.segments.set(segIndex, {
+            ...anchorPoint(row, span.start, span.end, markTop, markHeight),
+            backingBoxes: [box],
+          });
+        }
       }
     }
   }
@@ -231,9 +204,8 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
     else high = mid;
   }
   // 一道工序有任一已绘条在视口内就算可见，按工序去重计数；连线只画两端真实端点条都在视口内的边。
-  // 实际甘特的 critical 边读冻结端点（criticalIn / criticalOut / criticalSplit / criticalSegments），related 边读实时首尾 in / out；
-  // 计划/候选甘特带段序号的边在未拆段整道回退（!point.split）时仅 batch 视图回退整道条，
-  // machine / operator 泳道模式返回 null 省略未展开段边，不把其他资源段错画到整道包络条上。
+  // 实际甘特不带段号的 critical 边读冻结端点（criticalIn / criticalOut），related 边读实时首尾（in / out）；
+  // 带段序号的边一律从 point.segments 按段序号取对应锚点，找不到时省略，不回退到整道包络条。
   const isSpanVisible = actualBars
     ? (start, end) => {
         const { paintLeft, paintWidth } = SegmentLaneModel.barHitBox(
@@ -262,28 +234,18 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
       }
     }
   }
-  const edgeOut = (point, edge) => {
-    const useCritical = edge.kind === 'critical' && 'criticalOut' in point;
-    const split = useCritical ? point.criticalSplit : point.split;
-    const segments = useCritical ? point.criticalSegments : point.segments;
-    const whole = useCritical ? point.criticalOut : point.out;
-    if (Number.isInteger(edge.from_segment)) {
-      if (split) return segments.get(edge.from_segment);
-      return !useCritical && model.mode === 'batch' ? whole : null;
-    }
-    return whole;
-  };
-  const edgeIn = (point, edge) => {
-    const useCritical = edge.kind === 'critical' && 'criticalIn' in point;
-    const split = useCritical ? point.criticalSplit : point.split;
-    const segments = useCritical ? point.criticalSegments : point.segments;
-    const whole = useCritical ? point.criticalIn : point.in;
-    if (Number.isInteger(edge.to_segment)) {
-      if (split) return segments.get(edge.to_segment);
-      return !useCritical && model.mode === 'batch' ? whole : null;
-    }
-    return whole;
-  };
+  const edgeOut = (point, edge) =>
+    Number.isInteger(edge.from_segment)
+      ? point.segments.get(edge.from_segment)
+      : edge.kind === 'critical' && 'criticalOut' in point
+        ? point.criticalOut
+        : point.out;
+  const edgeIn = (point, edge) =>
+    Number.isInteger(edge.to_segment)
+      ? point.segments.get(edge.to_segment)
+      : edge.kind === 'critical' && 'criticalIn' in point
+        ? point.criticalIn
+        : point.in;
   const boxVisible = (box) =>
     box &&
     (visibleBoxes.has(box) ||

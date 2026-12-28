@@ -58,17 +58,30 @@ function Record({ record, disabled, onLocate }) {
   );
 }
 
-// input 是父报表正在显示的那次结果（父查询的 shown）的范围、专题与快照票：父报表重读期间票不变就不重读；
-// 父报表读回新票后按新票重读，同一道工序的上一次结果（keep）照常显示到新结果读回。
+// input 是父报表正在显示的那次结果（父查询的 shown）的范围、专题、截至时间与版本戳：父报表重读期间条件不变就不重读；
+// 父报表读回新版本戳或新截至时间后按新输入重读，同一道工序的上一次结果（keep）照常显示到新结果读回。
 // busy 是父报表的在途状态：父报表或本详情读取进行中、还没有当前结果时，详情翻页、定位与跳转一律锁住。
 // view 是记进页面状态的详情分页：用户翻页、改条数同步解开本条目的侧栏锁；记录变少时就地收回页码只改页面状态，不算用户操作。
-export default function ReportDetail({ operationRef, input, busy, onClose, onOpenOperation, view, onView }) {
+export default function ReportDetail({
+  operationRef,
+  input,
+  busy,
+  onClose,
+  onOutOfScope,
+  onOpenOperation,
+  view,
+  onView,
+}) {
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const request = useQuery(
     (signal) => ReportAPI.detail(operationRef, input, signal),
     [operationRef, JSON.stringify(input)],
     { keep: operationRef },
   );
+  React.useEffect(() => {
+    if (busy || request.loading || !request.error || request.error.code !== 'entity_not_found') return;
+    if (onOutOfScope) onOutOfScope(request.error.message);
+  }, [busy, request.loading, request.error, onOutOfScope]);
   const detail = request.shown && request.shown.data.detail;
   const { page, size } = view;
   const row = detail && detail.operation,

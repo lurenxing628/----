@@ -2,7 +2,7 @@ import P from './ProcessContract.js';
 import ProcessFileButtons from './ProcessControls.jsx';
 import ProcessGroupEditor from './ProcessGroupEditor.jsx';
 import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Issues, useRevealSignal } from './ResourceControls.jsx';
+import { Button, FieldCell, Issues, useRevealSignal } from './ResourceControls.jsx';
 import C from './resource-contract.js';
 import { failure, parseDecimalText, reconcileNotice, sameNumText, sameRefSet } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
@@ -180,12 +180,9 @@ function input(entity, draft) {
     })),
   };
 }
-// 工时直写消费详情的写票；归属未齐时详情没有写入上下文。
-const hoursToken = (read) => read.data.write_context && read.data.write_context.write_token;
 function ProcessHoursEditor({
-  basis,
+  partSnapshot,
   command,
-  guardOwner,
   active: isActive = true,
   disabled,
   subjectRetired,
@@ -199,9 +196,8 @@ function ProcessHoursEditor({
   const sectionRef = React.useRef(null),
     locate = useRevealSignal();
   const model = E.useDraft({
-    basis,
+    partSnapshot,
     command,
-    token: hoursToken,
     stage: 'hours',
     build,
     reconcile,
@@ -215,13 +211,12 @@ function ProcessHoursEditor({
     draft = model.draft,
     paging = E.usePage(entity.operations),
     [groupsOpen, setGroupsOpen] = React.useState(false);
-  // 工时直写只消费详情写票，没有预检；这里只受守卫地重读详情，读到的资料交给宿主发布，本页不另存。
-  const reread = useGuardedRun({ intent: command, guardOwner, getSubject: () => entity.ref });
+  // 工时直写没有预检；这里只受守卫地重读详情，读到的资料交给宿主发布，本页不另存。
+  const reread = useGuardedRun({ intent: command, getSubject: () => entity.ref });
   const groups = React.useMemo(() => P.groupIndex(entity.external_groups), [entity.external_groups]);
   const blocked = disabled || command.busy || command.refreshing || command.phase === 'done';
   const stageReason = E.reason(model, 'hours');
-  const editBlocked =
-    blocked || retired || Boolean(command.unconfirmed) || entity.workflow.source.state !== 'confirmed';
+  const editBlocked = blocked || retired || entity.workflow.source.state !== 'confirmed';
   const changedTypes = React.useMemo(() => {
     if (!model.review) return [];
     const originalTypes = new Map(entity.operations.map((row) => [row.ref, row]));
@@ -272,10 +267,10 @@ function ProcessHoursEditor({
     model.edit((current) => ({ ...current, groups: { ...current.groups, [ref]: total } }));
   }
   async function save() {
-    if (command.unconfirmed || blocked || retired || stageReason) return;
+    if (blocked || retired || stageReason) return;
     try {
       const body = input(entity, draft);
-      await model.submit(entity.write_context, body);
+      await model.submit({ ...body, expected_part_revision: entity.revision });
     } catch (error) {
       model.setError(error);
     }
@@ -351,11 +346,7 @@ function ProcessHoursEditor({
         <E.Search paging={paging} disabled={blocked} />
         <span>共 {active.length} 道有效工序</span>
         <span className="tb-spacer" />
-        <ProcessFileButtons
-          disabled={blocked || retired || Boolean(command.unconfirmed)}
-          hoursOnly
-          onAction={onFileAction}
-        />
+        <ProcessFileButtons disabled={blocked || retired} hoursOnly onAction={onFileAction} />
       </div>
       <section className="process-hours-section" aria-label="自制工时">
         <h3>自制工时</h3>
@@ -433,7 +424,7 @@ function ProcessHoursEditor({
           <span className="tb-spacer" />
           <Button
             icon="square-pen"
-            disabled={blocked || retired || Boolean(command.unconfirmed) || entity.workflow.route.state !== 'confirmed'}
+            disabled={blocked || retired || entity.workflow.route.state !== 'confirmed'}
             onClick={() => setGroupsOpen(true)}
           >
             管理合并外协组
@@ -547,32 +538,21 @@ function ProcessHoursEditor({
       />
       <div className="pd-foot sticky">
         <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>
-        <CommandAction
-          pending={isActive && !groupsOpen && command.unconfirmed}
-          busy={command.busy}
-          locked={blocked}
-          onReplay={() => {
-            model.setError(null);
-            command.replay();
-          }}
+        <Button
+          busy={editorActive && command.busy}
+          className="btn primary"
+          icon="save"
+          disabled={blocked || retired}
+          reason={stageReason}
+          onClick={save}
         >
-          <Button
-            busy={editorActive && command.busy}
-            className="btn primary"
-            icon="save"
-            disabled={blocked || retired}
-            reason={stageReason}
-            onClick={save}
-          >
-            保存工时
-          </Button>
-        </CommandAction>
+          保存工时
+        </Button>
       </div>
       {groupsOpen && (
         <ProcessGroupEditor
-          basis={basis}
+          partSnapshot={partSnapshot}
           command={command}
-          guardOwner={guardOwner}
           disabled={blocked}
           subjectRetired={subjectRetired}
           onDirty={onDirty}

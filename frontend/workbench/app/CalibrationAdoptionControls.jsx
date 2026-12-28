@@ -1,5 +1,5 @@
 import { amount, text, unitHours } from './CalibrationControls.jsx';
-import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import RunAdoptionAPI from './RunAdoptionAPI.js';
 import React from './shared/runtime/react.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
@@ -91,9 +91,9 @@ function Samples({ preview, detail }) {
           ))}
         </tbody>
       </table>
-      {(detail || excludedTotal > 0) && (
+      {excludedTotal > 0 && (
         <details className="cad-records">
-          <summary>排除与未关联的记录（{excludedTotal} 条）</summary>
+          <summary>已排除的记录（{excludedTotal} 条）</summary>
           {exclusionReasons.length > 0 && (
             <ul>
               {exclusionReasons.map((item, index) => (
@@ -105,8 +105,7 @@ function Samples({ preview, detail }) {
           )}
           {excludedPageRows.map((row) => (
             <div key={row.sample_ref}>
-              {row.batch_code} · {row.template_operation_ref === null ? '未关联' : '已排除'}：
-              {row.exclusion_reasons.map((item) => item.message).join('；')}
+              {row.batch_code} · 已排除：{row.exclusion_reasons.map((item) => item.message).join('；')}
             </div>
           ))}
           {excludedTotal > excludedPageRows.length && (
@@ -172,9 +171,9 @@ function Dialog({ session: s, detail, loading, stale }) {
   const row = detail && detail.suggestion;
   const isLoading = Boolean(loading);
   const inactive = Boolean(s.inactive);
-  // 预检、确认与填写只看会话给出的同一份资格（openReason）；未确收时确认按钮改走同键重放，不受它限制。
+  // 预检、确认与填写只看会话给出的同一份资格（openReason）。
   const blocked = Boolean(s.openReason);
-  const editLocked = s.busy || Boolean(s.unconfirmed) || blocked;
+  const editLocked = s.busy || blocked;
   const bodyRef = React.useRef(null);
   const feedbackRef = React.useRef(null);
   useFormErrorReveal({ error: s.error, scopeRef: bodyRef, feedbackRef });
@@ -198,17 +197,15 @@ function Dialog({ session: s, detail, loading, stale }) {
               <Button icon="search" disabled={s.busy || blocked} onClick={s.inspect}>
                 检查是否可采用
               </Button>
-              <CommandAction pending={s.unconfirmed} busy={s.submitting} locked={s.busy} onReplay={s.replay}>
-                <Button
-                  icon="check"
-                  className="btn primary"
-                  busy={s.submitting}
-                  disabled={s.busy || blocked || !preview || !preview.validation.can_adopt}
-                  onClick={s.submit}
-                >
-                  确认采用
-                </Button>
-              </CommandAction>
+              <Button
+                icon="check"
+                className="btn primary"
+                busy={s.submitting}
+                disabled={s.busy || blocked || !preview || !preview.validation.can_adopt}
+                onClick={s.submit}
+              >
+                确认采用
+              </Button>
             </>
           )}
         </>
@@ -270,10 +267,7 @@ function Dialog({ session: s, detail, loading, stale }) {
                   </p>
                 )}
                 <Samples preview={preview} detail={detail} />
-                <p className="ca-muted">
-                  预检时间：{time(preview.generated_at)}
-                  {preview.write_context.expires_at && ' · 有效至 ' + time(preview.write_context.expires_at)}
-                </p>
+                <p className="ca-muted">预检时间：{time(preview.generated_at)}</p>
               </>
             )}
           </>

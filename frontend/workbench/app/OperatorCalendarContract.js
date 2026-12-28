@@ -1,7 +1,7 @@
 import { workPart, periodsText } from './CalendarContract.js';
 import { failure, dateRange } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 // 个人日历只描述"这个人这天哪几个时段上班"，工时由后端按工作时段算。
 const effText = (value) => String(Number((value * 100).toPrecision(15)));
 

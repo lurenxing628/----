@@ -76,23 +76,6 @@ const Button = React.forwardRef(function Button(
     </span>
   );
 });
-function CommandAction({ pending, busy = false, locked = false, replayReason = '', onReplay, children, ...props }) {
-  if (!pending) return children;
-  return (
-    <Button
-      {...props}
-      type="button"
-      className="btn primary"
-      icon="refresh-cw"
-      busy={busy}
-      disabled={locked}
-      reason={replayReason}
-      onClick={onReplay}
-    >
-      重试并核对结果
-    </Button>
-  );
-}
 // excludePaths 是页面上已经就地标红的输入框路径：这些项的文案不在总错误框里重复。
 const ErrorBox = React.forwardRef(function ErrorBox({ error, excludePaths = [] }, ref) {
   if (!error) return null;
@@ -802,6 +785,12 @@ function relationLabels(entity, key) {
   if (Array.isArray(related)) return related;
   return related ? [related] : [];
 }
+function emptyRelationText(entity, field) {
+  if (field === 'skill_refs' && entity) {
+    return entity.relationships.skills_declared ? '已声明为空（无技能资格）' : '未声明（按设备授权）';
+  }
+  return C.emptyRelationLabel(field);
+}
 function Relation({ entity, field, onOpen }) {
   const items = relationLabels(entity, field);
   return items.length ? (
@@ -819,56 +808,24 @@ function Relation({ entity, field, onOpen }) {
       )}
     </span>
   ) : (
-    <span className="muted">{C.emptyRelationLabel(field)}</span>
+    <span className="muted">{emptyRelationText(entity, field)}</span>
   );
-}
-function sameShallow(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
-}
-function mergeFallbackMeta(previous, fallback) {
-  const prevFields = previous ? previous.fields : {};
-  const nextFields = fallback.fields && Object.keys(fallback.fields).length ? fallback.fields : prevFields;
-  return {
-    ref: fallback.ref,
-    business_code:
-      fallback.business_code !== undefined ? fallback.business_code : previous ? previous.business_code : undefined,
-    label: fallback.label || (previous && previous.label) || '原关联（未在当前选项中）',
-    status: fallback.status != null ? fallback.status : previous ? previous.status : null,
-    fields: nextFields,
-  };
-}
-function acceptKnownMeta(current, items, seq) {
-  let result = null;
-  for (const item of items) {
-    const existing = current[item.ref] && current[item.ref].item;
-    const merged = mergeFallbackMeta(existing, item);
-    if (
-      !existing ||
-      existing.business_code !== merged.business_code ||
-      existing.label !== merged.label ||
-      existing.status !== merged.status ||
-      !sameShallow(existing.fields, merged.fields)
-    ) {
-      if (!result) result = { ...current };
-      result[item.ref] = { item: merged, seq };
-    }
-  }
-  return result || current;
 }
 const CHOICE_SEARCH_DEBOUNCE_MS = 250;
 // 关系字段的候选项都是基础资料列表：资源表单与报工表单的实际设备、人员都从这里读。
-// known 只接纳真实读取/确收的权威资料（候选列表回包、目录内联保存、详情刷新后的 original / refreshedMeta）；
-// selectedMeta 与首挂 original 仅作未命中 known 时的页外展示回退，绝不覆盖同 ref 已读到的实时资料。
+// known 仅保留当前已选项的权威核实态与展示元数据，按请求闭包绑定的 selected_refs 对账并收缩，
+// 绝不累积未选旧页候选，也绝不按业务编号偷换已删除的旧 ref。
 function Choice({
   field,
   value,
   original,
+  originalRefs,
+  allowOriginalUnavailable = true,
   selectedMeta,
   refreshedMeta,
+  refreshVersion = 0,
   onChange,
+  onVerificationChange,
   disabled,
   onCatalog,
   error,
@@ -876,17 +833,26 @@ function Choice({
 }) {
   const [search, setSearch] = React.useState('');
   const [composing, setComposing] = React.useState(false);
-  const [applied, setApplied] = React.useState({ query: '', page: 1, snapshot: undefined });
-  const [known, setKnown] = React.useState({});
+  const [applied, setApplied] = React.useState({ query: '', page: 1, version: refreshVersion });
+  const [cache, setCache] = React.useState({ known: {}, catalogOverlay: {} });
+  const { known, catalogOverlay } = cache;
   const [responseSeq, setResponseSeq] = React.useState(0);
-  const [catalogOverlay, setCatalogOverlay] = React.useState({});
   const seqRef = React.useRef(0);
+  const overlayGenRef = React.useRef(0);
+  const lastReconciledPayloadRef = React.useRef(null);
   const prevOriginalRef = React.useRef(null);
   const prevDisabledRef = React.useRef(Boolean(disabled));
+  const prevRefreshRef = React.useRef(refreshVersion);
   const composingRef = React.useRef(false);
   const lastCompleteSearchRef = React.useRef('');
   const appliedRef = React.useRef(applied);
   appliedRef.current = applied;
+  const selected = React.useMemo(() => (field.multiple ? value : value ? [value] : []), [field.multiple, value]);
+  const selectedSet = React.useMemo(() => new Set(selected), [selected]);
+  const selectedRef = React.useRef(selected);
+  selectedRef.current = selected;
+  const onVerificationChangeRef = React.useRef(onVerificationChange);
+  onVerificationChangeRef.current = onVerificationChange;
   const debounceTimerRef = React.useRef(null);
   const id = React.useId();
   function clearDebounce() {
@@ -905,6 +871,17 @@ function Choice({
     setComposing(false);
     setSearch(lastCompleteSearchRef.current);
   }
+  React.useLayoutEffect(() => {
+    if (prevRefreshRef.current === refreshVersion) return;
+    prevRefreshRef.current = refreshVersion;
+    clearDebounce();
+    abortComposition();
+    setApplied((current) => ({
+      query: current.query,
+      page: current.page,
+      version: refreshVersion,
+    }));
+  }, [refreshVersion]);
   React.useEffect(() => {
     if (disabled) {
       clearDebounce();
@@ -916,91 +893,210 @@ function Choice({
       prevDisabledRef.current = false;
       if (search !== applied.query) {
         clearDebounce();
-        setApplied({ query: search, page: 1, snapshot: undefined });
+        setApplied((current) => ({ ...current, query: search, page: 1 }));
       }
     }
   }, [disabled, search, applied.query]);
-  // 资源表单报 relationships.<键>，报工表单的实际设备 / 人员直接报 <键>。
-  const rows = C.fieldErrors(error),
-    messages = Array.from(
-      new Set(C.fieldMessages(rows, 'relationships.' + field.key).concat(C.fieldMessages(rows, field.key))),
-    );
-  const invalid = messages.length > 0,
-    describedBy = invalid ? sharedErrorId || id + '-error' : undefined;
   const request = useQuery(
     async (signal) => {
+      const requestedSelectedRefs = selectedRef.current.slice();
+      const requestOverlayGen = overlayGenRef.current;
+      const requestRefreshGen = applied.version;
       const scope = { query: applied.query, page: applied.page, size: 50 };
       if (field.category) scope.category = field.category;
-      if (applied.snapshot) scope.snapshot_ref = applied.snapshot;
-      return APSResourceAPI.forNamespace('resources').list(field.kind, scope, signal);
+      if (requestedSelectedRefs.length) scope.selected_refs = requestedSelectedRefs;
+      const response = await APSResourceAPI.forNamespace('resources').choices(field.kind, scope, signal);
+      return { response, requestedSelectedRefs, requestOverlayGen, requestRefreshGen };
     },
-    [field.kind, field.category, applied.query, applied.page, applied.snapshot],
+    [field.kind, field.category, applied.query, applied.page, applied.version],
     { enabled: !disabled && !unlockingPending },
   );
-  const response = request.result;
-  React.useEffect(() => {
-    if (!response) return;
+  const payload = request.result;
+  const response = payload ? payload.response : null;
+  const clampedPage = Boolean(response && response.data.page.number > response.data.page.pages);
+  React.useLayoutEffect(() => {
+    if (!payload) return;
+    if (clampedPage) {
+      setApplied((current) => ({
+        ...current,
+        page: payload.response.data.page.pages,
+      }));
+      return;
+    }
+    if (lastReconciledPayloadRef.current === payload) return;
+    lastReconciledPayloadRef.current = payload;
     const seq = ++seqRef.current;
-    setCatalogOverlay({});
     setResponseSeq(seq);
-    setKnown((current) => {
-      const result = { ...current };
-      response.data.entities.forEach((item) => {
-        result[item.ref] = { item, seq };
-      });
-      return result;
-    });
-  }, [response]);
-  const selected = React.useMemo(() => (field.multiple ? value : value ? [value] : []), [field.multiple, value]);
-  const selectedSet = React.useMemo(() => new Set(selected), [selected]);
+    setCache((current) =>
+      C.reconcileChoiceResponse({
+        currentKnown: current.known,
+        currentOverlay: current.catalogOverlay,
+        responseData: payload.response.data,
+        requestedSelectedRefs: payload.requestedSelectedRefs,
+        requestOverlayGen: payload.requestOverlayGen,
+        requestRefreshGen: payload.requestRefreshGen,
+        currentSelectedRefs: selectedRef.current,
+        seq,
+      }),
+    );
+  }, [payload, clampedPage]);
   const originalByRef = React.useMemo(
     () => new Map(relationLabels(original, field.key).map((item) => [item.ref, item])),
     [original, field.key],
+  );
+  const effectiveOriginalRefs = React.useMemo(
+    () => (originalRefs ? originalRefs : Array.from(originalByRef.keys())),
+    [originalRefs, originalByRef],
   );
   React.useEffect(() => {
     const previous = prevOriginalRef.current;
     prevOriginalRef.current = originalByRef;
     if (!previous || !originalByRef.size) return;
     const seq = ++seqRef.current;
-    setKnown((current) => acceptKnownMeta(current, originalByRef.values(), seq));
+    setCache((current) => {
+      const nextKnown = C.updateChoiceKnownDisplay(
+        current.known,
+        originalByRef.values(),
+        new Set(selectedRef.current),
+        seq,
+      );
+      return nextKnown === current.known ? current : { ...current, known: nextKnown };
+    });
   }, [originalByRef]);
   React.useEffect(() => {
     if (!refreshedMeta) return;
     const seq = ++seqRef.current;
-    setKnown((current) => acceptKnownMeta(current, [refreshedMeta], seq));
+    setCache((current) => {
+      const nextKnown = C.updateChoiceKnownDisplay(current.known, [refreshedMeta], new Set(selectedRef.current), seq);
+      return nextKnown === current.known ? current : { ...current, known: nextKnown };
+    });
   }, [refreshedMeta]);
+  const fallbackItems = React.useMemo(() => {
+    const items = Array.from(originalByRef.values());
+    if (selectedMeta && !originalByRef.has(selectedMeta.ref)) items.push(selectedMeta);
+    return items;
+  }, [originalByRef, selectedMeta]);
+  const hasPendingPayload = Boolean(payload && !clampedPage && lastReconciledPayloadRef.current !== payload);
+  const verificationStatus = React.useMemo(
+    () =>
+      C.evaluateChoiceVerification({
+        field,
+        selectedRefs: selected,
+        known,
+        catalogOverlay,
+        responseItems: response && !clampedPage ? response.data.items : [],
+        responseSelected: response && !clampedPage ? response.data.selected : [],
+        responseRefreshGen: payload && !clampedPage ? payload.requestRefreshGen : -1,
+        refreshVersion,
+        loading: request.loading || clampedPage,
+        hasError: Boolean(request.error),
+        originalRefs: effectiveOriginalRefs,
+        fallbackItems,
+        allowOriginalUnavailable,
+        hasPendingPayload,
+      }),
+    [
+      field,
+      selected,
+      known,
+      catalogOverlay,
+      response,
+      clampedPage,
+      payload,
+      refreshVersion,
+      request.loading,
+      request.error,
+      effectiveOriginalRefs,
+      fallbackItems,
+      allowOriginalUnavailable,
+      hasPendingPayload,
+    ],
+  );
+  React.useLayoutEffect(() => {
+    if (onVerificationChangeRef.current) onVerificationChangeRef.current(field.key, verificationStatus);
+  }, [field.key, verificationStatus]);
+  React.useLayoutEffect(
+    () => () => {
+      if (onVerificationChangeRef.current) onVerificationChangeRef.current(field.key, null);
+    },
+    [field.key],
+  );
+  // 当前页已返回后，若在途新选或程序带入了不在当前页的未核实项，自动补发一次重读以收敛本代核实，避免停留在 pending。
+  React.useEffect(() => {
+    if (
+      disabled ||
+      unlockingPending ||
+      !response ||
+      request.loading ||
+      request.error ||
+      clampedPage ||
+      hasPendingPayload ||
+      verificationStatus !== 'pending'
+    ) {
+      return;
+    }
+    request.reload();
+  }, [
+    disabled,
+    unlockingPending,
+    response,
+    request.loading,
+    request.error,
+    clampedPage,
+    hasPendingPayload,
+    verificationStatus,
+  ]);
+  // 资源表单报 relationships.<键>，报工表单的实际设备 / 人员直接报 <键>。
+  const rows = C.fieldErrors(error),
+    messages = Array.from(
+      new Set(C.fieldMessages(rows, 'relationships.' + field.key).concat(C.fieldMessages(rows, field.key))),
+    );
+  const verifyMessage = C.choiceVerificationMessage(verificationStatus);
+  const inlineMessages = sharedErrorId
+    ? verifyMessage
+      ? [verifyMessage]
+      : []
+    : Array.from(new Set(messages.concat(verifyMessage ? [verifyMessage] : [])));
+  const invalid = messages.length > 0 || Boolean(verifyMessage);
+  const inlineErrorId = sharedErrorId ? id + '-verify-error' : id + '-error';
+  const describedBy =
+    [messages.length > 0 && sharedErrorId ? sharedErrorId : null, inlineMessages.length > 0 ? inlineErrorId : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
   const options = React.useMemo(() => {
-    const rows = response ? response.data.entities : [];
+    const list = response ? response.data.items : [];
     const available = new Map();
-    rows.forEach((item) => {
+    list.forEach((item) => {
       const patch = catalogOverlay[item.ref];
       if (patch && patch.deleted) return;
       if (patch) {
-        available.set(item.ref, { ...item, ...patch });
+        available.set(item.ref, { ...item, ...patch, deleted: false });
         return;
       }
       const entry = known[item.ref];
-      available.set(item.ref, entry && entry.seq > responseSeq ? entry.item : item);
+      available.set(item.ref, entry && !entry.deleted && entry.seq > responseSeq ? entry.item : item);
     });
     Object.values(catalogOverlay).forEach((patch) => {
-      if (!patch.deleted && !available.has(patch.ref)) available.set(patch.ref, patch);
+      if (!patch.deleted && !available.has(patch.ref)) available.set(patch.ref, { ...patch, deleted: false });
     });
     selected.forEach((ref) => {
       if (catalogOverlay[ref] && catalogOverlay[ref].deleted) return;
       if (!available.has(ref)) {
         const entry = known[ref];
         const fallback = originalByRef.get(ref) || (selectedMeta && selectedMeta.ref === ref ? selectedMeta : null);
-        available.set(ref, entry ? entry.item : mergeFallbackMeta(null, fallback || { ref }));
+        if (entry) {
+          const item =
+            !entry.item.label && fallback
+              ? { ...C.mergeChoiceFallbackMeta(fallback, entry.item), deleted: Boolean(entry.deleted) }
+              : { ...entry.item, deleted: Boolean(entry.deleted) };
+          available.set(ref, item);
+        } else {
+          available.set(ref, C.mergeChoiceFallbackMeta(null, fallback || { ref }));
+        }
       }
     });
     return Array.from(available.values());
   }, [response, responseSeq, selected, originalByRef, selectedMeta, known, catalogOverlay]);
-  // 仅当选项启停状态或工种归属明确已知不可选时标示停用/未确认；页外历史已选项尚未加载状态（status === null）时不谎报。
-  function unavailable(item) {
-    if (field.kind !== 'op_type' && item.status !== null && item.status !== 'active') return true;
-    const category = item.fields.category;
-    return Boolean(field.category && category != null && ![field.category, 'both'].includes(category));
-  }
   function resourceMeta(item) {
     return {
       ref: item.ref,
@@ -1015,31 +1111,55 @@ function Choice({
     abortComposition();
     const targetQuery = lastCompleteSearchRef.current;
     const current = appliedRef.current;
-    if (current.query === targetQuery && current.page === 1 && current.snapshot === undefined) request.reload();
-    else setApplied({ query: targetQuery, page: 1, snapshot: undefined });
+    if (current.query === targetQuery && current.page === 1) request.reload();
+    else setApplied((prev) => ({ ...prev, query: targetQuery, page: 1 }));
   }
   // 目录维护只从单选的设备组、班次字段打开；changes 是这次维护里每条有回执的记录（至少一条）。
-  // known 按代次记跨页已选项和刷新资料的最新展示；catalogOverlay 让未选的新建项在候选重读期间也能出现，并带上删除标记。
+  // overlayGenRef 递增保护更新目录回执不被在途旧 /choices 响应覆盖。
   function applyCatalogChanges(changes) {
     const seq = ++seqRef.current;
-    setKnown((current) => {
-      const next = { ...current };
-      changes.forEach((item) => {
-        if (item.deleted) delete next[item.ref];
-        else next[item.ref] = { item: { ...(next[item.ref] ? next[item.ref].item : {}), ...item }, seq };
-      });
-      return next;
-    });
-    setCatalogOverlay((current) => {
-      const next = { ...current };
-      changes.forEach((item) => {
-        next[item.ref] = item;
-      });
-      return next;
-    });
-    const chosen = changes.find((item) => item.ref === value);
-    if (chosen && (chosen.deleted || (unavailable(chosen) && !originalByRef.has(value)))) onChange('', null);
+    const gen = ++overlayGenRef.current;
+    setCache((current) =>
+      C.applyChoiceCatalogChanges({
+        currentKnown: current.known,
+        currentOverlay: current.catalogOverlay,
+        changes,
+        selectedRefs: selectedRef.current,
+        seq,
+        overlayGen: gen,
+        refreshVersion,
+      }),
+    );
+    if (C.resolveChoiceCatalogValue(changes, value) !== value) onChange('', null);
     commitLatestFirstPage();
+  }
+  function rememberChosen(found) {
+    const seq = ++seqRef.current;
+    const inCurrentPayload = Boolean(
+      payload &&
+        !clampedPage &&
+        (payload.response.data.items.some((item) => item.ref === found.ref) ||
+          payload.response.data.selected.some((item) => item.ref === found.ref)),
+    );
+    setCache((current) => ({
+      ...current,
+      known: C.rememberChoiceSelection({
+        currentKnown: current.known,
+        currentOverlay: current.catalogOverlay,
+        found,
+        inCurrentPayload,
+        payloadRefreshGen: payload && !clampedPage ? payload.requestRefreshGen : -1,
+        seq,
+      }),
+    }));
+  }
+  function forgetDeletedIfUnselected(ref) {
+    setCache((current) => {
+      if (!current.known[ref] || !current.known[ref].deleted) return current;
+      const nextKnown = { ...current.known };
+      delete nextKnown[ref];
+      return { ...current, known: nextKnown };
+    });
   }
   function choose(ref, checked) {
     if (field.multiple) {
@@ -1048,14 +1168,23 @@ function Choice({
           ? selected
           : selected.concat(ref)
         : selected.filter((item) => item !== ref);
+      if (checked) {
+        const found = options.find((option) => option.ref === ref);
+        if (found) rememberChosen(found);
+      } else {
+        forgetDeletedIfUnselected(ref);
+      }
       onChange(next);
       return;
     }
     if (!ref) {
+      if (value) forgetDeletedIfUnselected(value);
       onChange('', null);
       return;
     }
     const found = options.find((option) => option.ref === ref);
+    if (found) rememberChosen(found);
+    if (value && value !== ref) forgetDeletedIfUnselected(value);
     onChange(ref, found ? resourceMeta(found) : null);
   }
   function scheduleSearch(nextValue) {
@@ -1064,7 +1193,7 @@ function Choice({
     if (nextValue === appliedRef.current.query) return;
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
-      setApplied({ query: nextValue, page: 1, snapshot: undefined });
+      setApplied((current) => ({ ...current, query: nextValue, page: 1 }));
     }, CHOICE_SEARCH_DEBOUNCE_MS);
   }
   function handleSearchChange(event) {
@@ -1095,7 +1224,7 @@ function Choice({
   }
   const changePage = (next) => {
     if (pagingDisabled) return;
-    setApplied((current) => ({ ...current, page: next, snapshot: response.meta.snapshot_ref }));
+    setApplied((current) => ({ ...current, page: next }));
   };
   const labelId = id + '-label';
   return (
@@ -1138,7 +1267,8 @@ function Choice({
         >
           {options.map((item) => {
             const isSelected = selectedSet.has(item.ref),
-              blocked = unavailable(item),
+              isDeleted = Boolean(item.deleted),
+              blocked = !isDeleted && C.isChoiceUnavailable(field, item),
               optionId = id + '-opt-' + item.ref;
             return (
               <label key={item.ref} htmlFor={optionId} className="fchip wb-choice-option">
@@ -1147,12 +1277,12 @@ function Choice({
                   type="checkbox"
                   className="wb-choice-check"
                   checked={isSelected}
-                  disabled={disabled || (!isSelected && blocked)}
+                  disabled={disabled || (!isSelected && (blocked || isDeleted))}
                   onChange={(event) => choose(item.ref, event.target.checked)}
                 />
                 <span className="wb-choice-label">
                   {WorkbenchFormat.resourceLabel(item.business_code, item.label)}
-                  {blocked ? '（停用 / 未确认）' : ''}
+                  {isDeleted ? '（已删除，请重新选择）' : blocked ? '（停用 / 未确认）' : ''}
                 </span>
               </label>
             );
@@ -1170,19 +1300,20 @@ function Choice({
         >
           <option value="">{C.emptyRelationLabel(field.key)}</option>
           {options.map((item) => {
-            const blocked = unavailable(item);
+            const isDeleted = Boolean(item.deleted),
+              blocked = !isDeleted && C.isChoiceUnavailable(field, item);
             return (
-              <option key={item.ref} value={item.ref} disabled={blocked && item.ref !== value}>
+              <option key={item.ref} value={item.ref} disabled={isDeleted || (blocked && item.ref !== value)}>
                 {WorkbenchFormat.resourceLabel(item.business_code, item.label)}
-                {blocked ? '（停用 / 未确认）' : ''}
+                {isDeleted ? '（已删除，请重新选择）' : blocked ? '（停用 / 未确认）' : ''}
               </option>
             );
           })}
         </select>
       )}
-      {invalid && !sharedErrorId && (
-        <span id={describedBy} className="wb-field-error">
-          {messages.join(' ')}
+      {inlineMessages.length > 0 && (
+        <span id={inlineErrorId} className="wb-field-error">
+          {inlineMessages.join(' ')}
         </span>
       )}
       {request.loading && (
@@ -1438,7 +1569,6 @@ function TimelineZoom({ zoom, max, scope = '', onZoom, onFit, disabled, classNam
 const ResourceControls = {
   Icon,
   Button,
-  CommandAction,
   Search,
   ErrorBox,
   Issues,
@@ -1465,7 +1595,6 @@ export {
   ResourceControls,
   Icon,
   Button,
-  CommandAction,
   Search,
   ErrorBox,
   Issues,

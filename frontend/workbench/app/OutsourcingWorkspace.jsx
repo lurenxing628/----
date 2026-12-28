@@ -13,7 +13,7 @@ import { useQuery } from './shared/session/query.js';
 import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 
 // 登记详情与核实历史：同一条登记翻页、刷新与写后重读期间接着显示它上一次读回的历史（shown），「登记到货 / 更正」与翻页只认这次读取的结果，读回前禁用。
-// 历史查看状态锚在父页的刷新次数（revision）上，渲染时就地判定：父页刷新或写后重读就回到第 1 页、丢掉旧读票，每页条数照旧。
+// 历史查看状态锚在父页的刷新次数（revision）上，渲染时就地判定：父页刷新或写后重读就回到第 1 页，每页条数照旧。
 function Records({ selected, revision, onEdit, onClose, blocked }) {
   const [view, setView] = React.useState(() => ({ revision, query: { page: 1, size: 10 } }));
   const q = view.revision === revision ? view.query : { page: 1, size: view.query.size };
@@ -30,8 +30,6 @@ function Records({ selected, revision, onEdit, onClose, blocked }) {
   }
   function change(patch, paging = false) {
     const next = { ...q, ...patch, page: paging ? patch.page : 1 };
-    delete next.snapshot_ref;
-    if (paging) next.snapshot_ref = result.meta.snapshot_ref;
     setView({ revision, query: next });
   }
   return (
@@ -109,7 +107,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction 
   // notice 是确收并读回列表后关窗显示的保存提示，用户可关闭。
   const [notice, setNotice] = React.useState(null);
   // 刷新、换筛选、翻页期间继续显示上一次读到的列表，只标 aria-busy，不把整块清空：保留键固定不变。
-  // 翻页、点开某条登记依赖这次读取的结果（读票、行身份），读取进行中或还没读回时禁用（listBusy）。
+  // 翻页、点开某条登记依赖这次读取的结果（行身份），读取进行中或还没读回时禁用（listBusy）。
   const read = useQuery((signal) => C.read('receipts', q, undefined, signal), [q, revision], { keep: 'receipts' });
   const savedReceipt = command.phase === 'done' ? command.result : null;
   const result = read.result,
@@ -128,12 +126,10 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction 
   const filterNames = { awaiting: '待回厂', overdue: '超期未回', returned: '已回厂' };
   const activeQuery = (q.query || '').trim();
   const hasFilter = q.status !== 'all' || Boolean(activeQuery);
-  // 下一次列表读取的查询：翻页沿用这次读取的读票，其余（改筛选、刷新、写后重读）回到第 1 页并丢掉旧读票。
+  // 下一次列表读取的查询：翻页切到目标页，其余（改筛选、刷新、写后重读）回到第 1 页。
   function nextQuery(patch, paging = false) {
     const next = { ...q, ...patch, page: paging ? patch.page : 1 };
-    delete next.snapshot_ref;
     if (next.query === '') delete next.query;
-    if (paging) next.snapshot_ref = result.meta.snapshot_ref;
     return next;
   }
   function change(patch, paging = false) {

@@ -7,19 +7,18 @@ const INVALID = '读到的排产数据不完整，请刷新重试。';
 const check = checker(INVALID);
 
 function accepted(v) {
-  check(v.result === 'accepted' && ref48(v.run_ref) && hex32(v.receipt_ref) && typeof v.replayed === 'boolean');
+  check(v.result === 'accepted' && ref48(v.run_ref) && hex32(v.receipt_ref));
   return v;
 }
 async function preview(inputRef, signal) {
   return (await T.preview(BASE + '/runs/preview', { input_ref: inputRef }, { signal, timeout: 30000 })).data;
 }
-async function accept(inputRef, writeToken, requestKey) {
+async function accept(inputRef, requestKey) {
   return accepted(
     await T.command(
       BASE + '/runs',
       {
         input_ref: inputRef,
-        write_token: writeToken,
         request_key: requestKey,
       },
       { timeout: 30000 },

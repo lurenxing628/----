@@ -468,7 +468,7 @@ function renderGapReasonGroups(items, label, operations) {
   ));
 }
 
-function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onStale }) {
+function usePagedDetail({ path, params, initialItems, initialPage, resetKey }) {
   const [state, setState] = React.useState({
     key: resetKey,
     items: null,
@@ -478,8 +478,6 @@ function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onS
   });
   const controllerRef = React.useRef(null);
   const seqRef = React.useRef(0);
-  const onStaleRef = React.useRef(onStale);
-  onStaleRef.current = onStale;
 
   React.useEffect(() => {
     seqRef.current += 1;
@@ -501,7 +499,6 @@ function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onS
 
   const active = state.key === resetKey ? state : null;
   const currentPage = active && active.page ? active.page : initialPage;
-  const snapshotRef = initialPage.snapshot_ref;
 
   async function load(nextPage, nextSize) {
     seqRef.current += 1;
@@ -523,7 +520,6 @@ function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onS
           ...params,
           page: nextPage,
           size: nextSize,
-          snapshot_ref: snapshotRef,
         },
         controller.signal,
       );
@@ -537,11 +533,6 @@ function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onS
       });
     } catch (err) {
       if (seq !== seqRef.current || controller.signal.aborted) return;
-      if (err && err.code === 'snapshot_stale') {
-        setState((prev) => (prev.key === resetKey ? { ...prev, loading: false, error: null } : prev));
-        onStaleRef.current();
-        return;
-      }
       setState((prev) => ({
         key: resetKey,
         items: prev.key === resetKey ? prev.items : null,
@@ -563,7 +554,7 @@ function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onS
   };
 }
 
-function PagedGapList({ category, kind, label, operations, initialItems, initialPage, resetKey, busy, onStale }) {
+function PagedGapList({ category, kind, label, operations, initialItems, initialPage, resetKey, busy }) {
   const params = React.useMemo(() => (kind ? { category, kind } : { category }), [category, kind]);
   const paged = usePagedDetail({
     path: '/api/workbench/v1/dashboard/gaps',
@@ -571,7 +562,6 @@ function PagedGapList({ category, kind, label, operations, initialItems, initial
     initialItems,
     initialPage,
     resetKey,
-    onStale,
   });
   return (
     <>
@@ -590,7 +580,7 @@ function PagedGapList({ category, kind, label, operations, initialItems, initial
   );
 }
 
-function Gaps({ categories, selected, analysis, busy, onStale }) {
+function Gaps({ categories, selected, analysis, busy }) {
   const rows = Object.entries(categories).filter(([key]) => selected === 'all' || key === selected),
     seen = new Set(),
     issues = [];
@@ -660,7 +650,6 @@ function Gaps({ categories, selected, analysis, busy, onStale }) {
                     initialPage={group.page}
                     resetKey={summary}
                     busy={busy}
-                    onStale={onStale}
                   />
                 </section>
               ))}
@@ -683,7 +672,6 @@ function Gaps({ categories, selected, analysis, busy, onStale }) {
               initialPage={gapPage}
               resetKey={summary}
               busy={busy}
-              onStale={onStale}
             />
           </details>
         );
@@ -717,7 +705,7 @@ function Evidence({ source }) {
   return <DashboardEvidence.Evidence source={source} />;
 }
 
-// busy：列表正在重读，或这条条目换票重读还没读回（屏上是上一次读回的条目），处置、看历史与跳转等读回后再做；关闭照常可用。
+// busy：列表正在重读，或这条条目重读还没读回（屏上是上一次读回的条目），处置、看历史与跳转等读回后再做；关闭照常可用。
 function Detail({ item, busy, onHandle, onHistory, navigate, onClose }) {
   return (
     <WorkbenchDetailPanel
@@ -869,15 +857,13 @@ function Candidates({ data, busy, navigate }) {
 // 外协登记在独立的「外协收发」页办理；值班台展示已登记外协单汇总与当前正式计划到期未登记可跳转待办，来源待核对与已完工未见单归下方缺口区展示。
 // 到期待办的外协供应商是当前正式计划冻结的 supplier_label，经 ArrangementExecutor 展示。
 function dueOperationLabel(row) {
-  return ['工序 ' + row.seq, row.piece_id !== null ? '分件 ' + row.piece_id : null, row.op_type_name, row.op_code]
-    .filter(Boolean)
-    .join(' · ');
+  return ['工序 ' + row.seq, row.op_type_name, row.op_code].filter(Boolean).join(' · ');
 }
 
 const EMPTY_DUE_PAGE = { number: 1, size: 20, total: 0, pages: 1 };
 const EMPTY_PARAMS = {};
 
-function ExternalRegistration({ summary, busy, navigate, onStale }) {
+function ExternalRegistration({ summary, busy, navigate }) {
   const totalCount = summary ? summary.unregistered_due_count : 0;
   const due = usePagedDetail({
     path: '/api/workbench/v1/dashboard/external/unregistered-due',
@@ -885,7 +871,6 @@ function ExternalRegistration({ summary, busy, navigate, onStale }) {
     initialItems: summary ? summary.unregistered_due_items : [],
     initialPage: summary ? summary.unregistered_due_page : EMPTY_DUE_PAGE,
     resetKey: summary,
-    onStale,
   });
   return (
     <section aria-label="外协汇总">

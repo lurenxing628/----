@@ -246,9 +246,7 @@ function Chain({ index, model, selected, report, criticalVisible, disabled = fal
                   onClick={() => locateRef.current(ref, segIndex)}
                 >
                   <span className="fg-chain-node-label">
-                    <strong>
-                      {node.batch_id} · {M.pieceLabel(node)}
-                    </strong>
+                    <strong>{node.batch_id}</strong>
                     <small>
                       {node.sequence} {node.process_label}
                     </small>

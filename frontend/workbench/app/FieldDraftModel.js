@@ -78,15 +78,14 @@ function copyPrevious(draft, previousReport) {
   next.declared_operator = draft.declared_operator;
   return next;
 }
-function continuation(previousContext, task, identity) {
+function continuation(task, identity) {
   if (task.task_ref !== identity.taskRef || task.operation_ref !== identity.operationRef)
     return '原任务或工序已变化，未打开新的报工草稿。';
-  if (task.execution.execution_state === 'complete') return '工序已完工；已刷新结果，请按需要补齐或更正原记录。';
-  const context = task.execution.write_context,
-    blocked = C.blocked(context, 'create');
-  if (blocked) return blocked;
-  if (!previousContext || context.write_token === previousContext.write_token)
+  if (!task.execution.reports.some((row) => row.report_ref === identity.createdReportRef))
     return '本页数据已过期，没有打开新的报工草稿。请点「刷新现场记录」后再新增。';
+  if (task.execution.execution_state === 'complete') return '工序已完工；已刷新结果，请按需要补齐或更正原记录。';
+  const blocked = C.blocked(task.execution, 'create');
+  if (blocked) return blocked;
   return '';
 }
 const FieldDraftModel = { previous, initialize, copyPrevious, continuation, reconcile };

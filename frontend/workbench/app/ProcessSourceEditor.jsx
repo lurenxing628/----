@@ -2,22 +2,12 @@ import APSProcessAPI from './ProcessAPI.js';
 import P from './ProcessContract.js';
 import ProcessOpTypeCreate from './ProcessOpTypeCreate.jsx';
 import E from './ProcessStageEditor.jsx';
-import {
-  Button,
-  CommandAction,
-  ErrorBox,
-  FieldCell,
-  Search,
-  Issues,
-  Modal,
-  useRevealSignal,
-} from './ResourceControls.jsx';
+import { Button, ErrorBox, FieldCell, Search, Issues, Modal, useRevealSignal } from './ResourceControls.jsx';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
 import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
 import React, { createPortal } from './shared/runtime/react.js';
-import { rejectSent } from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 
 // 草稿记下工种类别，换归属时据此判断已选工种是否还相容。
@@ -262,7 +252,6 @@ function ProcessSourcePicker({ target, onSelect, onClose, disabled }) {
         {read.loading && <p role="status">正在读取选项…</p>}
         {data && (
           <>
-            <Issues issues={read.result.warnings} />
             <div className="wb-table-frame">
               <table
                 className="tbl wb-table"
@@ -317,10 +306,8 @@ function ProcessSourcePicker({ target, onSelect, onClose, disabled }) {
             <ResourceTablePager
               page={data.page}
               disabled={disabled || read.loading}
-              onPage={(page) =>
-                setScope((current) => ({ ...current, page, snapshot_ref: read.result.meta.snapshot_ref }))
-              }
-              onSize={(size) => setScope((current) => ({ ...current, size, page: 1, snapshot_ref: undefined }))}
+              onPage={(page) => setScope((current) => ({ ...current, page }))}
+              onSize={(size) => setScope((current) => ({ ...current, size, page: 1 }))}
             />
           </>
         )}
@@ -329,9 +316,8 @@ function ProcessSourcePicker({ target, onSelect, onClose, disabled }) {
   );
 }
 function ProcessSourceEditor({
-  basis,
+  partSnapshot,
   command,
-  guardOwner,
   active: isActive = true,
   disabled,
   subjectRetired,
@@ -342,9 +328,8 @@ function ProcessSourceEditor({
   reloadingPart,
 }) {
   const model = E.useDraft({
-    basis,
+    partSnapshot,
     command,
-    token: E.snapshotOf,
     stage: 'source',
     build,
     reconcile,
@@ -364,7 +349,7 @@ function ProcessSourceEditor({
   const [discarded, setDiscarded] = React.useState([]);
   const sectionRef = React.useRef(null),
     locate = useRevealSignal();
-  const previewSession = E.useStagePreview(command, model.stageCommand, guardOwner, entity.ref);
+  const previewSession = E.useStagePreview(command, model.stageCommand, entity.ref);
   const checking = previewSession.loading;
   const preflightResult = previewSession.value;
   const preview =
@@ -378,13 +363,13 @@ function ProcessSourceEditor({
       : null;
   const blocked = disabled || command.busy || command.refreshing || command.phase === 'done';
   const stageReason = E.reason(model, 'source'),
-    editBlocked = blocked || retired || Boolean(command.unconfirmed) || entity.workflow.route.state !== 'confirmed';
+    editBlocked = blocked || retired || entity.workflow.route.state !== 'confirmed';
   function invalidate() {
     previewSession.clear();
     setDiscarded([]);
   }
   React.useEffect(() => {
-    if (!command.unconfirmed) invalidate();
+    invalidate();
   }, [model.draft, model.base, model.review, disabled]);
   // The parent overlay follows the open dialogs, including a remount or unmount while one is open.
   React.useEffect(() => {
@@ -485,7 +470,7 @@ function ProcessSourceEditor({
           entity.ref,
           'source_confirm',
           body,
-          baseSnap.meta.snapshot_ref,
+          baseSnap.meta.source_stamp,
           signal,
         );
         return { response, body, base: baseSnap, draft: draftSnap };
@@ -495,7 +480,7 @@ function ProcessSourceEditor({
           setDiscarded([]);
         },
         onError: (problem) => {
-          rejectSent(command.ledger, baseSnap.meta.snapshot_ref, problem);
+          if (C.stale(problem)) model.markStale(baseSnap);
           model.setError(problem);
         },
       },
@@ -506,7 +491,7 @@ function ProcessSourceEditor({
       !outcome.value.response.data.affected_groups.length &&
       !outcome.value.response.data.created_groups.length
     ) {
-      await model.submit(outcome.value.response.data.write_context, outcome.value.body);
+      await model.submit({ preview_ref: outcome.value.response.data.preview_ref, discard_group_refs: [] });
     }
   }
   const affected = preview ? preview.response.data.affected_groups : [],
@@ -517,13 +502,13 @@ function ProcessSourceEditor({
   );
   const saveReason = stageReason || (preview && (!acknowledgement ? '请确认解除上方受影响的外协组。' : ''));
   async function save() {
-    if (command.unconfirmed || blocked || retired || checking || saveReason) return;
+    if (blocked || retired || checking || saveReason) return;
     if (!preview) {
       await preflight();
       return;
     }
-    await model.submit(preview.response.data.write_context, {
-      ...preview.body,
+    await model.submit({
+      preview_ref: preview.response.data.preview_ref,
       discard_group_refs: discarded,
     });
   }
@@ -761,7 +746,6 @@ function ProcessSourceEditor({
         disabled={editBlocked || checking}
       />
       {kept.size > 0 && <p className="muted">需要让组内工序改用不同供应商时，请先到工时定额页管理、拆分外协组。</p>}
-      {preview && (affected.length > 0 || created.length > 0) && <Issues issues={preview.response.warnings} />}
       {affected.length > 0 && (
         <p role="status">本次修改将解除 {affected.length} 个外协组，请在上方外协组列表中确认变化。</p>
       )}
@@ -783,23 +767,16 @@ function ProcessSourceEditor({
       />
       <div className="pd-foot sticky">
         <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>
-        <CommandAction
-          pending={isActive && command.unconfirmed}
-          busy={command.busy}
-          locked={blocked || checking}
-          onReplay={command.replay}
+        <Button
+          icon="save"
+          className="btn primary"
+          busy={editorActive && ((checking && !model.busy) || command.busy)}
+          disabled={blocked || retired || checking}
+          reason={saveReason}
+          onClick={save}
         >
-          <Button
-            icon="save"
-            className="btn primary"
-            busy={editorActive && ((checking && !model.busy) || command.busy)}
-            disabled={blocked || retired || checking}
-            reason={saveReason}
-            onClick={save}
-          >
-            保存归属
-          </Button>
-        </CommandAction>
+          保存归属
+        </Button>
       </div>
       {picker &&
         createPortal(

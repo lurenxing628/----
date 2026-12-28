@@ -20,6 +20,37 @@ import T from './WorkbenchTerms.js';
 const ZOOM_MAX = 1024;
 // 一行可见条超过这个数时改在画布上绘制（PlanGanttCanvas.DenseRow），否则逐条绘 DOM 按钮（Bar）。
 const DENSE_ROW = 70;
+function GanttEmpty({ count, mode, hasQuery, changedOnly, onModeChange, onClear }) {
+  if (count > 0) {
+    const gapActions = [
+      mode !== 'batch' && (
+        <Button key="batch" onClick={() => onModeChange('batch')}>
+          切换到批次视图
+        </Button>
+      ),
+      (hasQuery || changedOnly) && (
+        <Button key="clear" onClick={onClear}>
+          清除筛选
+        </Button>
+      ),
+    ].filter(Boolean);
+    return (
+      <WorkbenchControls.EmptyState
+        kind="empty"
+        title={'匹配到 ' + count + ' 道工序，但在当前维度和所选时间窗内没有占用段。'}
+        hint="可切换到批次视图查看整道起止时间，或点击下方切换按钮查看工序详情。"
+        action={gapActions.length ? gapActions : undefined}
+      />
+    );
+  }
+  return (
+    <WorkbenchControls.EmptyState
+      kind={hasQuery || changedOnly ? 'filtered' : 'empty'}
+      title={changedOnly ? '当前范围没有匹配的变更工序。' : hasQuery ? '没有匹配的工序。' : '所选时间范围内没有工序。'}
+      action={hasQuery || changedOnly ? <Button onClick={onClear}>清除筛选</Button> : undefined}
+    />
+  );
+}
 function GroupLabel({ row, setCollapsed }) {
   if (!row.collapsedGroup && !row.collapsibleGroup) return row.label;
   const expanded = !row.collapsedGroup;
@@ -52,7 +83,7 @@ function PrintTasks({ items }) {
           </colgroup>
           <thead>
             <tr>
-              {['编号', '批次 / 分件', '工序', '开始 / 结束', '设备 / 人员'].map((label) => (
+              {['编号', '批次', '工序', '开始 / 结束', '设备 / 人员'].map((label) => (
                 <th key={label}>{label}</th>
               ))}
             </tr>
@@ -71,10 +102,7 @@ function PrintTasks({ items }) {
                     {chunk * 10 + index + 1}
                     {baseline && <small>原</small>}
                   </td>
-                  <td>
-                    {task.batch_id}
-                    <small>{M.pieceLabel(task)}</small>
-                  </td>
+                  <td>{task.batch_id}</td>
                   <td>
                     {task.sequence} {task.process_label}
                     {PointContract.isPoint(task) && <small>零工时工序</small>}
@@ -140,7 +168,6 @@ function Bar({ item, model, width, picked, active, deliveryRisks, onSelect, onHo
       sequence: task.sequence,
       process: task.process_label,
       batch: task.batch_id,
-      piece: M.pieceLabel(task),
       resource: M.executorText(
         task,
         V.laneResource(model.mode, (kind) => M.barLabel(item, kind)),
@@ -153,7 +180,7 @@ function Bar({ item, model, width, picked, active, deliveryRisks, onSelect, onHo
   const muted = !item.baseline && isMuted(active, task.task_ref, chosen);
   const critical = !item.baseline && active.critical.has(task.task_ref);
   const title = (item.baseline ? '原安排\n' : '') + M.taskTitle(task, item.segIndex, conflict, critical);
-  if (PointContract.isPoint(task))
+  if (item.point)
     return (
       <PointGantt.Marker
         task={task}
@@ -490,19 +517,17 @@ function PlanGantt({
   const printing = WorkbenchControls.usePrintLayout();
   const board = React.useRef(null),
     search = React.useRef(null),
-    pending = React.useRef(null),
     frame = React.useRef(null),
     overviewCache = React.useRef(null),
     pointerAt = React.useRef(null);
   const printState = React.useRef(false),
-    printPosition = React.useRef(null),
-    restorePosition = React.useRef(null),
+    printTop = React.useRef(null),
+    restoreTop = React.useRef(null),
     located = React.useRef(null),
     pendingLocateRef = React.useRef(null);
-  const viewportMeta = React.useRef(null),
-    prevHasQueryRef = React.useRef(hasQuery);
-  if (printing && !printState.current) printPosition.current = position;
-  if (!printing && printState.current) restorePosition.current = printPosition.current;
+  const prevHasQueryRef = React.useRef(hasQuery);
+  if (printing && !printState.current) printTop.current = position.top;
+  if (!printing && printState.current) restoreTop.current = printTop.current;
   printState.current = printing;
   const labelWidth = position.width < 550 ? 125 : 170,
     viewport = GanttViewport.trackViewport(position.width, labelWidth, 100);
@@ -708,28 +733,32 @@ function PlanGantt({
   );
   const measure = () => {
     const el = board.current;
-    if (printState.current || window.matchMedia('print').matches) return;
-    if (el && restorePosition.current) {
-      el.scrollLeft = restorePosition.current.left;
-      el.scrollTop = restorePosition.current.top;
-      restorePosition.current = null;
+    if (!el || printState.current || window.matchMedia('print').matches) return;
+    if (restoreTop.current !== null) {
+      el.scrollTop = restoreTop.current;
+      restoreTop.current = null;
     }
-    if (el) {
-      const prev = viewportMeta.current;
-      const nextLabel = el.clientWidth < 550 ? 125 : 170;
-      const nextViewport = GanttViewport.trackViewport(el.clientWidth, nextLabel, 100);
-      if (prev && prev.viewport !== nextViewport && prev.zoom > 1 && pending.current === null) {
-        pending.current = GanttViewport.centerTimeAt({
-          scrollLeft: el.scrollLeft,
-          viewport: prev.viewport,
-          trackWidth: prev.width,
-          start: prev.start,
-          end: prev.end,
-        });
-      }
-      setPosition({ left: el.scrollLeft, top: el.scrollTop, width: el.clientWidth, height: el.clientHeight });
-    }
+    setPosition((cur) =>
+      cur.left === el.scrollLeft &&
+      cur.top === el.scrollTop &&
+      cur.width === el.clientWidth &&
+      cur.height === el.clientHeight
+        ? cur
+        : { left: el.scrollLeft, top: el.scrollTop, width: el.clientWidth, height: el.clientHeight },
+    );
   };
+  const center = GanttViewport.useGanttCenter(
+    board,
+    {
+      containerWidth: position.width,
+      viewport,
+      trackWidth: width,
+      start: effectiveModel.start,
+      end: effectiveModel.end,
+      printing,
+    },
+    measure,
+  );
   React.useLayoutEffect(() => {
     measure();
     const resize = new ResizeObserver(measure);
@@ -741,35 +770,9 @@ function PlanGantt({
   }, []);
   React.useLayoutEffect(() => {
     if (printing) return;
-    const prev = viewportMeta.current;
-    if (
-      pending.current === null &&
-      prev &&
-      prev.zoom > 1 &&
-      (prev.start !== effectiveModel.start || prev.end !== effectiveModel.end)
-    ) {
-      pending.current = GanttViewport.centerTimeAt({
-        scrollLeft: board.current ? board.current.scrollLeft : position.left,
-        viewport: prev.viewport,
-        trackWidth: prev.width,
-        start: prev.start,
-        end: prev.end,
-      });
-    }
-    if (pending.current !== null && board.current) {
-      board.current.scrollLeft = GanttViewport.scrollLeftForCenterTime({
-        centerTime: pending.current,
-        viewport,
-        trackWidth: width,
-        start: effectiveModel.start,
-        end: effectiveModel.end,
-      });
-      pending.current = null;
-    }
-    viewportMeta.current = { viewport, width, zoom, start: effectiveModel.start, end: effectiveModel.end };
     measure();
-    if (restorePosition.current) frame.current = requestAnimationFrame(measure);
-  }, [width, model, printing]);
+    if (restoreTop.current !== null) frame.current = requestAnimationFrame(measure);
+  }, [printing]);
   React.useEffect(() => {
     setHover(null);
     setPick(null);
@@ -789,21 +792,16 @@ function PlanGantt({
     if (expanded) board.current.focus();
   }, [expanded]);
   function changeZoom(next) {
-    const el = board.current;
-    pending.current = GanttViewport.centerTimeAt({
-      scrollLeft: el ? el.scrollLeft : position.left,
-      viewport,
-      trackWidth: width,
-      start: effectiveModel.start,
-      end: effectiveModel.end,
-    });
+    center.record();
     setZoom(Math.max(1, Math.min(ZOOM_MAX, next)));
   }
   function fit() {
-    pending.current = null;
     setZoom(1);
-    if (board.current) board.current.scrollLeft = 0;
-    measure();
+    if (board.current) {
+      board.current.scrollLeft = 0;
+      measure();
+    }
+    center.reset((effectiveModel.start + effectiveModel.end) / 2);
   }
   // 选中这一条在定位表里的位置；不在定位表里而落在折叠组里时，布局模型按同一条身份记下了它所在的组（model.collapsedBarGroups）。
   const selectedLocation = selectedKey ? model.barLocations.get(selectedKey) : undefined;
@@ -840,6 +838,7 @@ function PlanGantt({
       start: model.start,
       end: model.end,
     });
+    center.record();
     measure();
     if (revealPage && !printing) GanttViewport.revealBoardInPage(el);
   }
@@ -847,6 +846,11 @@ function PlanGantt({
   function locate(key = selectedKey, hint = selected, revealPage = true) {
     const location = model.barLocations.get(key);
     if (location) {
+      if (!center.canLocate()) {
+        pendingLocateRef.current = { key, revealPage, relaxing: false };
+        measure();
+        return;
+      }
       scrollToBarLocation(location, revealPage);
       return;
     }
@@ -863,10 +867,14 @@ function PlanGantt({
   React.useLayoutEffect(() => {
     const req = pendingLocateRef.current;
     if (!req || printing) return;
+    if (!center.canLocate()) {
+      measure();
+      return;
+    }
     const location = model.barLocations.get(req.key);
     if (location) {
-      pendingLocateRef.current = null;
       scrollToBarLocation(location, req.revealPage);
+      pendingLocateRef.current = null;
       return;
     }
     const groupId = model.collapsedBarGroups.get(req.key);
@@ -878,7 +886,7 @@ function PlanGantt({
     } else {
       req.relaxing = false;
     }
-  }, [model, width, viewport, printing]);
+  }, [model, width, viewport, printing, center.canLocate]);
   const { focusBar, moveBar, blurBar } = useBarFocus(
     board,
     visible,
@@ -917,6 +925,10 @@ function PlanGantt({
       if (selected.crossPageLocate) onConsumeCrossPageLocate();
       return;
     }
+    if (!center.canLocate()) {
+      measure();
+      return;
+    }
     located.current = selected;
     const row = model.rows[selectedLocation.row];
     if (
@@ -926,7 +938,17 @@ function PlanGantt({
       return;
     locate(selectedKey, selected, Boolean(selected.revealPage));
     if (selected.crossPageLocate) onConsumeCrossPageLocate();
-  }, [selected, model, collapsedSelectedGroup, scrollRestored, boardScrollSaved, query, effectiveChangedOnly, mode]);
+  }, [
+    selected,
+    model,
+    collapsedSelectedGroup,
+    scrollRestored,
+    boardScrollSaved,
+    query,
+    effectiveChangedOnly,
+    mode,
+    center.canLocate,
+  ]);
   // 显示原安排或只看变化而对照还没读到时登记读取：两个开关只改状态，读取统一由这里触发；读取失败后的重试走显式按钮。
   React.useEffect(() => {
     if ((displayBaseline || displayChangedOnly) && !facts.baselineLoaded) baselineSlice.request();
@@ -971,6 +993,7 @@ function PlanGantt({
           start: effectiveModel.start,
           end: effectiveModel.end,
         });
+        center.record();
       }
       measure();
     }
@@ -1209,25 +1232,20 @@ function PlanGantt({
             )}
           </div>
         )}
-      {data.gantt_graph.state === 'available' &&
-        data.gantt_graph.nodes_complete === false &&
-        (graphSlice.error || graphSlice.loading) && (
-          <div
-            className="wb-surface-body plan-read-state"
-            data-plan-graph-state={graphSlice.error ? 'error' : 'loading'}
-          >
-            {graphSlice.error ? (
-              <>
-                <ErrorBox error={graphSlice.error} />
-                <Button icon="refresh-cw" onClick={graphSlice.request}>
-                  重试加载工序关联
-                </Button>
-              </>
-            ) : (
-              <p className="plan-muted">正在加载关键链与工序关联…</p>
-            )}
-          </div>
-        )}
+      {data.gantt_graph.nodes_complete === false && (graphSlice.error || graphSlice.loading) && (
+        <div className="wb-surface-body plan-read-state" data-plan-graph-state={graphSlice.error ? 'error' : 'loading'}>
+          {graphSlice.error ? (
+            <>
+              <ErrorBox error={graphSlice.error} />
+              <Button icon="refresh-cw" onClick={graphSlice.request}>
+                重试加载工序关联
+              </Button>
+            </>
+          ) : (
+            <p className="plan-muted">正在加载关键链与工序关联…</p>
+          )}
+        </div>
+      )}
       <GanttGraphLayer.Controls
         graph={data.gantt_graph}
         onChange={setChainEnabled}
@@ -1246,6 +1264,7 @@ function PlanGantt({
             left={renderLeft}
             onPan={(left) => {
               board.current.scrollLeft = Math.max(0, left);
+              center.record();
               measure();
             }}
           />
@@ -1259,6 +1278,7 @@ function PlanGantt({
           aria-label={M.kindLabels[mode] + '甘特时间轴'}
           onScroll={() => {
             setPick(null);
+            center.record();
             if (frame.current) cancelAnimationFrame(frame.current);
             frame.current = requestAnimationFrame(measure);
           }}
@@ -1481,27 +1501,16 @@ function PlanGantt({
             )}
             {!effectiveModel.rows.length && (
               <div style={{ position: 'sticky', left: 0, width: position.width }}>
-                <WorkbenchControls.EmptyState
-                  kind={query || effectiveChangedOnly ? 'filtered' : 'empty'}
-                  title={
-                    effectiveChangedOnly
-                      ? '当前范围没有匹配的变更工序。'
-                      : query
-                        ? '没有匹配的工序。'
-                        : '所选时间范围内没有工序。'
-                  }
-                  action={
-                    query || effectiveChangedOnly ? (
-                      <Button
-                        onClick={() => {
-                          onQuery('');
-                          setChangedOnly(false);
-                        }}
-                      >
-                        清除筛选
-                      </Button>
-                    ) : undefined
-                  }
+                <GanttEmpty
+                  count={model.tasks.length}
+                  mode={mode}
+                  hasQuery={hasQuery}
+                  changedOnly={effectiveChangedOnly}
+                  onModeChange={onModeChange}
+                  onClear={() => {
+                    onQuery('');
+                    setChangedOnly(false);
+                  }}
                 />
               </div>
             )}
@@ -1597,5 +1606,5 @@ function PlanGantt({
   );
 }
 const PlanGanttSource = Source;
-export { GroupLabel, PlanGantt, PlanGanttSource };
+export { GanttEmpty, GroupLabel, PlanGantt, PlanGanttSource };
 export default PlanGantt;

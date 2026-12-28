@@ -4,13 +4,12 @@ import { Pager, Button } from './ResourceControls.jsx';
 import M from './RunCandidateModel.js';
 import T from './WorkbenchTerms.js';
 import RunDecisionRecommendation from './RunDecisionRecommendation.jsx';
-import { Reasons } from './RunReasons.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import RunDecisionAPI from './RunDecisionAPI.js';
 import { useQuery } from './shared/session/query.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 
-const queryKeys = ['completion_filter', 'sort', 'order', 'page', 'size', 'snapshot_ref'];
+const queryKeys = ['completion_filter', 'sort', 'order', 'page', 'size'];
 const filters = [
   ['all', '全部批次'],
   ['complete', '工序已排齐'],
@@ -249,12 +248,11 @@ function Pane({ result, stale, query, onQuery, onSupport, enabled }) {
   const q = RunDecisionAPI.completionScope(runRef, { ...stored, ...shared }),
     key = JSON.stringify(q);
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const read = useQuery(
-    (signal) => RunDecisionAPI.completionBatches(runRef, q, signal),
-    [runRef, key, result.meta.snapshot_ref],
-    { enabled: enabled && !stale, keep: runRef + ':completion:' + q.selected_candidate_ref },
-  );
-  // detail 是展示值：本面板换筛选的读取进行中继续显示上一次结果。依据跳转、翻页和续票只认 liveDetail——
+  const read = useQuery((signal) => RunDecisionAPI.completionBatches(runRef, q, signal), [runRef, key, result], {
+    enabled: enabled && !stale,
+    keep: runRef + ':completion:' + q.selected_candidate_ref,
+  });
+  // detail 是展示值：本面板换筛选的读取进行中继续显示上一次结果。依据跳转和翻页只认 liveDetail——
   // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。筛选、顺序与刷新在过渡展示期间同样锁住。
   const detail = read.shown,
     data = detail && detail.data,
@@ -262,8 +260,6 @@ function Pane({ result, stale, query, onQuery, onSupport, enabled }) {
     support = liveDetail ? onSupport : null;
   function apply(change, paging = false) {
     const next = { ...q, ...change, page: paging ? change.page : 1 };
-    delete next.snapshot_ref;
-    if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
   }
   // 用户改工序安排筛选、批次顺序、翻页或每页条数：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新只回第 1 页重读，不解锁。
@@ -323,7 +319,6 @@ function Pane({ result, stale, query, onQuery, onSupport, enabled }) {
       {data && (
         <>
           <Summary data={data} definitions={overview.metric_definitions} onSupport={support} />
-          <Reasons rows={detail.warnings} />
           <p className="rc-muted rd-impact-basis">本表统计排进计划的工序；现场完工进度见现场记录。</p>
           {data.items.length ? (
             <Table data={data} definitions={overview.metric_definitions} onSupport={support} />

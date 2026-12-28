@@ -2,15 +2,14 @@ import APSProcessAPI from './ProcessAPI.js';
 import P from './ProcessContract.js';
 import D from './ProcessRouteDraft.js';
 import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
+import C from './resource-contract.js';
 import { failure, isBlankPySpace } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
-import { rejectSent } from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 // The op_type page caps at 200 rows (core/models/workbench_resource_query.py), so a single read is the whole candidate list it can offer.
@@ -25,7 +24,6 @@ function Preview({ result }) {
   return (
     <section data-process-preview>
       <h3>路线预检</h3>
-      <Issues issues={result.warnings} />
       <p role="status">
         {d.can_confirm_route ? '路线检查通过。' : '路线存在待处理问题。'} 工序 {d.counts.operations} · 已识别{' '}
         {d.counts.recognized} · 未识别 {d.counts.unknown}
@@ -138,12 +136,11 @@ function Preview({ result }) {
 const openingText = (data, rows) =>
   rows.length ? D.serialize(rows) : data.fields.route_raw === null ? '' : data.fields.route_raw;
 const openingRows = (rows) => (rows.length ? rows : [{ seq: '', op_type_name: '' }]);
-// context 是路线草稿依据的那次详情读取；basis 是 ProcessDetail 持有的这道零件的权威详情读取，现值与 context 不同、且到达时决定留待核对，就是待核对。
-// 路线预检与解析消费读快照票，确认消费预检签出的票。settlement 是 ProcessDetail 对这次保存回执的写后读结算，读回后由它关窗。
+// context 是路线草稿依据的那次详情读取；partSnapshot 是 ProcessDetail 持有的这道零件的权威详情读取，现值与 context 不同、且到达时决定留待核对，就是待核对。
+// 路线预检与解析消费详情的版本戳（meta.source_stamp），确认提交预检返回的 preview_ref。settlement 是 ProcessDetail 对这次保存回执的写后读结算，读回后由它关窗。
 function ProcessRouteEntry({
-  basis,
+  partSnapshot,
   command,
-  guardOwner,
   onClose,
   onDirty,
   onReloadPart,
@@ -153,9 +150,9 @@ function ProcessRouteEntry({
   disabled,
   subjectRetired,
 }) {
-  const [context, setContext] = React.useState(basis.current);
-  const current = basis.current,
-    loadFailed = basis.loadFailed;
+  const [context, setContext] = React.useState(partSnapshot.current);
+  const current = partSnapshot.current,
+    loadFailed = partSnapshot.loadFailed;
   const retired = Boolean(subjectRetired);
   const entity = context.data,
     sequence = React.useRef(0),
@@ -184,12 +181,13 @@ function ProcessRouteEntry({
     onDirty('route', !retired && draftText !== baselineDraft.current);
   }, [draftText, context, retired, onDirty]);
   const stageCommand = command.action === 'route_confirm' ? command : null;
-  const preview = E.useStagePreview(command, stageCommand, guardOwner, active ? entity.ref : null);
+  const preview = E.useStagePreview(command, stageCommand, active ? entity.ref : null);
   const [localBusy, setLocalBusy] = React.useState(false);
   const [localError, setLocalError] = React.useState(null);
   const [parseResult, setParseResult] = React.useState(null);
   const [refreshed, setRefreshed] = React.useState(false);
   const [discarded, setDiscarded] = React.useState([]);
+  const [staleContext, setStaleContext] = React.useState(null);
   // 宿主发布的新读取只在到达时决定一次（见下方 effect），checked 记下决定留待核对的那份；自动接纳的读取不挂核对、不算差异。
   const [checked, setChecked] = React.useState(null);
   const review = current !== context && current === checked ? current : null;
@@ -204,8 +202,8 @@ function ProcessRouteEntry({
     preview.loading || localBusy || Boolean(reloadingPart) || settlement.loading || Boolean(command.refreshing);
   const closeLocked = command.busy || busy;
   const blocked = disabled || command.busy || done,
-    editLocked = blocked || retired || Boolean(command.unconfirmed);
-  const stale = !command.ledger.usable(context, context.meta.snapshot_ref);
+    editLocked = blocked || retired;
+  const stale = Boolean(staleContext === context || stageCommand?.stale);
   // Read the op_type catalog once on entry so the row inputs can suggest real names. Free text stays allowed and
   // the server route preflight remains the only authority on what is recognized.
   const id = React.useId(),
@@ -237,26 +235,18 @@ function ProcessRouteEntry({
   }
   React.useEffect(() => () => abort(), []);
   React.useEffect(() => {
-    if (!command.unconfirmed) invalidate();
+    invalidate();
   }, [disabled, active]);
   // 别处发布的新读取到达：窗口收起、草稿未动、没有预检/解析/错误、依据未被判过期时直接接纳；
   // 否则记成待核对，撤下建在旧读取上的预检与合并，等用户核对。本窗刷新来的读取随发布就由 reloadDetail 决定接纳或待核对，不经这里。
   React.useLayoutEffect(() => {
     if (current === context || current === checked) return;
-    if (
-      !active &&
-      !command.unconfirmed &&
-      !stale &&
-      draftText === baselineDraft.current &&
-      !published &&
-      !parseResult &&
-      !shownError
-    ) {
+    if (!active && !stale && draftText === baselineDraft.current && !published && !parseResult && !shownError) {
       acceptFresh(current);
       return;
     }
     setChecked(current);
-    if (!command.unconfirmed) invalidate();
+    invalidate();
     setMergeReview(null);
     setMergeChoices({});
   }, [current]);
@@ -274,21 +264,21 @@ function ProcessRouteEntry({
     setMergeReview(null);
     setMergeChoices({});
   }
-  function effectivePreviewBody(snapshot) {
+  function effectivePreviewBody(sourceStamp) {
     if (draftText === baselineDraft.current && entity.fields.route_raw !== null && initialRows.current.length > 0) {
-      return P.previewBody('text', entity.fields.route_raw, rows, snapshot);
+      return P.previewBody('text', entity.fields.route_raw, rows, sourceStamp);
     }
     if (useLiteralText) {
-      return P.previewBody('text', routeRaw, rows, snapshot);
+      return P.previewBody('text', routeRaw, rows, sourceStamp);
     }
-    return P.previewBody('rows', routeRaw, rows, snapshot);
+    return P.previewBody('rows', routeRaw, rows, sourceStamp);
   }
   function recordError(error) {
     setLocalBusy(false);
     setParseResult(null);
     setLocalError(error);
   }
-  async function close() {
+  function close() {
     if (closeLocked) return;
     if (done) {
       abort();
@@ -296,10 +286,6 @@ function ProcessRouteEntry({
       command.reset();
       onClose({ resetDone: true });
       return;
-    }
-    if (command.unconfirmed) {
-      if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-      command.abandon();
     }
     abort();
     preview.cancel();
@@ -309,11 +295,11 @@ function ProcessRouteEntry({
     edited();
     setRows((current) => current.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   }
-  async function parsedDraft(snapshot) {
+  async function parsedDraft(sourceStamp, ownerRead) {
     const controller = new AbortController();
     request.current = controller;
     try {
-      const body = effectivePreviewBody(snapshot);
+      const body = effectivePreviewBody(sourceStamp);
       const response = await APSProcessAPI.routePreview(entity.ref, body, controller.signal);
       if (controller.signal.aborted || request.current !== controller) return null;
       if (!response.data.can_confirm_route) {
@@ -325,7 +311,7 @@ function ProcessRouteEntry({
       return response.data.operations.map((row) => ({ seq: String(row.sequence), op_type_name: row.op_type_name }));
     } catch (error) {
       if (controller.signal.aborted) return null;
-      rejectSent(command.ledger, snapshot, error);
+      if (C.stale(error)) setStaleContext(ownerRead);
       throw error;
     } finally {
       if (request.current === controller) request.current = null;
@@ -356,7 +342,7 @@ function ProcessRouteEntry({
     invalidate();
     setLocalBusy(true);
     try {
-      const parsed = await parsedDraft(context.meta.snapshot_ref);
+      const parsed = await parsedDraft(context.meta.source_stamp, context);
       if (!parsed) return;
       setRows(parsed.map((row) => ({ ...row, key: ++sequence.current })));
       if (next === 'text') setRouteRaw(D.serialize(parsed));
@@ -380,6 +366,7 @@ function ProcessRouteEntry({
     setRouteRaw(text);
     setProjectedRows(mergedRows);
     setContext(target);
+    setStaleContext(null);
     setMergeReview(null);
     setMergeChoices({});
     invalidate();
@@ -397,6 +384,7 @@ function ProcessRouteEntry({
     setRouteRaw(text);
     setProjectedRows(latest.length ? latest : null);
     setContext(target);
+    setStaleContext(null);
     setMergeReview(null);
     setMergeChoices({});
     invalidate();
@@ -406,6 +394,7 @@ function ProcessRouteEntry({
   function acceptNonRouteRefresh(target) {
     const advanced = E.advancedDetail(context, target) || stale;
     setContext(target);
+    setStaleContext(null);
     setMergeReview(null);
     setMergeChoices({});
     invalidate();
@@ -444,7 +433,7 @@ function ProcessRouteEntry({
     setLocalError(null);
     setParseResult(null);
     try {
-      const parsed = await parsedDraft(review.meta.snapshot_ref);
+      const parsed = await parsedDraft(review.meta.source_stamp, review);
       if (!parsed) return;
       const merged = D.merge(initialRows.current, parsed, latest);
       if (merged.conflicts.length) {
@@ -460,7 +449,8 @@ function ProcessRouteEntry({
   }
   async function preflight() {
     if (blocked || retired || review || loadFailed || stale || busy) return;
-    const sent = context.meta.snapshot_ref;
+    const ownerRead = context;
+    const sent = ownerRead.meta.source_stamp;
     await preview.run(
       async (signal) => {
         abort();
@@ -469,7 +459,7 @@ function ProcessRouteEntry({
         setParseResult(null);
         const body = effectivePreviewBody(sent);
         const response = await APSProcessAPI.routePreview(entity.ref, body, signal);
-        const { snapshot_ref, ...route } = body;
+        const { source_stamp, ...route } = body;
         return { response, route };
       },
       {
@@ -477,7 +467,9 @@ function ProcessRouteEntry({
           setRefreshed(false);
           setDiscarded([]);
         },
-        onError: (err) => rejectSent(command.ledger, sent, err),
+        onError: (err) => {
+          if (C.stale(err)) setStaleContext(ownerRead);
+        },
       },
     );
   }
@@ -523,7 +515,8 @@ function ProcessRouteEntry({
     (Boolean(reloadingPart) ||
       loadFailed ||
       Boolean(shownError) ||
-      (review ? !basis.usable(review.meta.snapshot_ref) : stale || stageCommand?.stale));
+      stale ||
+      Boolean(review && staleContext === review));
   const preflightReason =
     retiredReason ||
     (busy
@@ -552,18 +545,12 @@ function ProcessRouteEntry({
                 : !affected.every((row) => discarded.includes(row.ref))
                   ? '请明确勾选解除所有受影响的外协组。'
                   : '');
-  async function replayRoute() {
-    if (blocked || busy || !command.unconfirmed) return;
-    setLocalError(null);
-    preview.clearError();
-    await command.replay();
-  }
   async function save() {
-    if (command.unconfirmed || blocked || retired || busy || saveReason) return;
+    if (blocked || retired || busy || saveReason) return;
     setLocalError(null);
     preview.clearError();
-    await command.submit('process', 'route_confirm', entity.ref, published.response.data.write_context, {
-      route: published.route,
+    await command.submit('process', 'route_confirm', entity.ref, {
+      preview_ref: published.response.data.preview_ref,
       discard_group_refs: discarded,
     });
   }
@@ -589,23 +576,16 @@ function ProcessRouteEntry({
             >
               预检路线
             </Button>
-            <CommandAction
-              pending={active && command.unconfirmed}
-              busy={command.busy}
-              locked={blocked || busy}
-              onReplay={replayRoute}
+            <Button
+              busy={active && command.busy}
+              icon="save"
+              className="btn primary"
+              disabled={blocked || busy || retired}
+              reason={saveReason}
+              onClick={save}
             >
-              <Button
-                busy={active && command.busy}
-                icon="save"
-                className="btn primary"
-                disabled={blocked || busy || retired}
-                reason={saveReason}
-                onClick={save}
-              >
-                保存路线
-              </Button>
-            </CommandAction>
+              保存路线
+            </Button>
           </>
         }
       >
@@ -768,7 +748,7 @@ function ProcessRouteEntry({
             <E.Review
               before={context.data}
               after={review.data}
-              disabled={blocked || busy || !basis.usable(review.meta.snapshot_ref)}
+              disabled={blocked || busy || staleContext === review}
               onAccept={acceptLatest}
             />
           )}

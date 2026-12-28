@@ -94,23 +94,6 @@ function samePeriods(a, b) {
     return p === q || Boolean(p && q && p.start === q.start && p.end === q.end && p.day_offset === q.day_offset);
   });
 }
-function sameMultiset(a, b, sameItem) {
-  if (a === b) return true;
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  const used = new Array(b.length).fill(false);
-  for (const left of a) {
-    let matched = false;
-    for (let i = 0; i < b.length; i++) {
-      if (!used[i] && sameItem(left, b[i])) {
-        used[i] = true;
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) return false;
-  }
-  return true;
-}
 function sameFieldValue(kind, a, b) {
   if (kind === 'number') return sameNumText(a, b);
   if (kind === 'trim') return sameTrimText(a, b);
@@ -333,7 +316,6 @@ const APSContractKit = {
   sameLocalTimeText,
   sameRefSet,
   samePeriods,
-  sameMultiset,
   sameFieldValue,
   reconcileDraft,
   reconcileNotice,
@@ -376,7 +358,6 @@ export {
   sameLocalTimeText,
   sameRefSet,
   samePeriods,
-  sameMultiset,
   sameFieldValue,
   reconcileDraft,
   reconcileNotice,

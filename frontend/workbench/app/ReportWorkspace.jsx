@@ -2,7 +2,6 @@ import React from './shared/runtime/react.js';
 import { Scope, Tabs, Sort, Page } from './ReportControls.jsx';
 import { useQuery } from './shared/session/query.js';
 import { useAsyncAction } from './shared/session/async-action.js';
-import { readPagedPage } from './shared/session/paged-read.js';
 import { Table, Metrics } from './ReportTable.jsx';
 import ReportAPI from './ReportAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -67,51 +66,33 @@ function Workspace({
   const exportStale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const [resourceView, setResourceView] = React.useState(initialResourceView);
   const [detailView, setDetailView] = React.useState(initialDetailView);
+  const [detailNotice, setDetailNotice] = React.useState(null);
   const [lastChoices, setLastChoices] = React.useState({});
   // 改变侧栏记忆键（范围、专题、查看状态、所选工序、图表与目录开合、资源工时与详情分页）的用户操作同步解开本条目的侧栏锁。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const input = { ...scope, ...state };
-  const settled = React.useRef(null);
   const inputKey = JSON.stringify(input);
   // 同一专题内翻页、排序、改筛选、刷新的读取期间，主表、指标条和已展开的图表继续显示上一次读回的结果（request.shown），
-  // 已打开的工序详情按它的快照票继续显示；换专题清空上一专题的画面。换范围时 changeScope 先收起详情。
-  const request = useQuery(
-    async (signal) => {
-      if (
-        settled.current &&
-        settled.current.scope === scope &&
-        settled.current.key === inputKey &&
-        settled.current.revision === revision
-      ) {
-        const hit = settled.current.response;
-        settled.current = null;
-        return hit;
-      }
-      const { response, page: resolvedPage } = await readPagedPage({
-        page: state.page,
-        snapshotRef: state.snapshot_ref,
-        load: (targetPage, snapshotRef) =>
-          ReportAPI.read(
-            { ...scope, ...state, page: targetPage, ...(snapshotRef ? { snapshot_ref: snapshotRef } : {}) },
-            signal,
-          ),
-      });
-      if (!signal.aborted && resolvedPage !== state.page) {
-        const nextState = { ...state, page: resolvedPage };
-        settled.current = { scope, key: JSON.stringify({ ...scope, ...nextState }), revision, response };
-        setState(nextState);
-      }
-      return response;
-    },
-    [scope, inputKey, revision],
-    { keep: state.topic },
-  );
+  // 已打开的工序详情按其版本戳与截至时间继续显示；换专题清空上一专题的画面。换范围时 changeScope 先收起详情。
+  const request = useQuery((signal) => ReportAPI.read(input, signal), [scope, inputKey, revision], {
+    keep: state.topic,
+  });
   // response / data 是当前读取身份的结果：翻页、排序、换专题、导出、钻取、行详情、资源工时筛选与翻页都只消费它，
   // 读取进行中或还没有结果（locked）时一律禁用。view 只给静态画面显示用。
   const response = request.result,
     data = response && response.data,
     shown = request.shown,
     view = shown && shown.data;
+  const settledTable = data
+    ? {
+        topic: data.topic,
+        page: data.page.number,
+        size: data.page.size,
+        sort: data.page.sort[0].field,
+        direction: data.page.sort[0].direction,
+      }
+    : null;
+  const effectiveTable = settledTable || state;
   // 同一道工序可以有多条报工。详情按工序查询；逐次报工专题必须按报工编号精准匹配，没有报工编号时不误标首条。
   const selectedRow =
     selected &&
@@ -122,7 +103,7 @@ function Workspace({
         : null
       : view.rows.find((row) => row.operation_ref === selected));
   const locked = request.loading || !response;
-  // 其他报表绑主表最近一次落定的读取（所读范围与快照票），不跟专题保留值走：只切专题、翻页、排序或原地刷新的读取期间
+  // 其他报表绑主表最近一次落定的读取（所读范围、截至时间与版本戳），不跟专题保留值走：只切专题、翻页、排序或原地刷新的读取期间
   // 沿用上一次落定的那次，目录不卸载、画面原地不动，只随 parentBusy 锁住动作；读取失败或换范围（changeScope）时放弃。
   // 当前结果就是最新的落定读取，渲染时就地取用；状态只把它记下，供下一轮读取期间沿用。
   const [catalogRead, setCatalogRead] = React.useState(null);
@@ -152,14 +133,8 @@ function Workspace({
   function pageContext() {
     return {
       scope: savedScope(),
-      topic: data.topic,
-      table: {
-        topic: data.topic,
-        page: data.page.number,
-        size: data.page.size,
-        sort: data.page.sort[0].field,
-        direction: data.page.sort[0].direction,
-      },
+      topic: settledTable.topic,
+      table: settledTable,
       selected,
       ...(selectedReport ? { selectedReport } : {}),
       chartsOpen,
@@ -176,21 +151,28 @@ function Workspace({
   const changeScope = (next) => {
     unlockSidebar();
     setScope(next);
-    setState((old) => ({ ...old, page: 1, snapshot_ref: undefined }));
+    setState((old) => ({ ...(settledTable || old), page: 1 }));
     setSelection(EMPTY_SELECTION);
+    setDetailNotice(null);
     setCatalog(false);
     setCatalogRead(null);
   };
   const changePage = (patch) => {
     unlockSidebar();
-    setState((old) => ({ ...old, ...patch, snapshot_ref: response.meta.snapshot_ref }));
+    setState((old) => ({ ...(settledTable || old), ...patch }));
     setSelection(EMPTY_SELECTION);
+    setDetailNotice(null);
   };
   const selectOperation = (selected, selectedReport = null) => {
     unlockSidebar();
     setSelection(normalizeSelection(selected, selectedReport));
+    setDetailNotice(null);
     if (selected !== null) setDetailView({ page: 1, size: 10 });
   };
+  const handleDetailOutOfScope = React.useCallback((message) => {
+    setSelection(EMPTY_SELECTION);
+    setDetailNotice(message || '这道工序不在当前筛选结果里，请刷新列表或调整筛选条件后重新选择。');
+  }, []);
   const toggleCharts = (open) => {
     unlockSidebar();
     setChartsOpen(open);
@@ -209,11 +191,12 @@ function Workspace({
   };
   const changeTopic = (topic) => changePage({ topic, sort: ReportAPI.sorts[topic][0], page: 1 });
   function reload() {
-    setState((old) => ({ ...old, page: 1, snapshot_ref: undefined }));
+    setDetailNotice(null);
+    setState((old) => ({ ...(settledTable || old), page: 1 }));
     refresh();
   }
-  // 导出按当前结果读回的范围（requestScope，含所读计划）绑定所读版本；工序详情绑屏上那次结果（shown）的范围与票，
-  // 其他报表绑最近一次落定的读取（catalogBasis）。
+  // 导出按当前结果读回的范围（requestScope，含所读计划）、实返分页排序（settledTable）与版本戳绑定所读版本；
+  // 工序详情绑屏上那次结果（shown），其他报表绑最近一次落定的读取（catalogBasis）。
   function download(exportFormat) {
     if (exportStale) return;
     const total = data.page.total;
@@ -222,9 +205,9 @@ function Workspace({
         data.exports.url,
         {
           ...ReportAPI.requestScope(data.scope),
-          ...state,
-          topic: data.topic,
-          snapshot_ref: response.meta.snapshot_ref,
+          ...settledTable,
+          as_of: response.meta.as_of,
+          source_stamp: response.meta.source_stamp,
           format: exportFormat,
         },
         signal,
@@ -246,7 +229,7 @@ function Workspace({
   const go = (target, resume = false) => {
     if (!resume && initialContext.return_to && initialContext.return_to.view === target)
       return onNav(target, initialContext.return_to.context);
-    const context = { scope: savedScope(), topic: state.topic };
+    const context = { scope: savedScope(), topic: effectiveTable.topic };
     onNav(target, { ...context, return_to: { view: mode, context: pageContext() } }, resume);
   };
   function drill(topic, patch) {
@@ -397,6 +380,11 @@ function Workspace({
               {exported.notice}
             </p>
           )}
+          {detailNotice && (
+            <p className="rw-notice">
+              <output>{detailNotice}</output>
+            </p>
+          )}
           {request.loading && !shown && <EmptyState kind="loading" title="正在读取当前范围" />}
           <div
             id="report-topic-panel"
@@ -421,7 +409,7 @@ function Workspace({
                     <span>{view.page.total} 项</span>
                   </div>
                   <div className="rw-filters">
-                    <Sort topic={state.topic} state={state} onChange={changePage} disabled={locked} />
+                    <Sort topic={effectiveTable.topic} state={effectiveTable} onChange={changePage} disabled={locked} />
                     {!review && (
                       <label>
                         格式
@@ -476,10 +464,12 @@ function Workspace({
                       input={{
                         ...ReportAPI.requestScope(view.scope),
                         topic: view.topic,
-                        snapshot_ref: shown.meta.snapshot_ref,
+                        as_of: shown.meta.as_of,
+                        source_stamp: shown.meta.source_stamp,
                       }}
                       busy={locked}
                       onClose={() => selectOperation(null)}
+                      onOutOfScope={handleDetailOutOfScope}
                       view={detailView}
                       onView={setDetailView}
                       onOpenOperation={navigateOperation}
@@ -512,7 +502,8 @@ function Workspace({
               (catalogBasis ? (
                 <ReportCatalog
                   scope={ReportAPI.requestScope(catalogBasis.data.scope)}
-                  snapshot={catalogBasis.meta.snapshot_ref}
+                  asOf={catalogBasis.meta.as_of}
+                  sourceStamp={catalogBasis.meta.source_stamp}
                   parentBusy={locked}
                   onNavigate={navigateDiagnosisTarget}
                 />

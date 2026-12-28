@@ -2,7 +2,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { failure, trimPySpace } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 const stages = [
   ['', '全部', 'total'],
   ['route', '待完善路线', 'route'],
@@ -28,7 +28,7 @@ function groupCycle(row, groups) {
   const group = groups.get(row.external_group_ref);
   return '整组 ' + String(group.total_days) + ' 天 · 工序 ' + group.start_sequence + ' 至 ' + group.end_sequence;
 }
-function previewBody(mode, routeRaw, rows, snapshot) {
+function previewBody(mode, routeRaw, rows, sourceStamp) {
   let body;
   if (mode === 'text') body = { mode, route_raw: routeRaw };
   else {
@@ -53,7 +53,7 @@ function previewBody(mode, routeRaw, rows, snapshot) {
     if (fields.length) throw failure('请核对逐行输入。', { fields: fields });
     body = { mode: 'rows', rows: input };
   }
-  if (snapshot) body.snapshot_ref = snapshot;
+  if (sourceStamp) body.source_stamp = sourceStamp;
   return body;
 }
 function sourceLabel(value) {

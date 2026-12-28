@@ -18,13 +18,14 @@ function sameScenario(a, b) {
     a.baseline.version === b.baseline.version
   );
 }
-function sameDraft(a, b) {
-  return (
-    a.draft_ref === b.draft_ref &&
-    a.revision === b.expected_revision &&
-    a.baseline.plan_ref === b.baseline.plan_ref &&
-    a.baseline.version === b.baseline.version
-  );
+function sameDraft(original, preview) {
+  if (original.draft_ref !== preview.draft_ref || original.revision !== preview.draft_revision) return false;
+  if (preview.validation.can_adopt === true) {
+    return (
+      original.baseline.plan_ref === preview.baseline.plan_ref && original.baseline.version === preview.baseline.version
+    );
+  }
+  return preview.validation.can_adopt === false;
 }
 function source(data) {
   return {
@@ -58,14 +59,13 @@ async function preview(original, signal) {
     original,
   );
 }
-async function adopt(previewData, writeToken, values, requestKey) {
+async function adopt(previewData, values, requestKey) {
   return commandReceipt(
     await T.command(
       BASE + previewData.scenario_ref + '/adopt',
       {
-        write_token: writeToken,
         request_key: requestKey,
-        input: values,
+        input: { preview_ref: previewData.preview_ref, ...values },
       },
       { timeout: 30000 },
     ),
@@ -79,20 +79,17 @@ async function previewSaveAndAdopt(original, signal) {
     { expected_revision: original.revision },
     { signal, timeout: 30000 },
   );
-  const out = { ...v.data, expected_revision: original.revision };
-  if (out.validation.can_adopt === true) {
-    check(sameDraft(original, out));
-  }
+  const out = v.data;
+  check(sameDraft(original, out));
   return out;
 }
-async function saveAndAdopt(previewData, writeToken, values, requestKey) {
+async function saveAndAdopt(previewData, values, requestKey) {
   return commandReceipt(
     await T.command(
       DRAFT_BASE + previewData.draft_ref + '/save-and-adopt',
       {
-        write_token: writeToken,
         request_key: requestKey,
-        input: values,
+        input: { preview_ref: previewData.preview_ref, ...values },
       },
       { timeout: 30000 },
     ),

@@ -187,11 +187,11 @@ function layoutPrepared(prepared, width, { collapsed = null, printing = false } 
       const ops = new Set();
       const recordCandidate = (item) => {
         ops.add(item.task.operation_ref);
-        SegmentLaneModel.recordCollapsedBar(collapsedBarGroups, item.task.row_ref, false, item, id);
+        SegmentLaneModel.recordCollapsedBar(collapsedBarGroups, item.task.row_ref, false, id);
       };
       const recordBaseline = (item) => {
         ops.add(item.comparison.operation_ref);
-        SegmentLaneModel.recordCollapsedBar(collapsedBarGroups, item.segment.row_ref, true, item, id);
+        SegmentLaneModel.recordCollapsedBar(collapsedBarGroups, item.segment.row_ref, true, id);
       };
       if (group.candidate) {
         for (const lane of group.candidate.normal) for (const item of lane) recordCandidate(item);

@@ -51,9 +51,7 @@ function TradeoffValue({ value, sideState, item }) {
 
 function formatMachineChangeOperation(op) {
   const step = [op.sequence, op.process_label].filter((v) => v !== null && v !== undefined && v !== '').join(' ');
-  const piece =
-    op.piece_id !== null && op.piece_id !== undefined && op.piece_id !== '' ? '（分件 ' + op.piece_id + '）' : '';
-  return [op.batch_id, step + piece].filter(Boolean).join(' · ');
+  return [op.batch_id, step].filter(Boolean).join(' · ');
 }
 
 function supportIdentityKey(target) {

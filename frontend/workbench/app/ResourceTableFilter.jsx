@@ -52,13 +52,9 @@ function ResourceTableFilter({
     ruleError = preparedRule.error;
   const selectedKeys = prepared.keys;
   const needed = !!queryText || selectedKeys.size > 0;
-  const snapshot = request.snapshot_ref || (result && result.meta.snapshot_ref);
-  // List filtering and paging cannot invalidate the menu's own facet snapshot or complete key set.
   // 全部匹配值只在用得上（needed）时读；同一个 keysKey 下改勾选让它暂时用不上再用上，是同一读取身份，沿用已读到的结果不重读。
-  const keysKey = snapshot
-    ? M.signature({ kind, column: column.key, scopeKey, query: queryText, snapshot, version })
-    : '';
-  const keysQuery = { scope: baseScope, column: column.key, query: queryText, size: pageSize, snapshot_ref: snapshot };
+  const keysKey = result ? M.signature({ kind, column: column.key, scopeKey, query: queryText, version }) : '';
+  const keysQuery = { scope: baseScope, column: column.key, query: queryText, size: pageSize };
   const keyRead = useQuery((signal) => facetSource(kind).facetSelection(kind, keysQuery, signal), [keysKey], {
     enabled: !!keysKey && needed,
   });
@@ -189,7 +185,7 @@ function ResourceTableFilter({
     setVersion((value) => value + 1);
   }
   function changePage(number) {
-    setRequest({ ...request, page: number, snapshot_ref: result.meta.snapshot_ref });
+    setRequest({ ...request, page: number });
   }
   function commitChange(makeRule, dismiss) {
     try {
@@ -315,16 +311,6 @@ function ResourceTableFilter({
             );
           })}
       </div>
-      {[result, needed && keyResult].filter(Boolean).map(
-        (item, group) =>
-          item.warnings.length > 0 && (
-            <div key={group} role="status" className="wb-filter-pop-warnings">
-              {item.warnings.map((warning, index) => (
-                <div key={index}>{warning.message}</div>
-              ))}
-            </div>
-          ),
-      )}
       <div className="wb-filter-pop-pager">
         <span className="muted wb-filter-pop-pager-note">{data ? '列值分页' : '列值尚未读取'}</span>
         <Button

@@ -179,17 +179,10 @@ function Batches({ data, onBatch, onLast, busy, onDiagnosisTarget }) {
                       icon="locate"
                       className="mini"
                       disabled={busy}
-                      aria-label={
-                        '定位末端工序 ' +
-                        row.batch_id +
-                        ' ' +
-                        task.sequence +
-                        (task.piece_id ? ' ' + task.piece_id : '')
-                      }
+                      aria-label={`定位末端工序 ${row.batch_id} ${task.sequence}`}
                       onClick={() => onLast(task)}
                     >
                       {M.number(task.sequence)} {task.process_label}
-                      {task.piece_id && ' · ' + task.piece_id}
                     </Button>
                   ))}
                 </td>

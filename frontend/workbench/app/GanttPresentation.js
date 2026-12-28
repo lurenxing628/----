@@ -74,16 +74,15 @@ const laneResourceKinds = { machine: ['operator'], operator: ['machine'], batch:
 function laneResource(mode, label) {
   return laneResourceKinds[mode].map(label).join(' / ');
 }
-// 条内第二行：批次视图的泳道已是批次，写资源和分件；设备或人员视图写批次、另一维资源和分件。
-function taskLines({ sequence, process, batch, piece, resource }, mode, width) {
+// 条内第二行：批次视图的泳道已是批次，写资源；设备或人员视图写批次和另一维资源。
+function taskLines({ sequence, process, batch, resource }, mode, width) {
   if (width < 28) return { primary: '', secondary: '' };
   return {
     primary:
       width < 75
         ? process
         : [sequence, process].filter((value) => value !== null && value !== undefined && value !== '').join(' '),
-    secondary:
-      width < 75 ? '' : (mode === 'batch' ? [resource, piece] : [batch, resource, piece]).filter(Boolean).join(' · '),
+    secondary: width < 75 ? '' : (mode === 'batch' ? [resource] : [batch, resource]).filter(Boolean).join(' · '),
   };
 }
 // 键盘焦点独立于当前选中和关键链，外框不覆盖任务本身的颜色与线型。

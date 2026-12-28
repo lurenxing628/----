@@ -34,7 +34,7 @@ const executionLabels = {
 const executionTexts = {
   execution_state: WorkbenchTerms.execution_states,
   data_quality: WorkbenchTerms.data_quality,
-  target_basis: { piece: '件', batch: '批' },
+  target_basis: { batch: '批' },
   completion_basis: { complete_reports: '逐次报工记录' },
 };
 // 候选的生成时执行记录读取时已按值域准入（facts/candidate_facts.py 的 _execution_at_generation，读不出记 null 并给缺项）；
@@ -93,18 +93,11 @@ function quantityLabel(task, key = 'quantity') {
           'execution_at_generation.target_quantity',
           'execution_at_generation.target_basis',
           'execution_at_generation',
-          'piece_id',
         ]
       : ['batch_quantity', 'batch'];
   const problem = fields.map((field) => task.data_gaps.find((item) => item.field === field)).find(Boolean);
   return problem ? problem.message : key === 'quantity' ? '生成时工序目标量缺少依据。' : '归档整批量缺少依据。';
 }
-const pieceLabel = (t) =>
-  t.piece_id === null
-    ? t.data_gaps.some((g) => g.field === 'piece_id')
-      ? '分件未记录'
-      : '共同工序'
-    : '分件 ' + t.piece_id;
 const operationSearchTerms = (row) => [
   row.operation_ref,
   row.batch_ref,
@@ -112,7 +105,6 @@ const operationSearchTerms = (row) => [
   row.part_label,
   row.sequence,
   row.process_label,
-  pieceLabel(row),
 ];
 // 一侧安排（候选或原安排）的搜索词：执行主体经 ArrangementExecutor（外协按这一侧冻结的外协供应商名、自制按设备人员名），另加各实占段的设备人员名。
 const sideSearchTerms = (side) =>
@@ -222,7 +214,6 @@ function title(t, segIndex = null) {
   return [
     t.batch_label,
     number(t.sequence) + ' · ' + t.process_label,
-    pieceLabel(t),
     '本工序目标量：' + quantityLabel(t) + ' · 归档整批量：' + quantityLabel(t, 'batch_quantity'),
     (seg ? SegmentLaneModel.segmentOrdinal(segIndex, t.occupied_segments.length, seg) : '') +
       WorkbenchFormat.rangeParts(start, end).text,
@@ -396,7 +387,6 @@ const RunCandidateModel = {
   title,
   laneLabel,
   specialLaneLabel,
-  pieceLabel,
   operationSearchTerms,
   sideSearchTerms,
   quantityLabel,
@@ -427,7 +417,6 @@ export {
   title,
   laneLabel,
   specialLaneLabel,
-  pieceLabel,
   operationSearchTerms,
   sideSearchTerms,
   quantityLabel,

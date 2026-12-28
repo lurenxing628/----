@@ -6,7 +6,7 @@ import { object, ref48, isDate, localTime, checker } from './shared/contract/kit
 
 const check = checker('历史资料读取不完整，请刷新后重试。', { code: 'invalid_response' });
 // 返回位置与条件明细只读，并随 onNavigate 经 history.pushState 结构化克隆，不另做深拷贝。
-// 历史条目状态：排产运行条目沿用排产记录状态（后端 RunState），采用条目恒为 committed（workbench_history_catalog_repo.py 写入），
+// 历史条目状态：排产运行条目沿用排产记录状态（后端 RunState），采用条目恒为 committed（ScheduleHistory 采用记录），
 // 两组取值不重叠。状态筛选的取值、条目列表与详情的状态文字都从这里取。
 const ADOPTED = 'committed';
 const states = ['all', ...Object.keys(WorkbenchTerms.run_statuses), ADOPTED];
@@ -30,7 +30,6 @@ const queryKeys = [
   'size',
   'condition_page',
   'condition_size',
-  'snapshot_ref',
 ];
 // 默认指标列表直接放进每份默认查询，冻结后谁也不能原地改它；切换指标一律生成新数组。
 const defaultMetrics = Object.freeze(['overdue_count', 'total_tardiness_hours', 'makespan_hours', 'elapsed_seconds']);
@@ -45,7 +44,7 @@ function sameMetricDefinition(a, b) {
   if (!hasA && !hasB) return true;
   return hasA && hasB && a.comparison_baseline === b.comparison_baseline;
 }
-const entryRef = (value) => typeof value === 'string' && /^(?:run:[a-f0-9]{48}|adoption:[a-f0-9]{32})$/.test(value);
+const entryRef = (value) => typeof value === 'string' && /^(?:run:[a-f0-9]{48}|plan:[a-f0-9]{48})$/.test(value);
 
 function scope(value = {}) {
   check(object(value) && Object.keys(value).every((key) => queryKeys.includes(key)), '筛选条件有误，请重新选择。');
@@ -67,7 +66,6 @@ function scope(value = {}) {
     size: 20,
     condition_page: 1,
     condition_size: 20,
-    snapshot_ref: null,
     ...value,
   };
   q.metric_keys = typeof q.metric_keys === 'string' ? q.metric_keys.split(',') : q.metric_keys;
@@ -97,11 +95,6 @@ function scope(value = {}) {
   );
   check(q.reference_run_ref === null || ref48(q.reference_run_ref), '请选择有效的对比基准。');
   check(q.selected_entry_ref === null || entryRef(q.selected_entry_ref), '请选择有效的历史记录。');
-  check(
-    q.snapshot_ref === null ||
-      (typeof q.snapshot_ref === 'string' && q.snapshot_ref.length > 0 && q.snapshot_ref.length <= 512),
-    '数据已更新，请刷新后重试。',
-  );
   check(
     (q.date_from === null && q.date_to === null) ||
       (isDate(q.date_from) && isDate(q.date_to) && q.date_from <= q.date_to),
@@ -174,17 +167,17 @@ function read(query = {}, signal) {
     timeout: 60000,
   });
 }
-// 附件、文件类型与魔数、文件名及其后缀由 transport.download 核对；这里只核对快照与行数两个业务头。
-async function historyExport(query, snapshotRef, format, signal, section = 'entries') {
+// 附件、文件类型与魔数、文件名及其后缀由 transport.download 核对；这里只核对时间与行数两个业务头。
+async function historyExport(query, asOf, sourceStamp, format, signal, section = 'entries') {
   check(
     ['csv', 'xlsx'].includes(format) &&
       ['entries', 'conditions', 'configurations', 'all'].includes(section) &&
       (section !== 'all' || format === 'xlsx'),
     '请选择有效的导出格式和内容。',
   );
-  const q = scope({ ...query, snapshot_ref: snapshotRef });
-  check(typeof q.snapshot_ref === 'string', '请先加载历史记录后再导出。');
-  const params = { ...q, format, section };
+  check(typeof asOf === 'string' && typeof sourceStamp === 'string', '请先加载历史记录后再导出。');
+  const q = scope(query);
+  const params = { ...q, as_of: asOf, source_stamp: sourceStamp, format, section };
   ['page', 'size', 'condition_page', 'condition_size'].forEach((key) => delete params[key]);
   const T = APSWorkbenchTransport,
     file = await T.download('/api/workbench/v1/scheduling/decision-history/export', params, {
@@ -192,7 +185,7 @@ async function historyExport(query, snapshotRef, format, signal, section = 'entr
       timeout: 60000,
       types: [T.types[format]],
     });
-  check(file.header('X-Workbench-Snapshot-Ref') === q.snapshot_ref, '数据已更新，请先刷新后再导出。');
+  check(file.header('X-Workbench-As-Of') === asOf, '数据已更新，请先刷新后再导出。');
   const rows = file.header('X-Workbench-Row-Count');
   check(
     rows !== null && /^[0-9]+$/.test(rows) && Number.isSafeInteger(Number(rows)),

@@ -18,7 +18,10 @@ const defaults = {
 };
 
 function input(value = {}) {
-  if (!object(value) || Object.keys(value).some((key) => !(key in defaults) && key !== 'snapshot_ref'))
+  if (
+    !object(value) ||
+    Object.keys(value).some((key) => !(key in defaults) && key !== 'as_of' && key !== 'source_stamp')
+  )
     throw failure('筛选条件不受支持，请重新选择。');
   const result = { ...defaults, ...value };
   if (
@@ -37,7 +40,8 @@ function input(value = {}) {
     !Number.isInteger(result.size) ||
     result.size < 1 ||
     result.size > 200 ||
-    (result.snapshot_ref !== undefined && (typeof result.snapshot_ref !== 'string' || !result.snapshot_ref))
+    (result.as_of !== undefined && (typeof result.as_of !== 'string' || !result.as_of)) ||
+    (result.source_stamp !== undefined && (typeof result.source_stamp !== 'string' || !result.source_stamp))
   )
     throw failure('筛选或记录编号无效，请核对后重试。');
   result.query = result.query.trim();
@@ -71,7 +75,7 @@ function initial(value) {
 }
 
 // checkSuggestionRef 是要后端核对“还在不在当前筛选结果里”的已选建议（不核对时传 null）：它只换回 checked_suggestion，
-// 不进筛选范围，也不进快照票绑定。它是宿主当前的选择，来源已准入（页面上下文经 initial 核对，或取自列表行的 suggestion_ref）。
+// 不进筛选范围。它是宿主当前的选择，来源已准入（页面上下文经 initial 核对，或取自列表行的 suggestion_ref）。
 async function readView(value, signal, checkSuggestionRef) {
   const wanted = input(value);
   if (checkSuggestionRef !== null) wanted.check_suggestion_ref = checkSuggestionRef;
@@ -80,18 +84,18 @@ async function readView(value, signal, checkSuggestionRef) {
 
 function samplePagingParams(paging = {}) {
   if (!object(paging)) throw failure('完工记录分页条件无效。');
-  const allowed = ['excluded_page', 'excluded_size', 'unbound_page', 'unbound_size', 'sample_ref'];
+  const allowed = ['excluded_page', 'excluded_size', 'sample_ref'];
   if (Object.keys(paging).some((key) => !allowed.includes(key))) throw failure('完工记录分页条件不受支持。');
   const result = {};
-  for (const key of ['excluded_page', 'unbound_page']) {
-    if (paging[key] === undefined) continue;
-    if (!Number.isInteger(paging[key]) || paging[key] < 1 || paging[key] > 1000000) throw failure('完工记录页码无效。');
-    result[key] = paging[key];
+  if (paging.excluded_page !== undefined) {
+    if (!Number.isInteger(paging.excluded_page) || paging.excluded_page < 1 || paging.excluded_page > 1000000)
+      throw failure('完工记录页码无效。');
+    result.excluded_page = paging.excluded_page;
   }
-  for (const key of ['excluded_size', 'unbound_size']) {
-    if (paging[key] === undefined) continue;
-    if (!Number.isInteger(paging[key]) || paging[key] < 1 || paging[key] > 100) throw failure('完工记录每页条数无效。');
-    result[key] = paging[key];
+  if (paging.excluded_size !== undefined) {
+    if (!Number.isInteger(paging.excluded_size) || paging.excluded_size < 1 || paging.excluded_size > 100)
+      throw failure('完工记录每页条数无效。');
+    result.excluded_size = paging.excluded_size;
   }
   if (paging.sample_ref !== undefined && paging.sample_ref !== null) {
     if (!ref48(paging.sample_ref)) throw failure('已选完工记录编号无效。');
@@ -102,7 +106,7 @@ function samplePagingParams(paging = {}) {
 
 async function detail(value, query, signal, paging = {}) {
   const wanted = input(query);
-  if (!ref48(value) || !wanted.snapshot_ref) throw failure('所选记录或数据版本缺失。');
+  if (!ref48(value) || !wanted.as_of || !wanted.source_stamp) throw failure('所选记录或数据版本缺失。');
   return APSWorkbenchTransport.read(
     base + '/' + value,
     { ...encode(wanted), ...samplePagingParams(paging) },
@@ -112,7 +116,8 @@ async function detail(value, query, signal, paging = {}) {
 
 async function sampleReports(value, sampleRef, query, signal) {
   const wanted = input(query);
-  if (!ref48(value) || !ref48(sampleRef) || !wanted.snapshot_ref) throw failure('所选完工记录或数据版本缺失。');
+  if (!ref48(value) || !ref48(sampleRef) || !wanted.as_of || !wanted.source_stamp)
+    throw failure('所选完工记录或数据版本缺失。');
   return APSWorkbenchTransport.read(base + '/' + value + '/samples/' + sampleRef + '/reports', encode(wanted), {
     signal,
   });
@@ -157,7 +162,6 @@ async function download(result, value, format, signal) {
     types: [APSWorkbenchTransport.types[format]],
   });
   if (
-    file.header('X-Workbench-Snapshot-Ref') !== result.meta.snapshot_ref ||
     file.header('X-Workbench-As-Of') !== result.meta.as_of ||
     file.header('X-Workbench-Row-Count') !== String(result.data.page.total)
   )

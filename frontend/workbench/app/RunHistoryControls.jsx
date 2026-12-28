@@ -10,12 +10,7 @@ const timeLabel = (v) => WorkbenchFormat.dateTime(v);
 const number = (v) => WorkbenchFormat.number(v, { digits: 0 });
 function ErrorBox({ error }) {
   if (!error) return null;
-  return (
-    <>
-      {error.code === 'snapshot_stale' && <strong>数据已更新。</strong>}
-      <WorkbenchError error={error} fallback="排产记录读取失败，请重新查询。" />
-    </>
-  );
+  return <WorkbenchError error={error} fallback="排产记录读取失败，请重新查询。" />;
 }
 function Filters({ value, busy, onApply }) {
   const [draft, setDraft] = React.useState(value),
@@ -32,7 +27,6 @@ function Filters({ value, busy, onApply }) {
     e.preventDefault();
     try {
       const q = { ...draft, page: 1 };
-      delete q.snapshot_ref;
       if (!q.accepted_from && !q.accepted_to) {
         delete q.accepted_from;
         delete q.accepted_to;
@@ -55,7 +49,11 @@ function Filters({ value, busy, onApply }) {
             disabled={busy}
             onChange={(e) => set({ state: e.target.value })}
           >
-            {[['all', '全部状态'], ...Object.entries(WorkbenchTerms.run_statuses)].map(([state, label]) => (
+            {[
+              ['all', '全部状态'],
+              ['complete', WorkbenchTerms.run_statuses.complete],
+              ['partial', WorkbenchTerms.run_statuses.partial],
+            ].map(([state, label]) => (
               <option key={state} value={state}>
                 {label}
               </option>
@@ -262,6 +260,46 @@ function Table({ runs, busy, onOpen }) {
     </div>
   );
 }
+function SessionBanner({ activeRun, failures = [], onInspect }) {
+  if (!activeRun && !failures.length) return null;
+  return (
+    <section className="rh-session-banner" aria-label="本次会话排产动态" data-run-session-banner>
+      {activeRun && (
+        <div className="rh-session-item" data-run-ref={activeRun.run_ref} data-run-state={activeRun.state}>
+          <div className="rh-session-copy">
+            <strong>{WorkbenchTerms.run_status(activeRun.state)}</strong>
+            <span>
+              提交于 {timeLabel(activeRun.accepted_at)} · {number(activeRun.scope_summary.batch_count)} 批 ·{' '}
+              {number(activeRun.scope_summary.operation_count)} 道工序
+            </span>
+          </div>
+          <Button icon="chevron-right" onClick={() => onInspect(activeRun)}>
+            查看进度
+          </Button>
+        </div>
+      )}
+      {failures.map((item) => (
+        <div
+          key={item.run_ref}
+          className="rh-session-item rh-session-failure"
+          data-run-ref={item.run_ref}
+          data-run-state={item.state}
+        >
+          <div className="rh-session-copy">
+            <strong className={item.state === 'failed' ? 'rh-danger' : 'rh-warning'}>
+              {WorkbenchTerms.run_status(item.state)}
+            </strong>
+            <span>提交于 {timeLabel(item.accepted_at)}</span>
+            {item.error && <small className="rh-danger">{item.error.message}</small>}
+          </div>
+          <Button icon="chevron-right" onClick={() => onInspect(item)}>
+            查看详情
+          </Button>
+        </div>
+      ))}
+    </section>
+  );
+}
 function Pager({ page, busy, onChange }) {
   return (
     <div className="rh-pagination">
@@ -272,12 +310,12 @@ function Pager({ page, busy, onChange }) {
         label="排产记录"
         sizeLabel="排产记录每页数量"
         busy={busy}
-        onSize={(size) => onChange({ page: 1, size }, false)}
-        onPage={(number) => onChange({ page: number }, true)}
+        onSize={(size) => onChange({ page: 1, size })}
+        onPage={(number) => onChange({ page: number })}
       />
     </div>
   );
 }
-const RunHistoryControls = { Button, ErrorBox, Filters, Table, Pager };
-export { RunHistoryControls, Button, ErrorBox, Filters, Table, Pager };
+const RunHistoryControls = { Button, ErrorBox, Filters, SessionBanner, Table, Pager };
+export { RunHistoryControls, Button, ErrorBox, Filters, SessionBanner, Table, Pager };
 export default RunHistoryControls;

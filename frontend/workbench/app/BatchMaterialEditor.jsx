@@ -1,18 +1,8 @@
 import APSBatchAPI from './BatchAPI.js';
-import B from './BatchContract.js';
-import {
-  Button,
-  CommandAction,
-  ErrorBox,
-  Field,
-  FieldCell,
-  Issues,
-  Modal,
-  Pager,
-  useFormErrorReveal,
-} from './ResourceControls.jsx';
+import B, { mergeArrivalsByKey, mergeExactScalar, sameArrivals, sameExactCell } from './BatchContract.js';
+import { Button, ErrorBox, Field, FieldCell, Issues, Modal, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
-import { failure, parseDecimalText, sameMultiset, sameNumText, sameTrimText } from './shared/contract/kit.js';
+import { failure, parseDecimalText, sameNumText, sameTrimText } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
@@ -21,12 +11,20 @@ import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-// 需求量与已有到料按批次详情同一种写法（B.amount）放进输入框。
+let nextLocalIdSeq = 0;
+const nextLocalId = () => `local-${++nextLocalIdSeq}`;
+const hasFraction = (frac) => frac !== null;
+
+// 需求量、已有到料与分批到料按批次详情同一种写法（B.amount）放进输入框，并保留后端精确份额与到料主键。
 const toRows = (entity) =>
   entity.materials.requirements.map((row) => ({
     ...row,
     required_quantity: B.amount(row.required_quantity),
     available_quantity: B.amount(row.available_quantity),
+    arrivals: row.arrivals.map((item) => ({
+      ...item,
+      quantity: B.amount(item.quantity),
+    })),
     unit_review_required: false,
     material_deleted: false,
     material_inactive: false,
@@ -50,26 +48,60 @@ function findDuplicateStageRows(rows) {
   });
   return { duplicateIndexes, duplicateRows };
 }
-const sameArrival = (a, b) => sameTrimText(a.arrival_date, b.arrival_date) && sameNumText(a.quantity, b.quantity);
-const sameArrivals = (a, b) => sameMultiset(a, b, sameArrival);
-const sameAllocation = (a, b) =>
-  sameNumText(a.available_quantity, b.available_quantity) && sameArrivals(a.arrivals, b.arrivals);
 function sameMaterialRow(a, b) {
   return (
     a.row_key === b.row_key &&
     a.material_ref === b.material_ref &&
-    sameNumText(a.required_quantity, b.required_quantity) &&
-    sameAllocation(a, b) &&
+    sameExactCell(
+      a.required_quantity,
+      a.required_quantity_fraction,
+      b.required_quantity,
+      b.required_quantity_fraction,
+    ) &&
+    sameExactCell(
+      a.available_quantity,
+      a.available_quantity_fraction,
+      b.available_quantity,
+      b.available_quantity_fraction,
+    ) &&
+    sameArrivals(a.arrivals, b.arrivals) &&
     stageBinding(a) === stageBinding(b)
   );
 }
-// basis 是打开批次的详情持有者；草稿建在开窗时的现值 base 上。刷新先读批次、再核实草稿里新增的物料：
-// 批次读到就发布给持有者（兄弟窗下次打开拿到新票、新工序和新物料），物料核实也成功才可以采用；
-// 核实失败只让本窗不能采用、不能保存，不弃未决命令，也不把整个批次标成读取失败；新选物料 404 只把该行标成已删除。
+function ExactShareHint({ fraction, value, allowZero, disabled, onClear }) {
+  if (!hasFraction(fraction)) return null;
+  const parsed = parseDecimalText(value);
+  const canUseActual = allowZero || (parsed !== null && parsed > 0);
+  return (
+    <div className="muted" style={{ fontSize: 12 }} title={B.approxTitle(fraction)}>
+      拆批精确份额：{B.approxLabel(fraction)}
+      {canUseActual && (
+        <>
+          {' '}
+          <button type="button" className="linkbtn" style={{ fontSize: 12 }} disabled={disabled} onClick={onClear}>
+            改按实称
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+// detailResult/detailLoadFailed/onDetailRefreshed 供打开批次的详情读取和刷新发布；草稿建在开窗时的现值 base 上。
+// 刷新先读批次、再核实草稿里新增的物料：批次读到就通知宿主更新（兄弟窗下次打开拿到新版本、新工序和新物料），物料核实也成功才可以采用；
+// 核实失败只让本窗不能采用、不能保存，也不把整个批次标成读取失败；新选物料 404 只把该行标成已删除。
 // 批次本身没读到时交给宿主的 onReadFailure（整批 404 由宿主退役批次，结论经 subjectRetired 传回）。
 // settlement 是宿主对这次回执的写后读结算：重读进行中锁住全部关闭入口，读到后宿主关窗，读不到窗口留着给「刷新保存结果」。
-function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, onClose, settlement }) {
-  const [base, setBase] = React.useState(() => basis.current);
+function BatchMaterialEditor({
+  detailResult,
+  detailLoadFailed = false,
+  onDetailRefreshed,
+  onReadFailure,
+  subjectRetired,
+  command,
+  onClose,
+  settlement,
+}) {
+  const [base, setBase] = React.useState(() => detailResult);
   const entity = base.data;
   const baseRows = React.useMemo(() => toRows(entity), [entity]);
   const baseByKey = React.useMemo(() => new Map(baseRows.map((row) => [row.row_key, row])), [baseRows]);
@@ -86,23 +118,21 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     errorRef = React.useRef(null),
     feedbackRef = React.useRef(null),
     done = command.phase === 'done';
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
-  const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
+  const reread = useGuardedRun({ intent: command, getSubject: () => entity.ref });
+  const latest = !done && detailResult !== null && detailResult !== base ? detailResult : null;
   const review =
-    latest && verified !== null && verified.read === latest && !reread.loading && !basis.loadFailed && !subjectRetired
+    latest && verified !== null && verified.read === latest && !reread.loading && !detailLoadFailed && !subjectRetired
       ? verified
       : null;
   const locked = command.busy || command.refreshing || done || reread.loading,
-    editLocked = locked || command.unconfirmed || !!review || subjectRetired || basis.loadFailed;
+    editLocked = locked || !!review || subjectRetired || detailLoadFailed;
   const operationOptions = React.useMemo(
     () =>
-      entity.operations
-        .filter((op) => op.ref && !op.piece_id)
-        .map((op) => (
-          <option key={op.ref} value={op.ref}>
-            {op.sequence} · {op.label}
-          </option>
-        )),
+      entity.operations.map((op) => (
+        <option key={op.ref} value={op.ref}>
+          {op.sequence} · {op.label}
+        </option>
+      )),
     [entity.operations],
   );
   const duplicateIndexes = React.useMemo(() => findDuplicateStageRows(rows).duplicateIndexes, [rows]);
@@ -120,8 +150,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: subjectGuardDirty(subjectRetired, changed, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '物料需求有尚未保存的修改或待核对提交。',
+    dirty: subjectGuardDirty(subjectRetired, changed, { done, busy: command.busy }),
+    message: '物料需求有尚未保存的修改。',
   });
   const choices = useQuery((signal) => APSBatchAPI.materialChoices(scope, signal), [scope]);
   const data = choices.result && choices.result.data;
@@ -133,7 +163,6 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
       !(await WorkbenchGuards.confirmLeave({ owner }))
     )
       return;
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
   function clearError() {
@@ -150,7 +179,9 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         label: selectedItem.label,
         unit: selectedItem.fields.unit,
         required_quantity: '',
+        required_quantity_fraction: null,
         available_quantity: '0',
+        available_quantity_fraction: null,
         operation_ref: null,
         unit_review_required: false,
         material_deleted: false,
@@ -168,7 +199,9 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   }
   // 移除已有需求会连带删掉它的初始到料和分日到料：按开窗时的现值点名登记过到料的那些。
   const removedSupplies = entity.materials.requirements.filter(
-    (row) => removed.includes(row.row_key) && (row.available_quantity > 0 || row.arrivals.length > 0),
+    (row) =>
+      removed.includes(row.row_key) &&
+      (row.available_quantity > 0 || hasFraction(row.available_quantity_fraction) || row.arrivals.length > 0),
   );
   const hasDeletedMaterial = rows.some((row) => row.material_deleted);
   const hasInactiveMaterial = rows.some((row) => row.material_inactive);
@@ -178,9 +211,9 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     ? '该批次已不存在，请关闭后返回批次列表。'
     : review
       ? '请先核对最新资料。'
-      : basis.loadFailed || latest
+      : detailLoadFailed || latest
         ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-        : !basis.usable(entity.write_context.write_token)
+        : command.stale
           ? '物料需求资料已变化，请先刷新并采用最新资料后再保存。'
           : hasDeletedMaterial
             ? '存在已删除物料的需求行，请先点击「移除需求」后再保存。'
@@ -192,14 +225,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                   ? '存在计量单位已变更的物料行，请逐行核对数量并点击「已按新单位核对数量」后再保存。'
                   : '';
   const saveBlocked = editLocked || Boolean(saveBlockReason);
-  const reviewToken = review ? review.read.data.write_context.write_token : null;
   const showRefresh =
-    !done &&
-    !subjectRetired &&
-    (reread.loading ||
-      basis.loadFailed ||
-      Boolean(latest && !review) ||
-      (review ? !basis.usable(reviewToken) : !basis.usable(entity.write_context.write_token) || command.stale));
+    !done && !subjectRetired && (reread.loading || detailLoadFailed || Boolean(latest && !review) || command.stale);
   async function save(event) {
     event.preventDefault();
     if (saveBlocked) return;
@@ -210,35 +237,42 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     try {
       const input = rows.map((row, index) => {
         const at = (key) => 'rows.' + index + '.' + key;
-        const values = ['required_quantity', 'available_quantity'].map((key) => {
-          const parsed = parseDecimalText(row[key]);
-          if (parsed === null) reject(at(key), '请填写有效的需求量和到料量，未到料请填 0。');
-          return parsed;
-        });
         const entry = {
           row_key: row.row_key,
           material_ref: row.material_ref,
           unit: row.unit,
-          required_quantity: values[0],
-          available_quantity: values[1],
           operation_ref: row.operation_ref,
         };
+        for (const key of ['required_quantity', 'available_quantity']) {
+          if (row.row_key !== null && hasFraction(row[`${key}_fraction`])) continue;
+          const parsed = parseDecimalText(row[key]);
+          if (parsed === null) reject(at(key), '请填写有效的需求量和到料量，未到料请填 0。');
+          entry[key] = parsed;
+        }
         const baseRow = row.row_key === null ? null : baseByKey.get(row.row_key);
         if (baseRow === null || !sameArrivals(row.arrivals, baseRow.arrivals)) {
-          // 数量的取值范围由后端校验；这里只确认每次到料都填了日期和能解析的十进制数量。
+          // 数量的取值范围由后端校验；这里只确认每次到料都填了日期，且未保留精确份额时填了能解析的十进制数量。
           entry.arrivals = row.arrivals.map((item, n) => {
-            const quantity = parseDecimalText(item.quantity);
             if (!item.arrival_date) reject(at('arrivals.' + n + '.arrival_date'), '请填写每次到料日期和数量。');
-            if (quantity === null) reject(at('arrivals.' + n + '.quantity'), '请填写每次到料日期和数量。');
-            return { arrival_date: item.arrival_date, quantity };
+            const arrival = {
+              arrival_key: item.arrival_key,
+              arrival_date: item.arrival_date,
+            };
+            if (!(item.arrival_key !== null && hasFraction(item.quantity_fraction))) {
+              const quantity = parseDecimalText(item.quantity);
+              if (quantity === null) reject(at('arrivals.' + n + '.quantity'), '请填写每次到料日期和数量。');
+              arrival.quantity = quantity;
+            }
+            return arrival;
           });
         }
         return entry;
       });
       setError(null);
-      await command.submit('batch', 'materials_update', entity.ref, entity.write_context, {
+      await command.submit('batch', 'materials_update', entity.ref, {
         rows: input,
         removed_keys: removed,
+        expected_batch_revision: entity.revision,
       });
     } catch (e) {
       setError(e);
@@ -267,11 +301,11 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
       },
       {
         onCommit: (next) => {
-          basis.publish(next.read);
+          if (onDetailRefreshed) onDetailRefreshed(next.read);
           setVerified(next);
         },
         onError: (problem) => {
-          if (batchRead !== null) basis.publish(batchRead);
+          if (batchRead !== null && onDetailRefreshed) onDetailRefreshed(batchRead);
           else onReadFailure(problem);
           setError(problem);
         },
@@ -286,15 +320,26 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     const freshByKey = new Map(freshRows.map((row) => [row.row_key, row]));
     const currentByKey = new Map(rows.filter((row) => row.row_key).map((row) => [row.row_key, row]));
     const removedSet = new Set(removed.filter((key) => freshByKey.has(key)));
-    const validOpRefs = new Set(freshEntity.operations.filter((op) => op.ref && !op.piece_id).map((op) => op.ref));
+    const validOpRefs = new Set(freshEntity.operations.map((op) => op.ref));
     const conflicts = [];
     for (const key of removedSet) {
       const prev = baseByKey.get(key),
         fresh = freshByKey.get(key);
       const remoteEdited =
         !sameTrimText(fresh.unit, prev.unit) ||
-        !sameNumText(fresh.required_quantity, prev.required_quantity) ||
-        !sameAllocation(fresh, prev) ||
+        !sameExactCell(
+          fresh.required_quantity,
+          fresh.required_quantity_fraction,
+          prev.required_quantity,
+          prev.required_quantity_fraction,
+        ) ||
+        !sameExactCell(
+          fresh.available_quantity,
+          fresh.available_quantity_fraction,
+          prev.available_quantity,
+          prev.available_quantity_fraction,
+        ) ||
+        !sameArrivals(fresh.arrivals, prev.arrivals) ||
         stageBinding(fresh) !== stageBinding(prev) ||
         Boolean(fresh.review_required) !== Boolean(prev.review_required) ||
         JSON.stringify(fresh.issues) !== JSON.stringify(prev.issues);
@@ -307,8 +352,19 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
       const prev = baseByKey.get(key);
       if (!freshByKey.has(key) && prev) {
         const localEdited =
-          !sameNumText(local.required_quantity, prev.required_quantity) ||
-          !sameAllocation(local, prev) ||
+          !sameExactCell(
+            local.required_quantity,
+            local.required_quantity_fraction,
+            prev.required_quantity,
+            prev.required_quantity_fraction,
+          ) ||
+          !sameExactCell(
+            local.available_quantity,
+            local.available_quantity_fraction,
+            prev.available_quantity,
+            prev.available_quantity_fraction,
+          ) ||
+          !sameArrivals(local.arrivals, prev.arrivals) ||
           stageBinding(local) !== stageBinding(prev);
         if (localEdited) conflicts.push((local.business_code || local.label || '未知物料') + ' 已被删除');
       }
@@ -324,29 +380,39 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         if (Boolean(fresh.review_required) && !prev.review_required) {
           conflicts.push(name + ' 批次数量变动触发待复核，请重新核对需求量');
         }
-        const mergeScalar = (field, label) => {
-          const localChanged = !sameNumText(local[field], prev[field]),
-            freshChanged = !sameNumText(fresh[field], prev[field]);
-          if (localChanged && !freshChanged) return local[field];
-          if (localChanged && freshChanged && !sameNumText(local[field], fresh[field]))
-            conflicts.push(name + ' ' + label);
-          return fresh[field];
-        };
         let required_quantity = fresh.required_quantity,
+          required_quantity_fraction = fresh.required_quantity_fraction,
           available_quantity = fresh.available_quantity,
+          available_quantity_fraction = fresh.available_quantity_fraction,
           arrivals = fresh.arrivals;
         if (unitChanged) {
           conflicts.push(name + ' 计量单位已变更为「' + (fresh.unit || '未填写') + '」，请按新单位重新核对数量与到料');
         } else {
-          required_quantity = mergeScalar('required_quantity', '需求量');
-          const allocLocalChanged = !sameAllocation(local, prev),
-            allocFreshChanged = !sameAllocation(fresh, prev);
-          if (allocLocalChanged && !allocFreshChanged) {
-            available_quantity = local.available_quantity;
-            arrivals = local.arrivals;
-          } else if (allocLocalChanged && allocFreshChanged && !sameAllocation(local, fresh)) {
-            conflicts.push(name + ' 当前已到料与分批到料');
-          }
+          const reqMerged = mergeExactScalar(
+            local.required_quantity,
+            local.required_quantity_fraction,
+            prev.required_quantity,
+            prev.required_quantity_fraction,
+            fresh.required_quantity,
+            fresh.required_quantity_fraction,
+            conflicts,
+            `${name} 需求量`,
+          );
+          required_quantity = reqMerged.value;
+          required_quantity_fraction = reqMerged.fraction;
+          const availMerged = mergeExactScalar(
+            local.available_quantity,
+            local.available_quantity_fraction,
+            prev.available_quantity,
+            prev.available_quantity_fraction,
+            fresh.available_quantity,
+            fresh.available_quantity_fraction,
+            conflicts,
+            `${name} 当前已到料`,
+          );
+          available_quantity = availMerged.value;
+          available_quantity_fraction = availMerged.fraction;
+          arrivals = mergeArrivalsByKey(local.arrivals, prev.arrivals, fresh.arrivals, name, conflicts);
         }
         const localStage = stageBinding(local),
           prevStage = stageBinding(prev),
@@ -366,7 +432,9 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         return {
           ...fresh,
           required_quantity,
+          required_quantity_fraction,
           available_quantity,
+          available_quantity_fraction,
           operation_ref,
           arrivals,
           unit_review_required: unitChanged || Boolean(local.unit_review_required),
@@ -425,7 +493,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     setRows(combinedRows);
     setRemoved(Array.from(removedSet));
     command.reset();
-    if (scope.page > 1 || scope.snapshot_ref) {
+    if (scope.page > 1) {
       setScope((current) => ({ query: current.query, page: 1 }));
     } else {
       choices.reload();
@@ -445,27 +513,17 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             {done || subjectRetired ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <CommandAction
-              pending={command.unconfirmed}
+            <Button
               busy={command.busy}
-              locked={locked}
-              onReplay={() => {
-                setError(null);
-                command.replay();
-              }}
+              icon="check"
+              form={form}
+              type="submit"
+              className="btn primary"
+              disabled={saveBlocked}
+              reason={saveBlockReason}
             >
-              <Button
-                busy={command.busy}
-                icon="check"
-                form={form}
-                type="submit"
-                className="btn primary"
-                disabled={saveBlocked}
-                reason={saveBlockReason}
-              >
-                核对并保存需求
-              </Button>
-            </CommandAction>
+              核对并保存需求
+            </Button>
           )}
         </>
       }
@@ -510,7 +568,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             unit="条物料"
             label="物料选择"
             disabled={editLocked}
-            onPage={(page) => setScope({ ...scope, page, snapshot_ref: choices.result.meta.snapshot_ref })}
+            onPage={(page) => setScope({ ...scope, page })}
           />
         )}
         <div className="wb-table-frame">
@@ -565,9 +623,16 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                               inputMode="decimal"
                               value={row[key]}
                               disabled={editLocked}
-                              onChange={(e) => patch(index, { [key]: e.target.value })}
+                              onChange={(e) => patch(index, { [key]: e.target.value, [`${key}_fraction`]: null })}
                             />
                           </FieldCell>
+                          <ExactShareHint
+                            fraction={row[`${key}_fraction`]}
+                            value={row[key]}
+                            allowZero={key === 'available_quantity'}
+                            disabled={editLocked}
+                            onClear={() => patch(index, { [`${key}_fraction`]: null })}
+                          />
                         </td>
                       ))}
                       <td>{row.unit || '未填写'}</td>
@@ -603,7 +668,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                               <strong>分批到料（按填写日期可用）</strong>
                             </FieldCell>
                             {row.arrivals.map((item, n) => (
-                              <div className="toolbar" key={n}>
+                              <div className="toolbar" key={item.arrival_key ?? item.local_id}>
                                 <FieldCell path={at('arrivals.' + n + '.arrival_date')} error={shownError}>
                                   <input
                                     type="date"
@@ -619,21 +684,36 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                                     }
                                   />
                                 </FieldCell>
-                                <FieldCell path={at('arrivals.' + n + '.quantity')} error={shownError}>
-                                  <input
-                                    inputMode="decimal"
-                                    aria-label={row.business_code + '第' + (n + 1) + '次到料数量'}
+                                <div>
+                                  <FieldCell path={at('arrivals.' + n + '.quantity')} error={shownError}>
+                                    <input
+                                      inputMode="decimal"
+                                      aria-label={row.business_code + '第' + (n + 1) + '次到料数量'}
+                                      value={item.quantity}
+                                      disabled={editLocked}
+                                      onChange={(e) =>
+                                        patch(index, {
+                                          arrivals: row.arrivals.map((a, j) =>
+                                            j === n ? { ...a, quantity: e.target.value, quantity_fraction: null } : a,
+                                          ),
+                                        })
+                                      }
+                                    />
+                                  </FieldCell>
+                                  <ExactShareHint
+                                    fraction={item.quantity_fraction}
                                     value={item.quantity}
+                                    allowZero={false}
                                     disabled={editLocked}
-                                    onChange={(e) =>
+                                    onClear={() =>
                                       patch(index, {
                                         arrivals: row.arrivals.map((a, j) =>
-                                          j === n ? { ...a, quantity: e.target.value } : a,
+                                          j === n ? { ...a, quantity_fraction: null } : a,
                                         ),
                                       })
                                     }
                                   />
-                                </FieldCell>
+                                </div>
                                 <Button
                                   disabled={editLocked}
                                   onClick={() => patch(index, { arrivals: row.arrivals.filter((_, j) => j !== n) })}
@@ -645,7 +725,15 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                             <Button
                               disabled={editLocked || row.arrivals.length >= arrivalLimit}
                               onClick={() =>
-                                patch(index, { arrivals: row.arrivals.concat({ arrival_date: '', quantity: '' }) })
+                                patch(index, {
+                                  arrivals: row.arrivals.concat({
+                                    arrival_key: null,
+                                    local_id: nextLocalId(),
+                                    arrival_date: '',
+                                    quantity: '',
+                                    quantity_fraction: null,
+                                  }),
+                                })
                               }
                             >
                               新增一次到料

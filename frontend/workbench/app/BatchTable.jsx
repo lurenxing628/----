@@ -380,7 +380,7 @@ function BatchTable({
                       onClick={() => onDelete(row)}
                       disabled={disabled}
                       reasonDisplay="tooltip"
-                      reason={B.reason(row.write_context, 'delete')}
+                      reason={B.reason(row, 'delete')}
                     >
                       删除
                     </Button>

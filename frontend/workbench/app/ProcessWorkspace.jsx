@@ -7,7 +7,6 @@ import M from './ResourceTableFilterModel.js';
 import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
 import { useQuery } from './shared/session/query.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 import { Button, Search, Issues, EmptyState } from './ResourceControls.jsx';
 import FileButtons from './ProcessControls.jsx';
@@ -292,7 +291,7 @@ function ProcessTable({
     </div>
   );
 }
-// 记进浏览位置的列表范围：只取浏览位置的键，不计读快照票（snapshot_ref）。
+// 记进浏览位置的列表范围：只取浏览位置的键。
 const readScope = (scope) =>
   Object.fromEntries(readScopeKeys.filter((key) => scope[key] !== undefined).map((key) => [key, scope[key]]));
 // admittedContext 是父层 ResourceWorkspace.navigation 已准入的零件入口（恢复的排序已在 ProcessReadView 核过），这里直接用。两类入口互斥
@@ -323,17 +322,12 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
   // 侧栏记住零件列表的浏览位置（read_view：范围、翻页、勾选与打开的零件）：用户主动改这些时解除当前条目的侧栏锁；
   // 读取失败后的重试不是用户改浏览位置，不解除。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const list = useQuery((signal) => APSProcessAPI.listPage('part', scope, signal), [scope]);
-  // 新增零件的依据归列表读取：新增窗刷新成功即向它发布，刷新失败也记在它身上，关窗重开仍按它取票。
-  const createBasis = useWriteBasis(collectionCommand.ledger, list.result);
+  const list = useQuery((signal) => APSProcessAPI.list('part', scope, signal), [scope]);
   const data = list.result && list.result.data,
     counts = data && data.metrics.counts;
   // 当前页零件的 ref 集合只建一次：表头取消全选、快照发布与“含非当前页记录”都按它判断成员。
   const pageRefs = React.useMemo(() => new Set(data ? data.entities.map((row) => row.ref) : []), [data]);
-  const createContext = createBasis.current && createBasis.current.data.create_context;
-  const effectiveScope = list.result
-    ? { ...scope, page: data.page.number, snapshot_ref: list.result.meta.snapshot_ref }
-    : scope;
+  const effectiveScope = list.result ? { ...scope, page: data.page.number } : scope;
   const savedScope = readScope(effectiveScope);
   // 浏览位置快照：列表窗口（各类 dialog.mode，文件窗也带 mode）开着时不发布；精确钻取打开的详情没关之前也不发布，当前历史条目保住
   // 那次跨页定位（工艺阶段、模板工序或外协段），哪怕这个零件就在当前页，F5 也照原定位恢复；关掉详情后照常发布。
@@ -350,20 +344,20 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
       !list.error &&
       (!dialog || (!dialog.mode && !dialog.navigation && pageRefs.has(dialog.ref))),
   );
-  // 用户改列表范围：新范围与当前生效范围（不计读快照票）不同，才改了侧栏记忆键、登记解锁；同值提交（重复搜索、点当前阶段）只换读快照重读。
+  // 用户改列表范围：新范围与当前生效范围不同，才改了侧栏记忆键、登记解锁；同值提交（重复搜索、点当前阶段）原地重读。
   const filter = (patch) => {
-    const next = { ...scope, ...patch, page: 1, snapshot_ref: undefined };
+    const next = { ...scope, ...patch, page: 1 };
     if (!equal(readScope(next), savedScope)) unlockSidebar();
     setScope(next);
   };
-  // 丢掉旧读快照、按原范围原页码重读当前页，不动浏览位置。
+  // 按原范围原页码重读当前页，不动浏览位置。
   function rereadList() {
-    setScope((current) => ({ ...current, snapshot_ref: undefined }));
+    list.reload();
   }
-  // 「刷新工艺列表」回到第 1 页、换新读快照：原先不在第 1 页才改了记住的位置，才解锁；已在第 1 页时原地刷新保锁。
+  // 「刷新工艺列表」回到第 1 页：原先不在第 1 页才改了记住的位置，才解锁；已在第 1 页时原地刷新保锁。
   function refreshFirstPage() {
     if (effectiveScope.page !== 1) unlockSidebar();
-    setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
+    setScope((current) => ({ ...current, page: 1 }));
   }
   function select(refs) {
     unlockSidebar();
@@ -396,7 +390,7 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
     filter({ column_filters: filters });
   }
   function committed(receipt) {
-    setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
+    setScope((current) => ({ ...current, page: 1 }));
     const removed = new Set(C.removedRefs(receipt));
     if (removed.size) setSelected((current) => current.filter((ref) => !removed.has(ref)));
     onCommitted(receipt);
@@ -411,9 +405,9 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
   // 重读进行中导入窗锁住关闭，读不到时窗内给「刷新保存结果」，手动关窗由 closeFile 补交路线导入提示。
   const fileSettlement = useWriteSettlement(fileReceipt ? fileReceipt.receipt_ref : null, {
     read: () => {
-      const nextScope = { ...scope, page: 1, snapshot_ref: undefined };
+      const nextScope = { ...scope, page: 1 };
       setScope(nextScope);
-      return list.reloadAndWait((signal) => APSProcessAPI.listPage('part', nextScope, signal));
+      return list.reloadAndWait((signal) => APSProcessAPI.list('part', nextScope, signal));
     },
     onSettled: () => {
       if (dialog.fileKind !== 'route') return;
@@ -441,8 +435,6 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
       fileKind,
       refs,
       scope: A.scope(effectiveScope),
-      snapshot_ref: list.result.meta.snapshot_ref,
-      page_size: data.page.size,
     });
   }
   const activeStage = effectiveScope.stage === undefined ? '' : effectiveScope.stage;
@@ -497,7 +489,7 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
               icon="plus"
               className="btn primary"
               disabled={blocked || list.loading}
-              reason={list.loading ? undefined : A.createReason(createContext)}
+              reason={list.loading ? undefined : A.createReason(data)}
               onClick={() => action('create')}
             >
               新增零件
@@ -536,7 +528,6 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
           </Button>
         </div>
       </div>
-      {list.result && <Issues issues={list.result.warnings} />}
       <ProcessTable
         entities={data ? data.entities : []}
         pageRefs={pageRefs}
@@ -561,7 +552,7 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
         onSize={(size) => filter({ size })}
         onPage={(page) => {
           if (page !== effectiveScope.page) unlockSidebar();
-          setScope((current) => ({ ...current, page, snapshot_ref: list.result.meta.snapshot_ref }));
+          setScope((current) => ({ ...current, page }));
         }}
       />
       {dialog &&
@@ -592,7 +583,6 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
           <ProcessCollectionActions
             request={dialog}
             command={collectionCommand}
-            basis={createBasis}
             onCommitted={committed}
             onClose={() => setDialog(null)}
             onOpen={openPart}

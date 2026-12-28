@@ -1,9 +1,5 @@
 // 由 python -m tools.generate_workbench_terms_js --write 生成，请勿手改。
-export const EFFORT_QUANTITY_BASIS_LABELS = Object.freeze({
-  piece: '分件工序数量',
-  batch: '批次目标数量',
-  unknown: '数量待确认',
-});
+export const EFFORT_QUANTITY_BASIS_LABELS = Object.freeze({ batch: '批次目标数量', unknown: '数量待确认' });
 export const SETUP_STATE_LABELS = Object.freeze({
   pending: '尚需准备',
   retained_in_execution: '沿用开工时的准备',
@@ -207,6 +203,128 @@ export const EXECUTION_STATE_TEXT = Object.freeze({
   complete: '已完工',
 });
 export const DATA_QUALITY_TEXT = Object.freeze({ complete: '完整', incomplete: '不完整', invalid: '需复核' });
+export const BATCH_PRIORITY_LABELS = Object.freeze({ normal: '普通', urgent: '急件', critical: '特急' });
+export const READY_STATUS_LABELS = Object.freeze({ yes: '齐套', partial: '部分齐套', no: '未齐套' });
+export const BATCH_STATUS_LABELS = Object.freeze({ pending: '未开工', processing: '加工中', completed: '已完成' });
+export const SOURCE_TYPE_LABELS = Object.freeze({ internal: '自制', external: '外协' });
+export const MERGE_MODE_LABELS = Object.freeze({ separate: '分别设置', merged: '合并设置' });
+export const YES_NO_LABELS = Object.freeze({ yes: '是', no: '否' });
+export const SKILL_LEVEL_LABELS = Object.freeze({ beginner: '初级', normal: '普通', expert: '熟练' });
+export const OP_TYPE_CATEGORY_LABELS = Object.freeze({ internal: '自制', external: '外协', both: '自制和外协都可' });
+export const MACHINE_DOWNTIME_REASON_LABELS = Object.freeze({
+  maintenance: '计划维护',
+  breakdown: '故障停机',
+  power: '停电/能耗',
+  tooling: '换刀/工装',
+  other: '其他',
+});
+export const HISTORY_PAIR_STATE_LABELS = Object.freeze({ equal: '相同', different: '有变化', unknown: '待确认' });
+export const HISTORY_TIME_BASIS_LABELS = Object.freeze({
+  accepted_at_factory_local: '排产提交时间',
+  adopted_at_factory_local: '方案采用时间',
+  committed_at_utc_to_factory_local: '保存提交时间',
+});
+export const HISTORY_FIELD_LABELS = Object.freeze({
+  availability: '资料是否齐全',
+  start_date: '排产起日',
+  end_date: '排产止日',
+  ready_check: '齐套检查',
+  material_strategy: '物料齐套规则',
+  hold_window: '不重排时段',
+  missing_resource_policy: '缺设备人员规则',
+  completed_policy: '执行记录规则',
+  quantity: '数量',
+  due_date: '交期',
+  priority: '优先级',
+  ready_status: '齐套状态',
+  ready_date: '齐套日期',
+  status: '状态',
+  seq: '工序顺序',
+  source: '安排类型',
+  op_type_id: '工种',
+  setup_hours: '准备定额',
+  unit_hours: '单件加工定额',
+  machine_id: '指定设备',
+  operator_id: '指定人员',
+  supplier_id: '外协供应商',
+  ext_days: '外协周期',
+  target_quantity: '目标数量',
+  remaining_quantity: '剩余数量',
+  objective: '优化目标',
+  search_depth_tier: '搜索深度',
+  batch_member: '参排批次',
+  operation_member: '应排工序',
+  frozen_member: '冻结不重排工序',
+  part_no: '所属零件',
+  sort_strategy: '排产规则',
+  priority_weight: '优先级权重',
+  due_weight: '交期权重',
+  ready_weight: '齐套权重',
+  dispatch_mode: '工序派工方式',
+  dispatch_rule: '工序派工规则',
+  auto_assign_enabled: '未指定设备或人员时，系统自动分配',
+  algo_mode: '算法模式',
+  graph_analysis_mode: '工序关联优化',
+  objective_name: '目标名称',
+  primary_objective: '主目标',
+  target_objectives: '同时探索方向',
+  material_ref: '物料',
+  available_qty: '可用量',
+  required_qty: '需求量',
+  use_operation_ref: '用料工序',
+  reviewed_quantity: '已核对批次数量',
+  quantity_review_required: '待重新核对用料',
+  end_sequence: '外协段末序',
+  group_ref: '外协组',
+  merge_mode: '外协周期计算方式',
+  sequence: '外协工序序号',
+  start_sequence: '外协段首序',
+  total_days: '整段周期（天）',
+  supplier_facts: '供应商资料',
+  default_days: '默认外协周期（天）',
+  internal_work_type_eligible: '工种可用于自制',
+  resource_ref: '设备或人员',
+  work_type_ref: '设备支持工种',
+  work_type_eligible: '人员具备该工种资格',
+  max_concurrent_machines: '同时看机上限',
+  authorization: '人员设备授权',
+  is_primary: '主操设备',
+  skill_rank: '技能等级',
+  effective_hours: '当日有效工时',
+  allow_normal: '允许普通件',
+  allow_urgent: '允许急件',
+  efficiency: '时段效率',
+  end: '时段结束',
+  start: '时段开始',
+  pinned: '批次钉死',
+  execution_state: '执行状态',
+  first_actual_start: '首次实际开工时间',
+  confirmed_finish: '已确认完工时间',
+  known_completed_quantity: '已知累计完工数量',
+  quantity_complete: '报工数量已达目标',
+  records_complete: '报工必填项已齐全',
+  target_basis: '目标数量依据',
+  finish_estimate: '预计完工时间',
+  open_pause_ref: '未恢复的暂停编号',
+  open_pause_at: '暂停时间',
+  actual_start: '实际开始时间',
+  actual_end: '实际结束时间',
+  actual_machine_ref: '实际设备',
+  actual_operator_ref: '实际人员',
+  completed_quantity: '本次报工完工数量',
+  effective_processing_hours: '本次有效加工工时',
+  reserved_wall_hours: '原正式计划占用时长（小时）',
+  end_time: '正式安排结束',
+  start_time: '正式安排开始',
+});
+export const HISTORY_SCORE_FIELD_LABELS = Object.freeze({
+  failed_ops: '未安排工序',
+  overdue_count: '超期批次',
+  total_tardiness_hours: '总拖期',
+  weighted_tardiness_hours: '加权拖期',
+  makespan_hours: '排产总时长',
+  changeover_count: '工种切换',
+});
 export const OUTSOURCING_RECORDABLE_STATES = Object.freeze(['in_transit', 'awaiting_confirmation']);
 export const COMPARISON_BASELINE_LABEL = '对比基准';
 export const EMPTY_RELATION_LABEL = '未选';

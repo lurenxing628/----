@@ -4,9 +4,8 @@ import C from './resource-contract.js';
 import APSResourceAPI from './resource-api.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
-import { Button, ErrorBox, Issues, Modal, EmptyState } from './ResourceControls.jsx';
+import { Button, ErrorBox, Modal, EmptyState } from './ResourceControls.jsx';
 import { Policy } from './CalendarFields.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -59,11 +58,26 @@ function ResourceCalendar({
   const request = useQuery((signal) => api.query(K.path + '/month', month, signal), [month.year, month.month], {
     keep: month.year + '-' + month.month,
   });
-  // 整月读取的写入依据归本页持有：单日窗重读整月成功即发布到这里，失败也记在这里，关窗重开仍然作数；
-  // 月读换身份（翻月、刷新、保存后重读）就以新读取为准，之前的发布与失败一并失效。写入只认 basis.current。
-  const basis = useWriteBasis(command.ledger, request.result);
-  const result = basis.current,
-    data = result && result.data;
+  // 整月读取归本页持有：单日窗重读整月成功即发布到这里，失败也记在这里，关窗重开仍然作数；
+  // 月读换身份（翻月、刷新、保存后重读）就以新读取为准，之前的发布与失败一并失效。
+  const [monthOverride, setMonthOverride] = React.useState({ source: null, current: null, loadFailed: false });
+  const overrideMatches = monthOverride.source === request.result;
+  const result = overrideMatches && monthOverride.current ? monthOverride.current : request.result;
+  const monthLoadFailed = overrideMatches ? monthOverride.loadFailed : false;
+  const publishMonth = React.useCallback(
+    (next) => setMonthOverride({ source: request.result, current: next, loadFailed: false }),
+    [request.result],
+  );
+  const failMonth = React.useCallback(
+    () =>
+      setMonthOverride((prev) => ({
+        source: request.result,
+        current: prev.source === request.result ? prev.current : null,
+        loadFailed: true,
+      })),
+    [request.result],
+  );
+  const data = result && result.data;
   // 网格与统计画当前读取；同月重读期间 current 为空，用过渡展示值继续画（此时格子禁点）。
   const shownMonth = result || request.shown,
     view = shownMonth && shownMonth.data;
@@ -115,8 +129,7 @@ function ResourceCalendar({
   }
   // 复位命令并关窗：命令复位后回执清空，在途重读随之取消，晚到的结果不会关掉之后打开的窗口。
   function finish() {
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     setDialog(null);
   }
   // 手动关窗：重读进行中不许关；单日窗本就留着看当天，不给提示；其余窗口读回失败时关窗，补交这张回执的保存提示（只交一次）。
@@ -156,7 +169,6 @@ function ResourceCalendar({
       </div>
       {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
       <ErrorBox error={pageReadError(request.error, windowError)} />
-      <Issues issues={result ? result.warnings : undefined} />
       <ErrorBox error={navigationError} />
       <div className="cal-wrap">
         <div className="cal-panel">
@@ -339,7 +351,16 @@ function ResourceCalendar({
         <CalendarDefaultsDialog command={command} onClose={close} settlement={settlement} />
       )}
       {dialog && dialog.mode === 'day' && (
-        <CalendarDayDialog day={dialog.day} basis={basis} command={command} onClose={close} settlement={settlement} />
+        <CalendarDayDialog
+          day={dialog.day}
+          monthResult={result}
+          monthLoadFailed={monthLoadFailed}
+          onMonthRefreshed={publishMonth}
+          onMonthLoadFailed={failMonth}
+          command={command}
+          onClose={close}
+          settlement={settlement}
+        />
       )}
       {dialog && dialog.mode === 'range' && (
         <CalendarRangeDialog

@@ -239,15 +239,7 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   const detailState = followed || (chosen.view === view ? chosen : closedDetail),
     { selected, section, page: detailPage, captured } = detailState;
   const detailRead = useQuery(
-    (signal) =>
-      api.detail(
-        read.result.list.data.scope,
-        selected,
-        section,
-        detailPage,
-        read.result.list.meta.snapshot_ref,
-        signal,
-      ),
+    (signal) => api.detail(read.result.list.data.scope, selected, section, detailPage, signal),
     [view, selected && selected.domain, selected && selected.entity_ref, section, detailPage],
     { enabled: Boolean(read.result && selected) && !captured },
   );
@@ -260,8 +252,8 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   async function readPage(next, signal) {
     if (initial.error) throw initial.error;
     const list = next.locate
-      ? await api.locate(next.scope, next.locate, next.token, signal)
-      : await api.list(next.scope, next.page, next.token, signal);
+      ? await api.locate(next.scope, next.locate, signal)
+      : await api.list(next.scope, next.page, signal);
     const restored = next.restore && next.restore.selected,
       restoredRow = restored ? list.data.rows.find((item) => same(item, restored)) : null;
     const restoredMissing = Boolean(restored && !restoredRow);
@@ -358,7 +350,7 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     detailFocus.current = true;
     setSearch('');
     setColumn(null);
-    reread({ scope: data.scope, token: view.list.meta.snapshot_ref, locate: target, page: 1 });
+    reread({ scope: data.scope, locate: target, page: 1 });
   }
   async function navigate(target) {
     try {
@@ -375,7 +367,12 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     if (!current || exported.busy || exportStale) return;
     setActionError(null);
     return exported.run(async (signal, isCurrent) => {
-      const file = await api.export(current.list.data.scope, current.list.meta.snapshot_ref, signal);
+      const file = await api.export(
+        current.list.data.scope,
+        current.list.meta.as_of,
+        current.list.meta.source_stamp,
+        signal,
+      );
       if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob);
       return WorkbenchTerms.download_started(file.filename) + '（共 ' + file.count + ' 条）。';
@@ -580,7 +577,6 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
               reread({
                 scope: read.result.list.data.scope,
                 page,
-                token: read.result.list.meta.snapshot_ref,
                 paging: true,
               });
             }}

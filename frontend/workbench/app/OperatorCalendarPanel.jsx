@@ -1,16 +1,6 @@
 import { isZeroSchedulableWorkday, sameWorkdaySchedule, zeroHoursNote } from './CalendarContract.js';
 import O from './OperatorCalendarContract.js';
-import {
-  Button,
-  CommandAction,
-  EmptyState,
-  ErrorBox,
-  Field,
-  Issues,
-  Modal,
-  Pager,
-  useFormErrorReveal,
-} from './ResourceControls.jsx';
+import { Button, EmptyState, ErrorBox, Field, Issues, Modal, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
 import {
@@ -25,7 +15,6 @@ import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -147,10 +136,7 @@ function DayEditor({
   draft,
   setDraft,
   disabled,
-  actionDisabled,
   commandBusy,
-  unconfirmed,
-  onReplay,
   error,
   onSave,
   onClear,
@@ -173,18 +159,16 @@ function DayEditor({
           <Button disabled={disabled} onClick={() => onClearing(false)}>
             返回编辑
           </Button>
-          <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
-            <Button
-              busy={commandBusy}
-              icon="trash-2"
-              className="btn danger"
-              disabled={disabled}
-              reason={clearReason}
-              onClick={onClear}
-            >
-              确认清除，恢复默认
-            </Button>
-          </CommandAction>
+          <Button
+            busy={commandBusy}
+            icon="trash-2"
+            className="btn danger"
+            disabled={disabled}
+            reason={clearReason}
+            onClick={onClear}
+          >
+            确认清除，恢复默认
+          </Button>
         </div>
       </div>
     );
@@ -197,18 +181,16 @@ function DayEditor({
       </div>
       <DayFields label="这一天" draft={draft} setDraft={setDraft} disabled={disabled} error={error} />
       <div className="wb-actions" style={{ marginTop: 12 }}>
-        <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
-          <Button
-            busy={commandBusy}
-            icon="save"
-            className="btn primary"
-            disabled={disabled}
-            reason={saveReason}
-            onClick={onSave}
-          >
-            保存这一天
-          </Button>
-        </CommandAction>
+        <Button
+          busy={commandBusy}
+          icon="save"
+          className="btn primary"
+          disabled={disabled}
+          reason={saveReason}
+          onClick={onSave}
+        >
+          保存这一天
+        </Button>
         {day.explicit && (
           <Button
             icon="minus"
@@ -307,10 +289,7 @@ function RangeEditor({
   disabled,
   previewDisabled,
   previewReason,
-  actionDisabled,
   commandBusy,
-  unconfirmed,
-  onReplay,
   error,
   preview,
   page,
@@ -390,20 +369,18 @@ function RangeEditor({
         <Button icon="list-checks" disabled={previewDisabled} reason={previewReason} busy={busy} onClick={onPreview}>
           {upsert ? '预检变更' : '预检清除'}
         </Button>
-        <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
-          {data && (
-            <Button
-              busy={commandBusy}
-              icon={data.range.operation === 'upsert' ? 'check' : 'trash-2'}
-              className={data.range.operation === 'upsert' ? 'btn primary' : 'btn danger'}
-              disabled={disabled}
-              reason={reason}
-              onClick={onConfirm}
-            >
-              {(data.range.operation === 'upsert' ? '确认设置 ' : '确认清除 ') + data.counts.changed + ' 天'}
-            </Button>
-          )}
-        </CommandAction>
+        {data && (
+          <Button
+            busy={commandBusy}
+            icon={data.range.operation === 'upsert' ? 'check' : 'trash-2'}
+            className={data.range.operation === 'upsert' ? 'btn primary' : 'btn danger'}
+            disabled={disabled}
+            reason={reason}
+            onClick={onConfirm}
+          >
+            {(data.range.operation === 'upsert' ? '确认设置 ' : '确认清除 ') + data.counts.changed + ' 天'}
+          </Button>
+        )}
       </div>
       {data && <RangeDays data={data} page={page} setPage={setPage} />}
     </div>
@@ -443,13 +420,10 @@ function OperatorCalendarPanel({
     localErrorRef = React.useRef(null),
     feedbackRef = React.useRef(null);
   const guardId = 'operator-calendar-' + React.useId();
-  // 范围设置与清除凭范围预检签的确认票；单日保存、清除凭月票。同一命令会话里，只有确认送出的正是这份范围预检的票被拒才撤下它；
-  // 重检被服务端明确否决（含人员 404、带字段的 422）也撤下（规则见 preview-session.js）。
   const rangePreviewSession = usePublishedPreview({
     intent: command,
-    guardOwner: guardId,
     getSubject: () => (mode === 'range' ? ref : null),
-    tokenOf: (value) => value.data.write_context.write_token,
+    previewRefOf: (next) => next.data.preview_ref,
   });
   const preview = rangePreviewSession.value,
     busy = rangePreviewSession.loading;
@@ -491,9 +465,7 @@ function OperatorCalendarPanel({
       command.reset();
     },
   });
-  // 个人日历每次开窗自己读月，写入依据持有者留在窗内：单日保存与清除凭当前月读的月票，月票被判过期后要读到新的月读才恢复。
-  const basis = useWriteBasis(command.ledger, request.result);
-  const result = basis.current,
+  const result = request.result,
     data = result && result.data;
   React.useLayoutEffect(() => {
     if (!done && isEntityNotFound(request.error)) lifecycle.retire();
@@ -514,7 +486,7 @@ function OperatorCalendarPanel({
   const shown = request.shown && request.shown.data;
   const editorData = data || (done ? baseline : null);
   const disabled = command.busy || done || request.loading || busy,
-    editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
+    editLocked = disabled || lifecycle.inactive;
   // 刷新开始或失败时 data 会暂时为空，但不能因此把尚未保存的草稿判成 clean。
   // baseline 保留草稿身份、dirty guard 和完成态展示；保存仍只使用最新的 data。
   const current = baseline && selected ? baseline.days.find((day) => day.date === selected) : null;
@@ -536,14 +508,14 @@ function OperatorCalendarPanel({
     !!baseDraft && mode === 'day' && !!draft && draft.date === current.date && !sameOperatorDraft(draft, baseDraft);
   // 范围草稿只看改过的范围表单：范围预检是只读的核对结果，不算草稿。
   const draftDirty = dayDirty || (mode === 'range' && !sameRangeForm(rangeEdit.form, rangeEdit.base));
-  const dirty = lifecycle.guardDirty(draftDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed });
+  const dirty = lifecycle.guardDirty(draftDirty, { done, busy: command.busy });
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty,
     message: WorkbenchTerms.personal_calendar + '有尚未保存的修改或待核对提交。',
   });
-  const monthStale = Boolean(data && !basis.usable(data.write_context.write_token));
-  // 每读到一次新的月读：上一笔单日提交被判过期的反馈随之撤下（新月读自带可用的月票）；这一天的草稿已过时则保留反馈，等用户采用。
+  const monthStale = Boolean(data && command.stale && lastSubmitScopeRef.current === 'month');
+  // 每读到一次新的月读：上一笔单日提交被判过期的反馈随之撤下；这一天的草稿已过时则保留反馈，等用户采用。
   // 只随月读身份触发，提交被拒的那一拍不会把刚收到的反馈清掉。
   React.useLayoutEffect(() => {
     if (result && !staleDraft && command.stale && lastSubmitScopeRef.current === 'month')
@@ -558,7 +530,6 @@ function OperatorCalendarPanel({
     )
       return;
     rangePreviewSession.cancel();
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
   async function confirmDraftTransition() {
@@ -569,8 +540,7 @@ function OperatorCalendarPanel({
     if (disabled || lifecycle.inactive) return;
     if (mode === 'day' && day.date === selected) return;
     if (!(await confirmDraftTransition())) return;
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     setSettledNotice(null);
     setError(null);
     setMode('day');
@@ -582,8 +552,7 @@ function OperatorCalendarPanel({
   async function changeMonth(next) {
     if (!next || !(await confirmDraftTransition())) return;
     rangePreviewSession.clear();
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     setSettledNotice(null);
     setError(null);
     setClearing(false);
@@ -614,8 +583,7 @@ function OperatorCalendarPanel({
     const abandonDraft = dirty;
     if (!(await confirmDraftTransition())) return;
     rangePreviewSession.clear();
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     // Only a confirmed dirty transition abandons the day draft. Keep the established clean-mode round trip, but clear
     // a discarded draft's identity as well as its fields so returning from range mode cannot register it dirty again.
     // Entering range mode starts a fresh range form on this month; its setting waits for this month's successful read.
@@ -630,31 +598,28 @@ function OperatorCalendarPanel({
     setClearing(false);
     setError(null);
   }
-  // 单日保存与清除凭月读签的写入上下文；按范围设置或清除只凭范围预检签的写入上下文，月读不签这项能力。
   const missingMonth = !data ? '请先读取这个月的个人日历。' : '';
-  function replayCommand() {
-    if (disabled || !command.unconfirmed) return;
-    setSettledNotice(null);
-    setError(null);
-    rangePreviewSession.clearError();
-    return command.replay();
-  }
   function save() {
-    if (command.unconfirmed || disabled || lifecycle.inactive || !data || !current || staleDraft || monthStale) return;
+    if (disabled || lifecycle.inactive || !data || !current || staleDraft || monthStale) return;
     setSettledNotice(null);
     try {
       const fields = O.input(draft, editBase || current);
       setError(null);
       rangePreviewSession.clearError();
       lastSubmitScopeRef.current = 'month';
-      command.submit('operator', 'calendar_upsert', ref, data.write_context, { date: current.date, fields });
+      command.submit('operator', 'calendar_upsert', ref, {
+        date: current.date,
+        fields,
+        expected_operator_revision: data.operator_revision,
+        expected_day: current.explicit ? { calendar_ref: current.calendar_ref, revision: current.day_revision } : null,
+        expected_default_revision: data.default_revision,
+      });
     } catch (problem) {
       setError(problem);
     }
   }
   function clearDay() {
     if (
-      command.unconfirmed ||
       disabled ||
       lifecycle.inactive ||
       !data ||
@@ -669,7 +634,12 @@ function OperatorCalendarPanel({
     setError(null);
     rangePreviewSession.clearError();
     lastSubmitScopeRef.current = 'month';
-    command.submit('operator', 'calendar_delete', ref, data.write_context, { date: current.date });
+    command.submit('operator', 'calendar_delete', ref, {
+      date: current.date,
+      expected_operator_revision: data.operator_revision,
+      expected_day: { calendar_ref: current.calendar_ref, revision: current.day_revision },
+      expected_default_revision: data.default_revision,
+    });
   }
   async function previewRange() {
     if (disabled || lifecycle.inactive || rangeSettingReason) return;
@@ -684,7 +654,11 @@ function OperatorCalendarPanel({
     await rangePreviewSession.run(
       (signal) => {
         setError(null);
-        return api.preview(PATH(ref) + '/range-preview', { input }, signal);
+        return api.preview(
+          PATH(ref) + '/range-preview',
+          { input: { ...input, ...(data ? { expected_operator_revision: data.operator_revision } : {}) } },
+          signal,
+        );
       },
       {
         onCommit: () => setPage(1),
@@ -695,21 +669,17 @@ function OperatorCalendarPanel({
       },
     );
   }
-  // 确认送的是预检回显的这次范围操作，凭这份预检签的票；写锁内按同一份操作重算逐日结果并核对。
   function confirmRange() {
-    if (command.unconfirmed || disabled || lifecycle.inactive || !preview || !preview.data.counts.changed) return;
+    if (disabled || lifecycle.inactive || !preview || !preview.data.counts.changed) return;
     setSettledNotice(null);
     setError(null);
     rangePreviewSession.clearError();
     lastSubmitScopeRef.current = 'range';
-    command.submit('operator', 'calendar_range', ref, preview.data.write_context, preview.data.range);
+    command.submit('operator', 'calendar_range', ref, { preview_ref: preview.data.preview_ref });
   }
-  async function acceptStaleDraft() {
+  function acceptStaleDraft() {
     if (command.busy || request.loading || lifecycle.inactive) return;
-    if (command.unconfirmed) {
-      if (!(await WorkbenchGuards.confirmLeave({ owner }))) return;
-      command.abandon();
-    } else if (lastSubmitScopeRef.current === 'month') {
+    if (lastSubmitScopeRef.current === 'month') {
       command.reset();
     } else {
       command.clearRejection();
@@ -809,7 +779,6 @@ function OperatorCalendarPanel({
           ? dayFieldPaths(draft)
           : [];
   const dayEditorVisible = Boolean(editorData && mode === 'day' && current && draft);
-  const childOwnsReplay = mode === 'range' || dayEditorVisible;
   return (
     <div className="plana resource-calendar wb-operator-calendar">
       <Modal
@@ -873,7 +842,6 @@ function OperatorCalendarPanel({
             </p>
           )}
           {!done && <ErrorBox error={request.error} />}
-          <Issues issues={(result && result.warnings) || []} />
           {request.loading && !shown && (
             <EmptyState kind="loading" title={'正在读取' + WorkbenchTerms.personal_calendar + '…'} />
           )}
@@ -925,10 +893,7 @@ function OperatorCalendarPanel({
               draft={draft}
               setDraft={updateDraft}
               disabled={editLocked}
-              actionDisabled={disabled}
               commandBusy={command.busy}
-              unconfirmed={command.unconfirmed}
-              onReplay={replayCommand}
               error={shownError}
               onSave={save}
               onClear={clearDay}
@@ -951,10 +916,7 @@ function OperatorCalendarPanel({
               disabled={editLocked}
               previewDisabled={disabled || lifecycle.inactive}
               previewReason={rangeSettingReason}
-              actionDisabled={disabled}
               commandBusy={command.busy}
-              unconfirmed={command.unconfirmed}
-              onReplay={replayCommand}
               error={shownError}
               preview={preview}
               page={page}
@@ -969,16 +931,6 @@ function OperatorCalendarPanel({
           <div ref={feedbackRef}>
             <Feedback command={command} excludePaths={localError ? [] : activePaths} settlement={settlement} />
           </div>
-          {!done && !childOwnsReplay && command.unconfirmed && (
-            <div className="wb-actions" style={{ marginTop: 12 }}>
-              <CommandAction
-                pending={command.unconfirmed}
-                busy={command.busy}
-                locked={disabled}
-                onReplay={replayCommand}
-              />
-            </div>
-          )}
           {staleDraft && !lifecycle.retired && (
             <div role="status">
               <p>

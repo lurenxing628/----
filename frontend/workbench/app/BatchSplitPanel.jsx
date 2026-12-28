@@ -1,42 +1,57 @@
 import APSBatchAPI from './BatchAPI.js';
 import { readSplitQuantity, SPLIT_BLANK, SplitPlan } from './BatchPreviewBodies.jsx';
-import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import ResourceForms from './ResourceForms.jsx';
 import React, { createPortal } from './shared/runtime/react.js';
 import APSResourceSession from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import { useWriteExpiry } from './shared/session/write-basis.js';
+import { useQuery } from './shared/session/query.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 
-// 拆分预检依据批次、排产开始日和本次数量：先从批次详情取读快照，再签拆分确认票，两步都成功才发布新预检；
+// 拆分预检依据批次、排产开始日和本次数量：单步请求签出拆分确认票，成功才发布新预检；
 // 普通重新预检不先撤下旧预检，换批次、换日期或改数量都撤下旧预检。重新预检被服务端明确否决就撤下旧预检、保留输入的数量，
 // 例如别处调低了可用物料（这个数量已做不了）、改了批量使物料待复核、删了唯一的物料需求；500、超时这类结果未知的失败保留上次预检。
 // 确认被明确拒绝同样撤下。撤不撤由预检会话按同一条规则判断，这里不列否决码。上一笔确认的拒绝留到新预检发布成功才结束。
 function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, guardOwner }) {
   const command = APSResourceSession.useCommand(APSBatchAPI);
+  const singleRef = refs.length === 1 ? refs[0] : null;
+  const detail = useQuery((signal) => APSBatchAPI.detail(singleRef, signal), [singleRef], {
+    enabled: singleRef !== null,
+  });
+  const batchDetail = detail.result ? detail.result.data : null;
   const [quantity, setQuantity] = React.useState(''),
     seen = React.useRef(null);
+  const mounted = React.useRef(true);
+  const liveRef = React.useRef(singleRef);
+  liveRef.current = singleRef;
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const panelRef = React.useRef(null),
     modalBodyRef = React.useRef(null),
+    detailErrorRef = React.useRef(null),
     errorRef = React.useRef(null),
     feedbackRef = React.useRef(null);
   const subject = JSON.stringify([refs, day, quantity]);
   const previewSession = usePublishedPreview({
     intent: command,
-    guardOwner,
     getSubject: () => subject,
-    tokenOf: (value) => value.write_context.write_token,
   });
   const preview = previewSession.value,
     busy = previewSession.loading,
     error = previewSession.error;
-  const modalLocked = command.busy || command.refreshing || busy;
+  const staleConflict = error?.code === 'stale_write' || command.stale;
+  const modalLocked = command.busy || command.refreshing || busy || detail.loading;
   const scopeRef = preview ? modalBodyRef : panelRef;
+  useFormErrorReveal({ error: detail.error, scopeRef, feedbackRef: detailErrorRef, active: !modalLocked });
   useFormErrorReveal({ error, scopeRef, feedbackRef: errorRef, active: !modalLocked });
   useFormErrorReveal({ error: command.error, scopeRef, feedbackRef });
   WorkbenchGuards.useDirtyGuard({
     owner: guardOwner,
-    dirty: command.phase !== 'done' && (!!quantity.trim() || command.busy || command.unconfirmed),
+    dirty: command.phase !== 'done' && (!!quantity.trim() || command.busy),
     message: '拆批数量已填写或拆批确认尚未完成，离开会放弃本次内容。',
   });
   const scopeKey = JSON.stringify([refs, day]);
@@ -46,8 +61,7 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
     lastScopeKey.current = scopeKey;
     previewSession.clear();
     setQuantity('');
-    if (command.unconfirmed) command.abandon();
-    else if (!command.busy) command.reset();
+    if (!command.busy) command.reset();
   }, [scopeKey]);
   React.useEffect(() => {
     onActivityChange(busy || command.busy);
@@ -66,52 +80,95 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
     setQuantity('');
     onCommitted(command.result.data);
   }, [command.phase, command.result]);
-  // 收起拆批确认窗只撤下这份预检，填的数量还在，所以只在有未决提交时先确认离开。
-  async function closePreview() {
-    if (command.busy || command.refreshing || busy) return;
-    if (command.unconfirmed) {
-      if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-      command.abandon();
-    } else {
-      command.clearRejection({ includeStale: true });
-    }
+  // 收起拆批确认窗只撤下这份预检，填的数量还在。
+  function closePreview() {
+    if (modalLocked) return;
+    command.clearRejection({ includeStale: true });
     previewSession.clear();
   }
-  function inspect() {
-    if (disabled || refs.length !== 1 || command.busy || command.refreshing || busy) return;
-    const ref = refs[0];
+  function inspect(revisionOverride = null) {
+    const expectedRevision = revisionOverride ?? batchDetail?.revision;
+    if (
+      disabled ||
+      singleRef === null ||
+      expectedRevision == null ||
+      command.busy ||
+      command.refreshing ||
+      busy ||
+      (revisionOverride == null && detail.loading)
+    )
+      return;
+    const ref = singleRef;
     return previewSession.run(async (signal) => {
       const count = readSplitQuantity(quantity);
-      const detail = await APSBatchAPI.detail(ref, signal);
       return (
         await APSBatchAPI.preview(
           'split',
           ref,
-          { as_of_date: day, quantity: count },
-          null,
-          detail.meta.snapshot_ref,
+          { as_of_date: day, quantity: count, expected_batch_revision: expectedRevision },
           signal,
         )
       ).data;
     });
   }
-  const editLocked = disabled || modalLocked || command.unconfirmed;
-  const { expired, checkExpired } = useWriteExpiry(preview ? preview.write_context.expires_at : null);
-  const confirmBlocked = disabled || modalLocked || expired;
-  function confirmSplit() {
-    if (command.unconfirmed || confirmBlocked) return;
-    if (checkExpired()) return;
+  async function refreshAndInspect() {
+    if (disabled || singleRef === null || command.busy || command.refreshing || busy || detail.loading) return;
+    const targetRef = singleRef;
     previewSession.clearError();
-    command.submit('batch', 'split_confirm', preview.entity_ref, preview.write_context, {
+    let fresh;
+    try {
+      fresh = await detail.reloadAndWait((signal) => APSBatchAPI.detail(targetRef, signal));
+    } catch {
+      return;
+    }
+    if (!mounted.current || liveRef.current !== targetRef) return;
+    command.clearRejection({ includeStale: true });
+    if (quantity.trim() !== '' || fresh.data.materials.count > 0) {
+      return inspect(fresh.data.revision);
+    }
+  }
+  const editLocked = disabled || modalLocked;
+  const confirmBlocked = disabled || modalLocked;
+  const showRefreshInspect = singleRef !== null && !detail.error && staleConflict;
+  function confirmSplit() {
+    if (confirmBlocked) return;
+    previewSession.clearError();
+    command.submit('batch', 'split_confirm', preview.entity_ref, {
       preview_ref: preview.preview_ref,
     });
   }
   const feedback = (
     <>
+      {singleRef !== null && detail.loading && !preview && <output>正在读取批次资料…</output>}
+      {singleRef !== null && detail.error && (
+        <div className="toolbar">
+          <ErrorBox ref={detailErrorRef} error={detail.error} />
+          <Button
+            icon="refresh-cw"
+            busy={detail.loading}
+            disabled={disabled || modalLocked}
+            onClick={() => (staleConflict ? refreshAndInspect() : detail.reload())}
+          >
+            刷新批次资料
+          </Button>
+        </div>
+      )}
       <ErrorBox ref={errorRef} error={error} excludePaths={preview ? [] : ['quantity']} />
       <div ref={feedbackRef}>
         <ResourceForms.Feedback command={command} />
       </div>
+      {showRefreshInspect && (
+        <div className="toolbar">
+          <Button
+            icon="refresh-cw"
+            busy={busy || detail.loading}
+            disabled={disabled || modalLocked}
+            onClick={refreshAndInspect}
+          >
+            刷新批次并重新预检
+          </Button>
+        </div>
+      )}
     </>
   );
   return (
@@ -127,26 +184,23 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
             disabled={editLocked}
             onChange={(e) => {
               setQuantity(e.target.value);
-              previewSession.clear();
-              command.clearRejection({ includeStale: true });
+              if (staleConflict) {
+                previewSession.withdraw(() => true);
+              } else {
+                previewSession.clear();
+                command.clearRejection({ includeStale: true });
+              }
             }}
           />
         </Field>
-        <CommandAction
-          pending={!preview && command.unconfirmed}
-          busy={command.busy}
-          locked={modalLocked}
-          onReplay={command.replay}
+        <Button
+          icon="list-checks"
+          busy={busy && !preview}
+          disabled={disabled || modalLocked || singleRef === null || !batchDetail || staleConflict}
+          onClick={() => inspect()}
         >
-          <Button
-            icon="list-checks"
-            busy={busy && !preview}
-            disabled={disabled || modalLocked || refs.length !== 1}
-            onClick={inspect}
-          >
-            预检可开工数量
-          </Button>
-        </CommandAction>
+          预检可开工数量
+        </Button>
       </div>
       <p>
         按排产开始日期 {day} 前的到料计算；{SPLIT_BLANK}。
@@ -168,37 +222,25 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
                     <Button
                       icon="refresh-cw"
                       busy={busy}
-                      disabled={disabled || modalLocked || refs.length !== 1}
-                      onClick={inspect}
+                      disabled={disabled || modalLocked || singleRef === null || !batchDetail}
+                      onClick={() => inspect()}
                     >
                       重新预检可开工数量
                     </Button>
-                    <CommandAction
-                      pending={command.unconfirmed}
+                    <Button
                       busy={command.busy}
-                      locked={modalLocked}
-                      onReplay={command.replay}
+                      icon="check"
+                      className="btn primary"
+                      disabled={confirmBlocked}
+                      onClick={confirmSplit}
                     >
-                      <Button
-                        busy={command.busy}
-                        icon="check"
-                        className="btn primary"
-                        disabled={confirmBlocked}
-                        reasonDisplay="tooltip"
-                        reason={expired ? '当前预检已过期，请点「重新预检可开工数量」重新核对。' : ''}
-                        onClick={confirmSplit}
-                      >
-                        确认拆批并选择子批
-                      </Button>
-                    </CommandAction>
+                      确认拆批并选择子批
+                    </Button>
                   </>
                 }
               >
                 <div className="modal-b scroll" ref={modalBodyRef}>
                   <SplitPlan preview={preview} />
-                  {expired && !command.unconfirmed && (
-                    <p role="status">当前预检已过期，请点「重新预检可开工数量」重新核对。</p>
-                  )}
                   <p>确认拆批后仍需检查并开始计算。</p>
                   {feedback}
                 </div>

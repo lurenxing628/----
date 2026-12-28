@@ -1,13 +1,12 @@
 import A from './ProcessActionContract.js';
 import APSProcessAPI from './ProcessAPI.js';
-import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
 import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import { useQuery, useSnapshotTicket } from './shared/session/query.js';
-import { useWriteExpiry } from './shared/session/write-basis.js';
+import { useQuery } from './shared/session/query.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 
@@ -33,11 +32,7 @@ async function loadAllSuppliers(signal) {
   if (totalPages <= 1) return first.data.entities;
   const all = first.data.entities.slice();
   for (let page = 2; page <= totalPages; page += 1) {
-    const next = await api.list(
-      'supplier',
-      { query: '', page, size: 200, snapshot_ref: first.meta.snapshot_ref },
-      signal,
-    );
+    const next = await api.list('supplier', { query: '', page, size: 200 }, signal);
     all.push(...next.data.entities);
   }
   return all;
@@ -198,13 +193,9 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
 
   const preview = usePublishedPreview({
     intent: command,
-    guardOwner: guardId,
     getSubject: () => request,
-    tokenOf: (value) => value.data.write_context.write_token,
+    previewRefOf: (value) => value.data.preview_ref,
   });
-  const ticket = useSnapshotTicket(request.snapshot_ref, (signal) =>
-    APSProcessAPI.refreshPartSnapshot(request, signal),
-  );
 
   useFormErrorReveal({ error: [error, preview.error], scopeRef: bodyRef, feedbackRef: topErrorRef });
   useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
@@ -213,17 +204,14 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
   const result = preview.value,
     data = result && result.data;
   // 改派选区就是草稿（预检只在选好两家供应商后由用户发起，换选区即作废预检）；预检读取本身是只读的，不单独算未保存（R13）。
-  const dirty = !done && (Boolean(fromRef) || Boolean(toRef) || command.busy || Boolean(command.unconfirmed));
+  const dirty = !done && (Boolean(fromRef) || Boolean(toRef) || command.busy);
   const locked = command.busy,
-    editLocked = locked || Boolean(command.unconfirmed);
-  const { expired, checkExpired } = useWriteExpiry(data ? data.expires_at : null);
+    editLocked = locked;
 
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty,
-    message: command.unconfirmed
-      ? '上次批量改派操作尚未收到结果，改派可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。'
-      : '批量改派供应商的预检或确认尚未完成，离开会放弃当前核对。',
+    message: '批量改派供应商的预检或确认尚未完成，离开会放弃当前核对。',
   });
 
   React.useEffect(() => {
@@ -231,10 +219,6 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
     notified.current = command.result.receipt_ref;
     onCommitted(command.result);
   }, [done, command.result, onCommitted]);
-
-  React.useEffect(() => {
-    if (command.stale) ticket.markStale();
-  }, [command.stale, ticket]);
 
   function invalidateSelection() {
     preview.clear();
@@ -247,8 +231,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
     const confirmed = Boolean(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner);
     if (!done && !confirmed && !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
     preview.cancel();
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     onClose();
   }
 
@@ -263,30 +246,19 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
     }
     await preview.run((signal) => {
       setError(null);
-      return ticket.withFresh(
-        (snap) => APSProcessAPI.reassignSupplierPreview({ ...draftCheck, snapshot_ref: snap }, signal),
-        { isAlive: () => !signal.aborted, signal },
-      );
+      return APSProcessAPI.reassignSupplierPreview(draftCheck, signal);
     });
-  }
-
-  function replay() {
-    if (locked || done || preview.loading || !command.unconfirmed) return;
-    setError(null);
-    preview.clearError();
-    return command.replay();
   }
 
   let reason = A.blocked(result);
   if (!reason && data && data.summary.update === 0) reason = '所选零件中没有可改派的工序。';
-  if (!reason && expired) reason = '预检已过期，请重新预检。';
 
   function confirm() {
-    if (command.unconfirmed || locked || done || preview.loading) return;
-    if (!data || reason || checkExpired()) return;
+    if (locked || done || preview.loading) return;
+    if (!data || reason) return;
     setError(null);
     preview.clearError();
-    command.submit('process_bulk', 'reassign_supplier', data.preview_ref, data.write_context, {
+    command.submit('process_bulk', 'reassign_supplier', data.preview_ref, {
       preview_ref: data.preview_ref,
     });
   }
@@ -324,26 +296,17 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
                 {result || preview.error || command.phase === 'rejected' ? '重新预检' : '预检改派范围'}
               </Button>
             )}
-            {!done && (
-              <CommandAction
-                pending={command.unconfirmed}
+            {!done && data && (
+              <Button
                 busy={command.busy}
-                locked={locked || preview.loading}
-                onReplay={replay}
+                icon="truck"
+                className="btn primary"
+                disabled={locked || preview.loading}
+                reason={reason}
+                onClick={confirm}
               >
-                {data && (
-                  <Button
-                    busy={command.busy}
-                    icon="truck"
-                    className="btn primary"
-                    disabled={locked || preview.loading}
-                    reason={reason}
-                    onClick={confirm}
-                  >
-                    确认改派
-                  </Button>
-                )}
-              </CommandAction>
+                确认改派
+              </Button>
             )}
           </>
         }
@@ -407,7 +370,6 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
             <ErrorBox error={error} />
             <ErrorBox error={preview.error} />
           </div>
-          <Issues issues={(result && result.warnings) || []} />
           {data && <ReassignPreview key={data.preview_ref} data={data} />}
           <div ref={commandFeedbackRef}>
             <Feedback command={command} />

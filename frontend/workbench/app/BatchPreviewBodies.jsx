@@ -9,14 +9,25 @@ import { failure, parseDecimalText } from './shared/contract/kit.js';
 // 批次各预检窗的正文：批量修改、删除、复制的前后对照，批量生成工序的分组，拆批与撤销拆批的数量和物料。窗框与确认在 BatchForms.Preview。
 const ENTERED_HOURS = { exact: true },
   ENTERED_DAYS = { exact: true };
-// 拆批、撤销拆批的物料份额是后端实际写入的值（十进制整份），页面按批次详情的口径原样显示，不在前端相加或凑整：
+// 拆批、撤销拆批的物料份额按后端写入的精确值与批次详情同一口径显示，不在前端相加或凑整：
 // 已有到料与分次到料像物料编辑那样分开列出，分次到料逐笔写日期。
-const supply = (initial, arrivals) =>
-  '当前已到料 ' +
-  B.amount(initial) +
-  (arrivals.length
-    ? '；分批到料 ' + arrivals.map((item) => item.arrival_date + ' ' + B.amount(item.quantity)).join('、')
-    : '');
+const approxSpan = (value, fraction) => <span title={B.approxTitle(fraction)}>{B.approxAmount(value, fraction)}</span>;
+const supply = (initial, initialFrac, arrivals) => (
+  <>
+    当前已到料 {approxSpan(initial, initialFrac)}
+    {arrivals.length > 0 && (
+      <>
+        ；分批到料{' '}
+        {arrivals.map((item, idx) => (
+          <React.Fragment key={`${item.arrival_date}:${item.quantity}:${idx}`}>
+            {idx > 0 && '、'}
+            {item.arrival_date} {approxSpan(item.quantity, item.quantity_fraction)}
+          </React.Fragment>
+        ))}
+      </>
+    )}
+  </>
+);
 const count = (value) => WorkbenchFormat.number(value, { digits: 0 });
 
 function BulkValue({ row }) {
@@ -164,6 +175,7 @@ function SplitPlan({ preview }) {
               <thead>
                 <tr>
                   <th>物料</th>
+                  <th>用料工序</th>
                   <th>拆出需求</th>
                   <th>剩余需求</th>
                   <th>拆出到料</th>
@@ -176,10 +188,15 @@ function SplitPlan({ preview }) {
                     <td>
                       {row.business_code} · {row.label}
                     </td>
-                    <td>{B.amount(row.child_required)}</td>
-                    <td>{B.amount(row.source_required)}</td>
-                    <td>{supply(row.child_available, row.child_arrivals)}</td>
-                    <td>{supply(row.source_available, row.source_arrivals)}</td>
+                    <td>{row.sequence === null ? '开工前' : '第 ' + row.sequence + ' 序'}</td>
+                    <td title={B.approxTitle(row.child_required_fraction)}>
+                      {B.approxAmount(row.child_required, row.child_required_fraction)}
+                    </td>
+                    <td title={B.approxTitle(row.source_required_fraction)}>
+                      {B.approxAmount(row.source_required, row.source_required_fraction)}
+                    </td>
+                    <td>{supply(row.child_available, row.child_available_fraction, row.child_arrivals)}</td>
+                    <td>{supply(row.source_available, row.source_available_fraction, row.source_arrivals)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -195,9 +212,14 @@ function SplitPlan({ preview }) {
   );
 }
 const materialSide = (side) =>
-  side === null
-    ? '无'
-    : '需求 ' + B.amount(side.required_quantity) + ' · ' + supply(side.available_quantity, side.arrivals);
+  side === null ? (
+    '无'
+  ) : (
+    <>
+      需求 {approxSpan(side.required_quantity, side.required_quantity_fraction)} ·{' '}
+      {supply(side.available_quantity, side.available_quantity_fraction, side.arrivals)}
+    </>
+  );
 // 撤销拆批：卡的数量归回原批，物料需求按“物料 + 用料工序”归并；只有一方有、或两方没都按各自当前数量核对过的行要复核。
 // 齐套照后端的规划结论分开说：撤销后详情与列表显示的有效齐套（parent_display_ready_status，算不出是“待核对”）与落库的维护齐套标记。
 function UnsplitPlan({ preview }) {

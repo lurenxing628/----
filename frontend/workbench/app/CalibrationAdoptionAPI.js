@@ -27,14 +27,13 @@ async function preview(row, signal) {
   );
 }
 
-async function adopt(previewData, writeToken, values, requestKey) {
+async function adopt(previewData, values, requestKey) {
   return commandReceipt(
     await T.command(
       BASE + previewData.suggestion.template_operation_ref + '/adopt',
       {
-        write_token: writeToken,
         request_key: requestKey,
-        input: values,
+        input: { preview_ref: previewData.preview_ref, ...values },
       },
       { timeout: 30000 },
     ),

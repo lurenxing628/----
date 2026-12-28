@@ -10,7 +10,19 @@ function value(key, item, contract) {
     const formatted = contract.displayValue(key, item);
     if (formatted !== undefined) return formatted;
   }
-  if (Array.isArray(item)) return item.length ? item.join('、') : '未选';
+  if (Array.isArray(item)) {
+    return item.length ? (
+      <span className="chipline">
+        {item.map((entry, index) => (
+          <span className="chip wb-chip-wrap" key={index + ':' + String(entry)}>
+            {String(entry)}
+          </span>
+        ))}
+      </span>
+    ) : (
+      '未选'
+    );
+  }
   if (typeof item === 'boolean') return item ? '是' : '否';
   if (contract.kind !== 'material') return C.fieldValue(contract.kind, key, item);
   if (key === 'status') return C.fieldValue('material', key, item);

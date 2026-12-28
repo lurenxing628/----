@@ -1,5 +1,5 @@
 import M from './ResourceTableFilterModel.js';
-import { failure, hasSurroundingPySpace, isBlankPySpace, object, ref48, token32 } from './shared/contract/kit.js';
+import { failure, hasSurroundingPySpace, isBlankPySpace, object, ref48 } from './shared/contract/kit.js';
 
 const fields = {
   business_code: '图号',
@@ -27,15 +27,8 @@ function selection(refs, allowEmpty = false) {
   return refs;
 }
 function listContext(request) {
-  if (
-    !request ||
-    !token32(request.snapshot_ref) ||
-    !Number.isSafeInteger(request.page_size) ||
-    request.page_size < 1 ||
-    request.page_size > 200
-  )
-    throw failure('请先刷新零件列表，再操作。');
-  return { scope: request.scope, snapshot_ref: request.snapshot_ref, page_size: request.page_size };
+  if (!request || !object(request.scope)) throw failure('请先刷新零件列表，再操作。');
+  return { scope: request.scope };
 }
 function deleteBody(request) {
   return { ...listContext(request), refs: selection(request.refs) };
@@ -67,8 +60,9 @@ function createInput(draft) {
   if (errors.length) throw failure('请核对新增零件的内容。', { fields: errors });
   return value;
 }
-function createReason(context) {
-  if (!object(context) || !token32(context.write_token)) return '现在不能新增零件，请刷新列表后重试。';
+function createReason(data) {
+  if (!object(data) || !object(data.capabilities) || data.capabilities['process.create'] !== true)
+    return '现在不能新增零件，请刷新列表后重试。';
   return '';
 }
 function blocked(result) {

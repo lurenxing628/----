@@ -1,7 +1,7 @@
 import Hours from './shared/hours.js';
 import { object, ref48, isDate, localTime, failure } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 // 本文件另外保证：报工精确工时已解析成 shared/hours.js 的精确量。
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const scalarKeys = [

@@ -1709,9 +1709,6 @@ body.aps-workbench .wb-filter-pop-option-count {
   flex: none;
   font-variant-numeric: tabular-nums;
 }
-body.aps-workbench .wb-filter-pop-warnings {
-  overflow-wrap: anywhere;
-}
 body.aps-workbench .wb-filter-pop-pager {
   display: flex;
   align-items: center;

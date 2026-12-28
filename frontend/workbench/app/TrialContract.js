@@ -2,7 +2,7 @@ import { object, ref48, localTime, checker, isSearchText } from './shared/contra
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 // 本文件另外保证：导航目标与试调范围准入合法，并给出试调工序执行锚是否仍有效的唯一判据。
 const fields = (v, keys) => object(v) && keys.every((k) => Object.prototype.hasOwnProperty.call(v, k));
 const INVALID = '试调数据不完整或不一致，请刷新后重试。';
@@ -76,9 +76,8 @@ function hasValidExecutionAnchor(task) {
     !task.issues.some((item) => item.code === 'scenario_execution_anchor_outdated')
   );
 }
-// 问题、调整记录与采用预检里点名一道工序时的可读标签；甘特另按甘特的分件写法标注。
-const taskLabel = (t) =>
-  `${t.batch_id} · ${t.sequence} ${t.process_label}${t.piece_id ? '（分件 ' + t.piece_id + '）' : ''}`;
+// 问题、调整记录与采用预检里点名一道工序时的可读标签。
+const taskLabel = (t) => `${t.batch_id} · ${t.sequence} ${t.process_label}`;
 // 一道安排自己记下的设备或人员（编码 · 名称）：当前侧读 task 的 machine_*/operator_*，原侧读 task.original 的同名字段。
 // 详情、结果表与甘特条都读整道安排两侧各自的名称与永久编码，同一永久资源在保留安排和新槽上可以分别显示建稿名与保存名；泳道、搜索和按资源统计的表仍按资源目录。
 const resourceLabel = (ref, code, label) =>

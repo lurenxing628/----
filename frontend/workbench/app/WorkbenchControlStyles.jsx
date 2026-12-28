@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import { getIconNodes } from './shared/ui/icons.jsx';
 
-// name 只取下面 ICONS 里的固定图标名。
+// name 只取下面 applyThemedIcons 里的固定图标名。
 function iconURL(name, color) {
   const nodes = getIconNodes(name);
   const ns = 'http://www.w3.org/2000/svg',
@@ -22,26 +22,31 @@ function iconURL(name, color) {
   return 'url("data:image/svg+xml,' + encodeURIComponent(new XMLSerializer().serializeToString(svg)) + '")';
 }
 
-// Variable names are spelled out in full so the style contract can trace where 20-controls.css gets these custom properties from.
-const ICONS = Object.freeze({
-  '--wb-control-select-icon': 'chevron-down',
-  '--wb-control-date-icon': 'calendar-days',
-  '--wb-control-time-icon': 'clock-3',
-  '--wb-control-disclosure-icon': 'chevron-right',
-});
+const CONTROL_ICON_NAMES = Object.freeze([
+  '--wb-control-select-icon',
+  '--wb-control-date-icon',
+  '--wb-control-time-icon',
+  '--wb-control-disclosure-icon',
+]);
 
 // 浅色与深色主题都在随包样式里定义 --ui-info-muted（colors.css、dark.css）。
-function themedIcons() {
+function applyThemedIcons(style) {
   const color = getComputedStyle(document.documentElement).getPropertyValue('--ui-info-muted').trim();
-  return Object.entries(ICONS).map(([name, icon]) => [name, iconURL(icon, color)]);
+  style.setProperty('--wb-control-select-icon', iconURL('chevron-down', color));
+  style.setProperty('--wb-control-date-icon', iconURL('calendar-days', color));
+  style.setProperty('--wb-control-time-icon', iconURL('clock-3', color));
+  style.setProperty('--wb-control-disclosure-icon', iconURL('chevron-right', color));
 }
 
 function WorkbenchControlStyles() {
   React.useLayoutEffect(() => {
     const style = document.body.style;
-    const names = Object.keys(ICONS);
-    const previous = names.map((name) => [name, style.getPropertyValue(name), style.getPropertyPriority(name)]);
-    const update = () => themedIcons().forEach(([name, value]) => style.setProperty(name, value));
+    const previous = CONTROL_ICON_NAMES.map((name) => [
+      name,
+      style.getPropertyValue(name),
+      style.getPropertyPriority(name),
+    ]);
+    const update = () => applyThemedIcons(style);
     const observer = new MutationObserver(update);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     update();

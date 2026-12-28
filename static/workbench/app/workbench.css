@@ -5044,11 +5044,6 @@ body.aps-workbench .wb-gantt-point-swatch {
 .wb-gantt-route-swatch {
   border-top: 1px solid var(--wb-gantt-route);
 }
-.wb-gantt-graph-note {
-  padding: 8px 10px;
-  color: var(--ui-info-muted);
-  font-size: var(--font-size-1);
-}
 .wb-gantt-graph-lines {
   position: absolute;
   pointer-events: none;
@@ -5116,11 +5111,6 @@ body.aps-workbench .wb-gantt-point-swatch {
   color: var(--ui-info-muted);
   font-size: var(--font-size-2);
   line-height: 18px;
-}
-.gantt-route-group h4 {
-  margin: 12px 0 6px;
-  font-size: var(--font-size-1);
-  font-weight: 500;
 }
 .gantt-route-list {
   list-style: none;
@@ -5346,31 +5336,6 @@ body.aps-workbench :is(.wb-gantt-detail-layout, .plan-main) .wb-gantt-detail-pan
 }
 .wb-gantt-detail-panel .wb-gantt-detail-section-body > :last-child {
   margin-bottom: 0;
-}
-.wb-gantt-detail-panel .gantt-route-group {
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-.wb-gantt-detail-panel .gantt-route-group + .gantt-route-group {
-  margin-top: var(--space-2);
-  border-top: 1px solid var(--ui-border);
-}
-.wb-gantt-detail-panel .gantt-route-group-heading {
-  margin: 0;
-  padding: var(--space-2) 0;
-  font-size: var(--font-size-2);
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--ui-text);
-}
-.wb-gantt-detail-panel summary.gantt-route-group-heading {
-  cursor: pointer;
-}
-.wb-gantt-detail-panel .gantt-route-group-heading small {
-  font-size: var(--font-size-1);
-  color: var(--ui-info-muted);
-  font-weight: 400;
 }
 .wb-gantt-detail-panel summary:focus-visible {
   outline: 2px solid var(--ui-primary);
@@ -7181,9 +7146,6 @@ body.aps-workbench .wb-filter-pop-option-label {
 body.aps-workbench .wb-filter-pop-option-count {
   flex: none;
   font-variant-numeric: tabular-nums;
-}
-body.aps-workbench .wb-filter-pop-warnings {
-  overflow-wrap: anywhere;
 }
 body.aps-workbench .wb-filter-pop-pager {
   display: flex;
@@ -10074,8 +10036,12 @@ tr[data-process-pending-choice~="no_supplier_available"] {
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--wb-hairline);
 }
-.plan-workspace .plan-inspector .gantt-route {
+.plan-workspace .plan-inspector section.gantt-route {
   margin-top: var(--space-3);
+}
+.plan-workspace .plan-inspector section + .wb-gantt-detail-section {
+  margin-top: var(--space-3);
+  border-top: 1px solid var(--ui-border);
 }
 .plan-inspector section + section {
   margin-top: var(--space-4);
@@ -11007,13 +10973,6 @@ body.aps-workbench .fg-toolbar .fg-search {
   flex-wrap: wrap;
   gap: var(--space-2);
 }
-.fg-live .gantt-route {
-  padding-block: var(--space-3);
-  border-block: 1px solid var(--ui-border);
-}
-.fg-live .gantt-route h3 {
-  margin-bottom: var(--space-2);
-}
 .fg-live .fg-chain-strip {
   min-width: 0;
 }
@@ -11787,14 +11746,6 @@ body.aps-workbench .fg-toolbar .fg-search {
   line-height: 1.8;
   color: var(--ui-info-muted);
   font-size: var(--font-size-1);
-}
-.run-history-workspace .rh-notice {
-  padding: 10px var(--space-3);
-  margin: var(--space-2) 0;
-  background: var(--ui-surface-muted);
-  border-left: 3px solid var(--ui-warning);
-  line-height: var(--wb-line-relaxed);
-  overflow-wrap: anywhere;
 }
 .run-history-workspace .rh-danger {
   color: var(--ui-danger-text);

@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import C from './DashboardContract.js';
 import P from './DashboardPanels.jsx';
-import { Button, CommandAction, Modal, ErrorBox, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, Modal, ErrorBox, useFormErrorReveal } from './ResourceControls.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -53,6 +53,15 @@ function fieldValidationError(fields) {
   return err;
 }
 
+function expectedBasis(item) {
+  return {
+    expected_handling_revision: item.handling_revision,
+    expected_source_state: item.source_state,
+    expected_risk_code: item.risk.code,
+    expected_source_digest: item.source_digest,
+  };
+}
+
 function inputFor(draft, item) {
   const normalized = (text) => text.trim() || null;
   const reopen = item.handling.status === 'closed';
@@ -62,11 +71,12 @@ function inputFor(draft, item) {
     if (rule.required_fields.includes('reason') && !reason) {
       throw fieldValidationError([{ path: 'reason', message: '请填写重开原因。' }]);
     }
-    return { reason };
+    return { reason, ...expectedBasis(item) };
   }
   const input = {
     target_status: draft.target_status,
     ...Object.fromEntries(C.fields.map((k) => [k, normalized(draft[k])])),
+    ...expectedBasis(item),
   };
   if (input.completed_at && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(input.completed_at)) input.completed_at += ':00';
   const missing = rule.required_fields.filter((k) => !input[k]);
@@ -135,22 +145,19 @@ function Handling({ basis, scope, command, onClose, settlement }) {
     errorRef = React.useRef(null);
   const lifecycle = useSubjectLifecycle(item.item_ref);
   const guardId = React.useId();
-  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => item.item_ref });
+  const reread = useGuardedRun({ intent: command, getSubject: () => item.item_ref });
   const reading = reread.loading;
   const saved = command.saved,
     reopen = item.handling.status === 'closed';
   const dirty = !sameHandlingDraft(draft, baseDraft, reopen);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    // 守的是改过的草稿与在途、未决的提交；「刷新最新条目」只是读取，不算未保存内容。条目出域时草稿怎么守由 lifecycle 统一回答。
+    // 守的是改过的草稿与在途提交；「刷新最新条目」只是读取，不算未保存内容。条目出域时草稿怎么守由 lifecycle 统一回答。
     dirty: lifecycle.guardDirty(dirty, {
       done: Boolean(saved),
       busy: command.busy,
-      unconfirmed: Boolean(command.unconfirmed),
     }),
-    message: command.unconfirmed
-      ? '上次处置结果尚未确认，离开前请先核对。'
-      : '当前处置填写内容尚未保存，离开会放弃本次填写。',
+    message: '当前处置填写内容尚未保存，离开会放弃本次填写。',
   });
   async function close(detail) {
     if (closeLocked) return;
@@ -158,14 +165,12 @@ function Handling({ basis, scope, command, onClose, settlement }) {
       (detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) ||
       (await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
     ) {
-      if (command.unconfirmed) command.abandon();
-      else command.clearRejection();
+      command.clearRejection();
       onClose();
     }
   }
-  const action = reopen ? 'reopen' : 'transition',
-    context = item.write_context;
-  const revoked = !basis.usable(context.write_token);
+  const action = reopen ? 'reopen' : 'transition';
+  const revoked = !basis.usable(item);
   // 待核对是派生值：宿主持有者的最新读取已不是草稿依据，且这次读取成功、条目仍在范围内，就等用户采用。
   const review =
     !saved && basis.current !== base && !reading && !basis.loadFailed && !lifecycle.inactive
@@ -173,7 +178,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
       : null;
   const locked = command.busy || reading || Boolean(command.refreshing),
     closeLocked = locked || settlement.loading;
-  const editLocked = locked || !!command.unconfirmed || lifecycle.inactive;
+  const editLocked = locked || lifecycle.inactive;
   const update = (k, v) => {
     setDraft((previous) => ({ ...previous, [k]: v }));
     setError(null);
@@ -181,12 +186,11 @@ function Handling({ basis, scope, command, onClose, settlement }) {
   };
   async function reloadItem() {
     if (locked) return;
-    const { snapshot_ref: _, ...durable } = scope;
-    const cleanQuery = { ...durable, page: 1 };
+    const cleanQuery = { ...scope, page: 1 };
     await reread.run(
       async (signal, { isCurrent }) => {
         setError(null);
-        const listRes = await C.list(cleanQuery, signal, item.item_ref, null);
+        const listRes = await C.list(cleanQuery, signal, item.item_ref);
         if (!listRes.data.checked_item.in_scope) {
           if (isCurrent()) {
             lifecycle.markOutOfScope();
@@ -195,7 +199,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
           }
           return undefined;
         }
-        return C.detail(item.item_ref, { ...cleanQuery, snapshot_ref: listRes.meta.snapshot_ref }, undefined, signal);
+        return C.detail(item.item_ref, cleanQuery, undefined, signal);
       },
       {
         onCommit: (read) => {
@@ -239,13 +243,8 @@ function Handling({ basis, scope, command, onClose, settlement }) {
     command.clearRejection();
     setError(notice ? failure(notice) : null);
   }
-  async function replay() {
-    if (locked || !command.unconfirmed) return;
-    setError(null);
-    await command.replay();
-  }
   async function submit() {
-    if (command.unconfirmed || locked || review || revoked || lifecycle.inactive) return;
+    if (locked || review || revoked || lifecycle.inactive) return;
     const badInput = findBadNativeInputs(formRef.current);
     if (badInput) {
       setError(badInput);
@@ -274,7 +273,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
         ? '最新条目尚未刷新成功，请再次刷新或关闭弹窗。'
         : revoked
           ? '这条记录状态已变化，请点「刷新最新条目」核对，或请关闭后刷新列表重新打开。'
-          : context.capabilities[action] !== true
+          : item.capabilities[action] !== true
             ? '这条记录现在不能处置，请刷新后重试。'
             : '';
   return (
@@ -295,19 +294,17 @@ function Handling({ basis, scope, command, onClose, settlement }) {
             </Button>
           )}
           {!saved && (
-            <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={replay}>
-              <Button
-                reasonDisplay={activeError && activeError.message === disabledReason ? 'tooltip' : 'inline'}
-                icon="check"
-                className="btn primary"
-                busy={command.busy}
-                disabled={locked || lifecycle.inactive || basis.loadFailed}
-                reason={disabledReason}
-                onClick={submit}
-              >
-                {reopen ? '确认重新打开' : '提交处置'}
-              </Button>
-            </CommandAction>
+            <Button
+              reasonDisplay={activeError && activeError.message === disabledReason ? 'tooltip' : 'inline'}
+              icon="check"
+              className="btn primary"
+              busy={command.busy}
+              disabled={locked || lifecycle.inactive || basis.loadFailed}
+              reason={disabledReason}
+              onClick={submit}
+            >
+              {reopen ? '确认重新打开' : '提交处置'}
+            </Button>
           )}
         </>
       }

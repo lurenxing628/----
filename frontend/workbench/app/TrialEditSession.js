@@ -11,24 +11,8 @@ import {
   reconcileDraft,
   reconcileNotice,
 } from './shared/contract/kit.js';
-import { useWriteExpiry } from './shared/session/write-basis.js';
 
 const exactTime = (value) => WorkbenchFormat.dateTime(value, { seconds: true, fractions: true });
-
-// 当前展示的试调草稿能否按读到的写票发起新写入。保存、放弃与工序调整共用这一份判断，由 TrialWorkspace 按页面当前展示的草稿派生一次：
-// lapse 为 'revoked'：写票被服务端明确撤销（basis 登记了这次拒绝，拒绝之前读到的草稿都不能再发，拒绝之后读回的草稿才是新依据）；
-// lapse 为 'expired'：写票的本地有效期已到。两者同时成立时报撤销：草稿或正式计划确实已经变了，到期只说明页面停留过久，两者都靠刷新读回解决。
-// 有未决命令时按原键重放不验票，lapse 为 null；已保存的试调方案没有写入上下文，已放弃的草稿不签发写票（write_token 为 null），
-// 两者都没有可撤销的票，不查撤销登记，不能写的原因由写入上下文自己的 capabilities 与 blocked_reasons 说明。
-// checkExpired() 在点击当下拦住刚到期、尚未重绘的发送。
-function useDraftWriteState({ basis, data, commands }) {
-  const context = data && !data.scenario_ref ? data.write_context : null;
-  const { expired, checkExpired } = useWriteExpiry(context ? context.expires_at : null);
-  const token = context ? context.write_token : null;
-  const revoked = token !== null && !basis.usable(token);
-  const lapse = commands.unconfirmed ? null : revoked ? 'revoked' : expired ? 'expired' : null;
-  return { lapse, checkExpired };
-}
 
 function initialFormValues(task) {
   const external = task.source === 'external';
@@ -71,15 +55,14 @@ function sameConflictFresh(item, freshValues) {
 // 单一持续挂载的 (draft_ref, task_ref) 试调编辑会话：
 // 由 TrialWorkspace 持有并在收起右侧详情抽屉时保持存活；将写权限 editable、远端最新基准 base、本地表单 form
 // 与按稳定字段键索引的待核对三路冲突 pendingConflicts 正交分离。
-// writeState 是页面派生的草稿写入依据（useDraftWriteState）：能否提交新调整 canSubmitNew 与提交时的拦截都认它，writeLapse 交给编辑器说明原因。
-function useTrialEditSession({ data, commands, guardOwner, writeState }) {
+function useTrialEditSession({ data, commands, guardOwner }) {
   const [session, setSession] = React.useState(null);
   const taskRef = session ? session.taskRef : null;
   const draftMatch = Boolean(session && data && !data.scenario_ref && data.draft_ref === session.draftRef);
   const activeTask = draftMatch && taskRef ? C.taskIndexes(data.tasks).byRef.get(taskRef) || null : null;
   const draftEditing = Boolean(activeTask && data.status === 'editing');
   const editable = Boolean(draftEditing && activeTask.edit_context.can_change);
-  const editLocked = Boolean(commands.busy || commands.unconfirmed);
+  const editLocked = Boolean(commands.busy);
   const localDiff = Boolean(
     session &&
       draftEditing &&
@@ -89,19 +72,27 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
         session.form.cascade_downstream !== session.base.cascade_downstream),
   );
   const hasPendingConflicts = Boolean(session && draftEditing && session.pendingConflicts.length > 0);
-  const canSubmitNew = Boolean(
-    session && editable && !commands.blocked && !editLocked && !hasPendingConflicts && writeState.lapse === null,
+  const localDirty = Boolean(localDiff || hasPendingConflicts);
+  const activeIntent = commands.activeIntent || null;
+  const ownChange = Boolean(
+    draftMatch &&
+      activeIntent &&
+      activeIntent.action === 'change' &&
+      activeIntent.draft_ref === session.draftRef &&
+      activeIntent.input &&
+      activeIntent.input.task_ref === taskRef,
   );
-  const dirty = Boolean(session && (commands.busy || commands.unconfirmed || localDiff || hasPendingConflicts));
+  const ownBusy = Boolean(ownChange && commands.busy);
+  const ownError = ownChange ? commands.error : null;
+  const canSubmitNew = Boolean(session && editable && !commands.blocked && !editLocked && !hasPendingConflicts);
+  const dirty = Boolean(session && (localDirty || ownBusy));
 
   WorkbenchGuards.useDirtyGuard({
     owner: guardOwner,
     dirty,
-    message: commands.unconfirmed
-      ? '上次工序调整结果尚未确认，离开前请先核对。'
-      : hasPendingConflicts
-        ? '试调工序存在与最新资料冲突的改动尚未核对。'
-        : '试调工序的设备、人员、开工或顺延选择尚未保存。',
+    message: hasPendingConflicts
+      ? '试调工序存在与最新资料冲突的改动尚未核对。'
+      : '试调工序的设备、人员、开工或顺延选择尚未保存。',
   });
 
   React.useEffect(() => {
@@ -186,7 +177,7 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
   }
 
   function updateForm(next) {
-    commands.clearRejection();
+    if (ownChange) commands.clearRejection();
     setSession((prev) => (prev ? { ...prev, form: next, error: null } : prev));
   }
 
@@ -199,21 +190,15 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
   }
 
   async function cancel() {
-    if (commands.busy || !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-    if (commands.unconfirmed) commands.abandon();
-    else commands.clearRejection();
+    if (commands.busy) return;
+    if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
+    if (ownChange) commands.clearRejection();
     setSession(null);
-  }
-
-  function replay() {
-    if (!commands.unconfirmed || commands.busy || commands.refreshing) return false;
-    setSession((prev) => (prev ? { ...prev, error: null } : prev));
-    return commands.replay();
   }
 
   async function submit(task) {
     if (!session || session.taskRef !== task.task_ref) return false;
-    if (commands.unconfirmed || !canSubmitNew || writeState.checkExpired()) return false;
+    if (!canSubmitNew) return false;
     setSession((prev) => (prev ? { ...prev, error: null } : prev));
     const external = task.source === 'external';
     const pauseConstraint = task.edit_context.pause_constraint;
@@ -238,10 +223,16 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
           : ref48(value.machine_ref) && ref48(value.operator_ref),
         '请选择设备和人员。',
       );
-      return await commands.execute(
-        { action: 'change', draft_ref: data.draft_ref, input: { task_ref: task.task_ref, ...value } },
-        data.write_context.write_token,
-      );
+      return await commands.execute({
+        action: 'change',
+        draft_ref: data.draft_ref,
+        input: {
+          task_ref: task.task_ref,
+          ...value,
+          expected_draft_revision: data.revision,
+          expected_plan_version: data.baseline_freshness.current_official.version,
+        },
+      });
     } catch (error) {
       setSession((prev) => (prev ? { ...prev, error } : prev));
       return false;
@@ -253,18 +244,20 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
     active: Boolean(session),
     taskRef,
     dirty,
+    localDirty,
+    ownChange,
+    ownBusy,
+    ownError,
     canSubmitNew,
-    writeLapse: writeState.lapse,
     open,
     updateForm,
     acknowledgeConflicts,
     clear,
     cancel,
-    replay,
     submit,
   };
 }
 
-const TrialEditSession = { useDraftWriteState, useTrialEditSession };
-export { TrialEditSession, useDraftWriteState, useTrialEditSession };
+const TrialEditSession = { useTrialEditSession };
+export { TrialEditSession, useTrialEditSession };
 export default TrialEditSession;

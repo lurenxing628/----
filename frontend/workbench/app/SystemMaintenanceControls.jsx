@@ -1,4 +1,4 @@
-import { Button, CommandAction, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import A from './SystemMaintenanceAPI.js';
 import React from './shared/runtime/react.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -81,12 +81,12 @@ function Confirm({ action, row, reason, onClose, onConfirm }) {
     </Modal>
   );
 }
-function Outcome({ command, showConfigReplay }) {
-  const { intent, result, error, busy, unconfirmedFile } = command;
+function Outcome({ command, configActive }) {
+  const { intent, result, error, busy, pendingFile } = command;
   const sectionRef = React.useRef(null),
     errorRef = React.useRef(null),
     verifyErrorRef = React.useRef(null);
-  const configOwnsError = !showConfigReplay && intent && intent.action === 'config';
+  const configOwnsError = configActive && intent && intent.action === 'config';
   useFormErrorReveal({
     error,
     scopeRef: sectionRef,
@@ -94,21 +94,21 @@ function Outcome({ command, showConfigReplay }) {
     active: !configOwnsError,
   });
   useFormErrorReveal({
-    error: [command.unconfirmedVerifyError, command.unconfirmedReleaseError],
+    error: [command.pendingVerifyError, command.pendingReleaseError],
     scopeRef: sectionRef,
     feedbackRef: verifyErrorRef,
-    active: Boolean(unconfirmedFile && !busy && !command.suspended),
+    active: Boolean(pendingFile && !busy && !command.suspended),
   });
-  if (!intent && !result && !error && !unconfirmedFile) return null;
+  if (!intent && !result && !error && !pendingFile) return null;
   const op = result && result.kind === 'file_operation' && result.operation;
-  const verifyAnswer = unconfirmedFile ? command.unconfirmedAnswer : null;
+  const verifyAnswer = pendingFile ? command.pendingAnswer : null;
   const verifiedOp = verifyAnswer && verifyAnswer.kind === 'file_operation' ? verifyAnswer.operation : null;
   return (
     <section ref={sectionRef} className="sm-section sm-maintenance-outcome" aria-label="上次维护操作的结果">
       <div className="sm-section-head">
-        <h3>{intent ? intent.summary : unconfirmedFile ? unconfirmedFile.summary : '维护操作结果'}</h3>
+        <h3>{intent ? intent.summary : pendingFile ? pendingFile.summary : '维护操作结果'}</h3>
         <div className="sm-actions">
-          {(result || error) && !busy && !command.suspended && !unconfirmedFile && !command.configUnconfirmed && (
+          {(result || error) && !busy && !command.suspended && !pendingFile && (
             <Button icon="check" disabled={command.configRefreshing} onClick={command.acknowledgeOutcome}>
               确认结果
             </Button>
@@ -116,34 +116,20 @@ function Outcome({ command, showConfigReplay }) {
         </div>
       </div>
       <WorkbenchError ref={errorRef} error={error} />
-      {showConfigReplay && command.configUnconfirmed && !command.maintenanceRequired && (
-        <div className="sm-actions">
-          <CommandAction
-            pending={command.configUnconfirmed}
-            busy={busy}
-            locked={command.configReplayLocked || command.configRefreshing}
-            replayReason={command.configReplayReason}
-            onReplay={command.replayConfig}
-          />
-        </div>
-      )}
       {busy && <p role="status">正在执行维护操作，请稍候…</p>}
-      {unconfirmedFile && !busy && !command.suspended && (
-        <div className="sm-notice" data-unconfirmed-file-verification>
+      {pendingFile && !busy && !command.suspended && (
+        <div className="sm-notice" data-pending-file-verification>
           <p>
-            上次「{unconfirmedFile.summary}」{unconfirmedFile.filename ? '（' + unconfirmedFile.filename + '）' : ''}
+            上次「{pendingFile.summary}」{pendingFile.filename ? `（${pendingFile.filename}）` : ''}
             结果待确认，已按提交前生成的维护编号精确查询结果。
           </p>
-          <WorkbenchReference label="待核对维护编号" value={unconfirmedFile.jobRef} />
-          {unconfirmedFile.note && <p className="sm-meta">备份备注：{unconfirmedFile.note}</p>}
-          {command.unconfirmedVerifying && <p role="status">正在按维护编号查询本次结果…</p>}
-          {command.unconfirmedReleasing && <p role="status">正在刷新维护状态与备份清单…</p>}
-          <WorkbenchError
-            ref={verifyErrorRef}
-            error={command.unconfirmedVerifyError || command.unconfirmedReleaseError}
-          />
-          {!command.unconfirmedVerifying &&
-            !command.unconfirmedVerifyError &&
+          <WorkbenchReference label="待核对维护编号" value={pendingFile.jobRef} />
+          {pendingFile.note && <p className="sm-meta">备份备注：{pendingFile.note}</p>}
+          {command.pendingVerifying && <p role="status">正在按维护编号查询本次结果…</p>}
+          {command.pendingReleasing && <p role="status">正在刷新维护状态与备份清单…</p>}
+          <WorkbenchError ref={verifyErrorRef} error={command.pendingVerifyError || command.pendingReleaseError} />
+          {!command.pendingVerifying &&
+            !command.pendingVerifyError &&
             (verifiedOp ? (
               <div role="status">
                 <p>
@@ -168,27 +154,27 @@ function Outcome({ command, showConfigReplay }) {
           <div className="sm-actions">
             <Button
               icon="refresh-cw"
-              busy={command.unconfirmedVerifying}
-              disabled={!command.canVerifyUnconfirmed}
-              onClick={command.verifyUnconfirmedFile}
+              busy={command.pendingVerifying}
+              disabled={!command.canVerifyPending}
+              onClick={command.verifyPendingFile}
             >
               再次核对结果
             </Button>
             {command.showReleaseNotRecorded ? (
               <Button
                 icon="refresh-cw"
-                busy={command.unconfirmedReleasing}
+                busy={command.pendingReleasing}
                 disabled={!command.canReleaseNotRecorded}
-                onClick={command.releaseNotRecordedUnconfirmed}
+                onClick={command.releaseNotRecordedPending}
               >
                 刷新状态并结束本次等待
               </Button>
             ) : (
               <Button
                 icon="check"
-                disabled={!command.canAcknowledgeUnconfirmed}
-                reason={command.canAcknowledgeUnconfirmed ? '' : '请先按维护编号查询到明确结果后再确认。'}
-                onClick={command.acknowledgeUnconfirmedFile}
+                disabled={!command.canAcknowledgePending}
+                reason={command.canAcknowledgePending ? '' : '请先按维护编号查询到明确结果后再确认。'}
+                onClick={command.acknowledgePendingFile}
               >
                 已核对维护记录
               </Button>

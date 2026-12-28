@@ -26,8 +26,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 // Axis numbers encode factory-local wall-clock fields; UTC extraction must not shift them to the browser timezone.
 const ZOOM_MAX = 128;
 const NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
-const pieceLabel = (t) => (t.piece_id === null ? '共同工序' : '分件 ' + t.piece_id);
-const taskLabel = (t) => t.batch_id + ' · ' + t.sequence + ' ' + t.process_label + ' · ' + pieceLabel(t);
+const taskLabel = (t) => `${t.batch_id} · ${t.sequence} ${t.process_label}`;
 const issueTone = (issues) =>
   !issues.length ? '' : issues.some((item) => item.severity !== 'warning') ? 'blocker' : 'warning';
 // 零时长实绩锚按几何照旧画成可点菱形；成员已退出（冻结）或报工依据已变更（锚失效）的只是原试调安排，标题、悬浮提示与打印说明都不说成按实绩固定。
@@ -726,7 +725,6 @@ function Gantt({
         sequence: t.sequence,
         process: t.process_label,
         batch: t.batch_id,
-        piece: pieceLabel(t),
         resource: ArrangementExecutor.summary(
           t.source,
           t.supplier_label,
@@ -965,7 +963,7 @@ function Gantt({
                       {r.t.sequence} {r.t.process_label}
                     </strong>
                     <small>
-                      {r.t.batch_id} · {pieceLabel(r.t)}
+                      {r.t.batch_id}
                       {r.ghost
                         ? view === 'batch'
                           ? ' · 原安排'

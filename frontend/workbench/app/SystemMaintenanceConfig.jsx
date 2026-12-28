@@ -1,4 +1,4 @@
-import { Button, CommandAction, Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import { Button, Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
 import { fieldErrors, fieldMessages, stale } from './resource-contract.js';
 import A from './SystemMaintenanceAPI.js';
 import { Preferences } from './SystemMaintenanceControls.jsx';
@@ -6,8 +6,8 @@ import { failure, reconcileDraft, reconcileNotice, sameFieldValue } from './shar
 import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
-import { WorkbenchError } from './WorkbenchReferences.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
 
 const fieldKind = (field) => (field.switch ? 'exact' : 'number');
 const sameConfig = (a, b) => A.fields.every((field) => sameFieldValue(fieldKind(field), a[field.key], b[field.key]));
@@ -15,7 +15,7 @@ const sameConfig = (a, b) => A.fields.every((field) => sameFieldValue(fieldKind(
 function SystemMaintenanceConfig({ revision, command, active, tab, ...preferences }) {
   const [draft, setDraft] = React.useState(null),
     [validated, setValidated] = React.useState(false);
-  // 单一编辑基准：null 未读取；{ kind: 'read', read } 已接纳 GET 信封（值、默认项与写票同源）；{ kind: 'confirmed', config } 保存已确收等待重读（无写票）。
+  // 单一编辑基准：null 未读取；{ kind: 'read', read } 已接纳 GET 信封（值、默认项与配置摘要同源）；{ kind: 'confirmed', config } 保存已确收等待重读。
   const [base, setBase] = React.useState(null),
     [replace, setReplace] = React.useState(false),
     [mergeError, setMergeError] = React.useState(null);
@@ -39,16 +39,14 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   const configRefreshing = command.configRefreshing;
   const refreshing = request.loading || configRefreshing;
   const configError = command.intent && command.intent.action === 'config' ? command.error : null;
-  const baseRejected = Boolean(baseRead && !command.ledger.usable(baseRead, baseRead.data.write_context.write_token));
-  const guardOwner = WorkbenchGuards.useDirtyGuard({
-    dirty: Boolean(changed || configBusy || command.configUnconfirmed),
+  const baseRejected = Boolean(baseRead && command.isConfigStale(baseRead));
+  WorkbenchGuards.useDirtyGuard({
+    dirty: Boolean(changed || configBusy),
     message: configBusy
       ? '配置正在保存中，结果尚未确认；离开将放弃本次保存核对，确认离开吗？'
-      : command.configUnconfirmed
-        ? '上次配置保存结果尚未确认，离开前请先核对当前配置。'
-        : '系统自动维护配置存在未保存修改，确认离开当前页面吗？',
+      : '系统自动维护配置存在未保存修改，确认离开当前页面吗？',
   });
-  const reread = useGuardedRun({ intent: command.configSession, guardOwner, getSubject: () => 'system-config' });
+  const reread = useGuardedRun({ intent: command.configSession, getSubject: () => 'system-config' });
   const cancelReread = reread.cancel;
   React.useEffect(() => {
     if (!onConfigTab) {
@@ -62,11 +60,6 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
       setMergeError(null);
     }
   }, [onConfigTab, cancelReread, clearLocalReveal]);
-  React.useEffect(() => {
-    if (!onConfigTab && !command.busy && !configRefreshing && command.configUnconfirmed) {
-      command.abandonConfig();
-    }
-  }, [onConfigTab, command.configUnconfirmed, command.busy, configRefreshing]);
   function adoptRead(read, nextDraft, nextMergeError = null) {
     latestReadRef.current = read;
     setBase({ kind: 'read', read });
@@ -139,7 +132,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               : '';
   const readReason = readStatus && changed && !needsMerge ? '有未保存修改；' + readStatus : readStatus;
   const reason = command.lockedReason || readReason;
-  const canSave = !reason && !command.configUnconfirmed;
+  const canSave = !reason;
   const editLocked = !canSave;
   const configActionBusy = () => command.isConfigBusy() || command.busy || configRefreshing;
   function replaceDraft(res) {
@@ -150,26 +143,15 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
     setMergeError(null);
     await reread.run(() => request.reloadAndWait(), discardDraft ? { onCommit: replaceDraft } : {});
   }
-  // 放弃草稿：有未决保存时，放弃它的确认就是守卫那一次，直接刷新；没有未决时先开放弃窗确认丢弃修改。
-  const requestDiscard = () => (command.configUnconfirmed ? refreshConfig({ discardDraft: true }) : setReplace(true));
+  const requestDiscard = () => setReplace(true);
   function applyMergedIncoming(targetRead) {
     const specs = A.fields.map((field) => ({ key: field.key, label: field.label, kind: fieldKind(field) }));
     const merged = reconcileDraft(draft, baseConfig.values, targetRead.data.values, specs);
     const notice = reconcileNotice(merged);
     adoptRead(targetRead, merged.draft, notice ? failure(notice) : null);
   }
-  async function acceptIncoming() {
+  function acceptIncoming() {
     if (!incomingRead || !baseRead || configActionBusy()) return;
-    if (command.configUnconfirmed) {
-      setMergeError(null);
-      await reread.run(() => request.reloadAndWait(), {
-        onCommit: (res) => {
-          command.clearConfigRejection();
-          applyMergedIncoming(res);
-        },
-      });
-      return;
-    }
     command.clearConfigRejection();
     applyMergedIncoming(incomingRead);
   }
@@ -230,22 +212,6 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
                 onClick={() => refreshConfig({ discardDraft: false })}
               >
                 刷新最新配置（保留草稿）
-              </Button>
-            </div>
-          </div>
-        )}
-        {command.configUnconfirmed && !baseRejected && !needsMerge && (
-          <div ref={configNoticeRef} className="sm-notice" role="status">
-            {changed
-              ? '上次配置保存结果尚未确认；请先点下方「重试并核对结果」。如需改读最新配置核对差异，可刷新并保留当前草稿，或在下方放弃草稿并刷新。'
-              : '上次配置保存结果尚未确认；请先点下方「重试并核对结果」，也可改读最新配置核对结果。'}
-            <div className="sm-actions">
-              <Button
-                icon="refresh-cw"
-                disabled={command.busy || refreshing}
-                onClick={() => refreshConfig({ discardDraft: !changed })}
-              >
-                {changed ? '刷新最新配置（保留草稿）' : '刷新最新配置'}
               </Button>
             </div>
           </div>
@@ -380,36 +346,21 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               </span>
               <div className="sm-actions">
                 {!needsMerge && (
-                  <Button
-                    icon="rotate-ccw"
-                    disabled={
-                      command.configUnconfirmed ? command.busy || configRefreshing || !changed : !canSave || !changed
-                    }
-                    onClick={requestDiscard}
-                  >
+                  <Button icon="rotate-ccw" disabled={!canSave || !changed} onClick={requestDiscard}>
                     放弃草稿并刷新
                   </Button>
                 )}
-                <CommandAction
-                  pending={command.configUnconfirmed}
+                <Button
+                  icon="check"
+                  type="submit"
+                  className="btn primary"
                   busy={configBusy}
-                  locked={command.configReplayLocked || configRefreshing}
-                  replayReason={command.configReplayReason}
+                  disabled={!canSave}
+                  reason={reason}
                   reasonDisplay="tooltip"
-                  onReplay={command.replayConfig}
                 >
-                  <Button
-                    icon="check"
-                    type="submit"
-                    className="btn primary"
-                    busy={configBusy}
-                    disabled={!canSave}
-                    reason={reason}
-                    reasonDisplay="tooltip"
-                  >
-                    保存维护配置
-                  </Button>
-                </CommandAction>
+                  保存维护配置
+                </Button>
               </div>
             </div>
             {validated && !validation.valid && (

@@ -1,5 +1,5 @@
 import A from './ProcessActionContract.js';
-import { failure, ref48, token32 } from './shared/contract/kit.js';
+import { failure, ref48 } from './shared/contract/kit.js';
 
 function hoursCounts(data) {
   return {
@@ -22,21 +22,12 @@ function exportBody(request, selection, format) {
   if (!['all', 'filtered', 'explicit'].includes(selection) || !['csv', 'xlsx'].includes(format))
     throw failure('请先选择导出范围和文件格式。');
   if (request.target_ref) {
-    if (
-      selection !== 'explicit' ||
-      !ref48(request.target_ref) ||
-      !token32(request.snapshot_ref) ||
-      !Number.isSafeInteger(request.page_size) ||
-      request.page_size < 1 ||
-      request.page_size > 200
-    )
+    if (selection !== 'explicit' || !ref48(request.target_ref))
       throw failure('当前详情只导出这条零件，请刷新详情后再试。');
     return {
       format,
       selection,
       scope: {},
-      snapshot_ref: request.snapshot_ref,
-      page_size: request.page_size,
       target_ref: request.target_ref,
       refs: [request.target_ref],
     };

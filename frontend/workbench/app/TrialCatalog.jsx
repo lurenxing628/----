@@ -6,7 +6,6 @@ import RunHistoryAPI from './RunHistoryAPI.js';
 import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
-import { useWriteBasis, useWriteExpiry } from './shared/session/write-basis.js';
 import A from './TrialAPI.js';
 import U from './TrialControls.jsx';
 import S from './TrialSession.js';
@@ -43,29 +42,63 @@ function DerivationSummary({ derivation }) {
   );
 }
 
-function DraftScenarios({ id, draftRef, draftName, disabled, onOpen, openReason, onClose, headingRef }) {
-  const [query, setQuery] = React.useState({ page: 1, snapshot_ref: null });
+function DraftScenarios({
+  id,
+  draftRef,
+  draftName,
+  disabled,
+  onOpen,
+  openReason,
+  onClose,
+  headingRef,
+  parentSyncSeq,
+  getParentSeq,
+  onSyncSummary,
+}) {
+  const [query, setQuery] = React.useState({ page: 1 });
   const [reload, refresh] = React.useReducer((n) => n + 1, 0);
+  const getParentSeqRef = React.useRef(getParentSeq);
+  getParentSeqRef.current = getParentSeq;
+  const onSyncSummaryRef = React.useRef(onSyncSummary);
+  onSyncSummaryRef.current = onSyncSummary;
+  const prevParentSyncRef = React.useRef(parentSyncSeq);
   const headingId = id + '-heading';
   const q = {
     draft_ref: draftRef,
     status: 'all',
     page: query.page,
     size: 10,
-    ...(query.snapshot_ref ? { snapshot_ref: query.snapshot_ref } : {}),
   };
   // 同一草稿的方案列表翻页与原地重读时表格不卸载、继续显示上一页（read.shown）；打开与翻页只认本次读取结果（read.result）。
   const read = useQuery(
-    (signal) => A.read('/trial/scenarios', q, signal),
-    [draftRef, query.page, query.snapshot_ref, reload],
+    (signal) => {
+      const atParentSeq = getParentSeqRef.current();
+      return A.read('/trial/scenarios', q, signal).then((response) => ({ response, atParentSeq }));
+    },
+    [draftRef, query.page, reload],
     { keep: draftRef },
   );
-  const shown = read.shown && read.shown.data,
-    data = read.result && read.result.data;
+  const shown = read.shown && read.shown.response.data,
+    data = read.result && read.result.response.data;
   function reset() {
-    setQuery({ page: 1, snapshot_ref: null });
+    setQuery({ page: 1 });
     refresh();
   }
+  React.useEffect(() => {
+    if (prevParentSyncRef.current === parentSyncSeq) return;
+    prevParentSyncRef.current = parentSyncSeq;
+    setQuery({ page: 1 });
+    refresh();
+  }, [parentSyncSeq]);
+  React.useEffect(() => {
+    if (!read.result) return;
+    const d = read.result.response.data;
+    onSyncSummaryRef.current(draftRef, {
+      scenario_count: d.page.total,
+      ...(d.page.number === 1 ? { latest_saved_at: d.items[0] ? d.items[0].updated_at : null } : {}),
+      atParentSeq: read.result.atParentSeq,
+    });
+  }, [read.result, draftRef]);
   return (
     <section id={id} className="tt-draft-scenarios" role="region" aria-labelledby={headingId}>
       <div className="tt-heading">
@@ -137,38 +170,29 @@ function DraftScenarios({ id, draftRef, draftName, disabled, onOpen, openReason,
           page={shown.page}
           label="本草稿方案"
           busy={read.loading || !data}
-          onPage={(page) => setQuery({ page, snapshot_ref: read.result.meta.snapshot_ref })}
+          onPage={(page) => setQuery({ page })}
         />
       )}
     </section>
   );
 }
 
-const catalogDiscardLapseReasons = {
-  revoked: '试调列表已更新，请点击「刷新列表」后再提交',
-  expired: '当前列表已过期，请点击「刷新列表」后再提交',
-};
-
-function CatalogDiscardModal({ target, liveRow, commands, basis, read, onClose, onRefreshList }) {
+function CatalogDiscardModal({ target, liveRow, commands, read, onClose, onRefreshList }) {
   const guardId = React.useId();
   const [confirm, setConfirm] = React.useState(false);
   const bodyRef = React.useRef(null),
     feedbackRef = React.useRef(null);
   useFormErrorReveal({ error: commands.error, scopeRef: bodyRef, feedbackRef });
-  const liveCtx = liveRow && liveRow.discard_write_context ? liveRow.discard_write_context : null;
-  const capable = Boolean(liveCtx && liveCtx.capabilities['trial.discard'] === true && liveCtx.write_token);
-  const { expired, checkExpired } = useWriteExpiry(liveCtx ? liveCtx.expires_at : null);
-  const revoked = Boolean(capable && !basis.usable(liveCtx.write_token));
-  const lapse = commands.unconfirmed ? null : revoked ? 'revoked' : expired ? 'expired' : null;
-  const editLocked = commands.busy || Boolean(commands.unconfirmed);
+  const capable = Boolean(liveRow && liveRow.capabilities['trial.discard'] === true);
+  const editLocked = commands.busy;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: commands.busy || Boolean(commands.unconfirmed),
-    message: commands.unconfirmed ? '上次放弃草稿结果尚未确认，离开前请先核对试调列表。' : '放弃草稿还在提交，请稍候。',
+    dirty: commands.busy,
+    message: '放弃草稿还在提交，请稍候。',
   });
   React.useEffect(() => {
     setConfirm(false);
-  }, [liveRow, lapse]);
+  }, [liveRow]);
   async function close(detail) {
     if (commands.busy) return;
     if (
@@ -176,22 +200,18 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, read, onClose, 
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
     )
       return;
-    if (commands.unconfirmed) commands.abandon();
-    else commands.clearRejection();
+    commands.clearRejection();
     onClose();
   }
-  const unavailableReason =
-    !commands.unconfirmed && read.result && !capable ? '该草稿已不可放弃或已不在当前列表中，请刷新列表后重试' : '';
-  const confirmDisabled = commands.unconfirmed
-    ? commands.busy || read.loading
-    : !confirm || commands.busy || read.loading || !capable || lapse !== null;
+  const unavailableReason = read.result && !capable ? '该草稿已不可放弃或已不在当前列表中，请刷新列表后重试' : '';
+  const confirmDisabled = !confirm || commands.busy || read.loading || !capable;
   function submit() {
-    if (commands.unconfirmed) return commands.replay();
-    if (confirmDisabled || checkExpired()) return;
-    return commands.execute(
-      { action: 'discard', draft_ref: target.draftRef, input: { confirm: true } },
-      liveCtx.write_token,
-    );
+    if (confirmDisabled) return;
+    return commands.execute({
+      action: 'discard',
+      draft_ref: target.draftRef,
+      input: { expected_draft_revision: liveRow.revision },
+    });
   }
   const displayName = liveRow ? liveRow.display_name : target.displayName;
   const baseDisplayName = liveRow ? liveRow.base_display_name : target.baseDisplayName;
@@ -212,15 +232,15 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, read, onClose, 
             刷新列表
           </U.Button>
           <U.Button
-            className={commands.unconfirmed ? 'btn primary' : 'btn danger'}
-            icon={commands.unconfirmed ? 'refresh-cw' : 'trash-2'}
+            className="btn danger"
+            icon="trash-2"
             busy={commands.busy}
-            reason={unavailableReason || (lapse ? catalogDiscardLapseReasons[lapse] : '')}
-            reasonDisplay={unavailableReason ? 'tooltip' : 'inline'}
+            reason={unavailableReason}
+            reasonDisplay="tooltip"
             disabled={confirmDisabled}
             onClick={submit}
           >
-            {commands.unconfirmed ? '重试并核对结果' : '确认放弃'}
+            确认放弃
           </U.Button>
         </>
       }
@@ -239,7 +259,7 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, read, onClose, 
           <input
             type="checkbox"
             checked={confirm}
-            disabled={!capable || editLocked || lapse !== null}
+            disabled={!capable || editLocked}
             onChange={(e) => setConfirm(e.target.checked)}
           />
           确认放弃当前草稿
@@ -251,18 +271,32 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, read, onClose, 
   );
 }
 
-function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabled, onDiscarded }) {
+function Directory({
+  revision,
+  onOpen,
+  openReason,
+  filterBase,
+  fixedBase,
+  disabled,
+  activeDraftRef,
+  activeDraftDiscardBlocked,
+  onDiscardActiveDraft,
+}) {
   const [collection, setCollection] = React.useState('drafts'),
     [query, setQuery] = React.useState({ revision, page: 1, size: 20, status: 'all' });
   const [pinnedBase, setPinnedBase] = React.useState(null),
     [expandedDraft, setExpandedDraft] = React.useState(null),
     [discardTarget, setDiscardTarget] = React.useState(null),
     [discardNotice, setDiscardNotice] = React.useState(''),
+    [summaryPatches, setSummaryPatches] = React.useState({}),
     [reload, refresh] = React.useReducer((n) => n + 1, 0);
   const scenariosPanelPrefix = React.useId();
   const directoryRef = React.useRef(null),
     panelHeadingRef = React.useRef(null),
     focusIntentRef = React.useRef(null);
+  const parentFetchSeqRef = React.useRef(0),
+    committedParentSeqRef = React.useRef(0),
+    parentQuerySigRef = React.useRef(null);
   const activeQuery =
     query.revision === revision ? query : { revision, page: 1, size: query.size, status: query.status };
   const { revision: _, ...cleanQuery } = activeQuery;
@@ -272,16 +306,57 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
     ...cleanQuery,
     ...(selectedBase ? { base_kind: BASE_KIND_MAP[baseKey], base_ref: Object.values(selectedBase)[0] } : {}),
   };
+  const queryJson = JSON.stringify(q);
+  const querySig = collection + ':' + queryJson + ':' + revision + ':' + reload;
+  if (parentQuerySigRef.current !== querySig) {
+    parentQuerySigRef.current = querySig;
+    parentFetchSeqRef.current += 1;
+  }
   // 同一张列表（类别、原来源与状态筛选不变）翻页与原地重读时表格不卸载、继续显示上一页（read.shown）；打开、目录放弃、展开方案与翻页只认本次读取结果（read.result），
   // 展开着的本草稿方案在列表重读期间也跟着禁用打开（disabled 交给 DraftScenarios）。
   const read = useQuery(
-    (signal) => A.read('/trial/' + collection, q, signal),
-    [collection, JSON.stringify(q), revision, reload],
+    (signal) => {
+      const atParentSeq = parentFetchSeqRef.current;
+      return A.read('/trial/' + collection, q, signal).then((response) => ({ response, atParentSeq }));
+    },
+    [collection, queryJson, revision, reload],
     { keep: JSON.stringify([collection, q.base_kind || null, q.base_ref || null, q.status]) },
   );
-  const shown = read.shown && read.shown.data,
-    data = read.result && read.result.data;
+  const readResponse = read.result ? read.result.response : null;
+  const shown = read.shown && read.shown.response.data,
+    data = readResponse && readResponse.data;
   const isDrafts = collection === 'drafts';
+  React.useEffect(() => {
+    if (!read.result) return;
+    const committedSeq = read.result.atParentSeq;
+    committedParentSeqRef.current = committedSeq;
+    setSummaryPatches((prev) => {
+      const entries = Object.entries(prev).filter(([, patch]) => patch.atParentSeq >= committedSeq);
+      return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
+    });
+  }, [read.result]);
+  const handleSyncSummary = React.useCallback((draftRef, patch) => {
+    if (patch.atParentSeq < committedParentSeqRef.current) return;
+    setSummaryPatches((prev) => {
+      const prevEntry = prev[draftRef];
+      const nextEntry = {
+        ...(prevEntry || {}),
+        scenario_count: patch.scenario_count,
+        ...('latest_saved_at' in patch ? { latest_saved_at: patch.latest_saved_at } : {}),
+        atParentSeq: patch.atParentSeq,
+      };
+      if (
+        prevEntry &&
+        prevEntry.scenario_count === nextEntry.scenario_count &&
+        prevEntry.latest_saved_at === nextEntry.latest_saved_at &&
+        'latest_saved_at' in prevEntry === 'latest_saved_at' in nextEntry &&
+        prevEntry.atParentSeq === nextEntry.atParentSeq
+      ) {
+        return prev;
+      }
+      return { ...prev, [draftRef]: nextEntry };
+    });
+  }, []);
   const liveRowsByRef = React.useMemo(() => {
     if (!data || !isDrafts) return null;
     return new Map(data.items.map((item) => [item.draft_ref, item]));
@@ -291,16 +366,14 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
     refresh();
   }
   const discardCommands = S.useCommands(
-    (receipt) => {
+    () => {
       const name = discardTarget ? discardTarget.displayName : '';
       setDiscardTarget(null);
       setDiscardNotice(name ? '已放弃草稿「' + name + '」。' : '草稿已放弃。');
       reset();
-      if (onDiscarded) onDiscarded(receipt.data.draft_ref);
     },
     discardTarget ? discardTarget.draftRef : '',
   );
-  const discardBasis = useWriteBasis(discardCommands.ledger, read.result);
   const actionsDisabled = disabled || discardCommands.busy;
   const expandedRef = expandedDraft ? expandedDraft.draftRef : null;
   const scenariosPanelId = (draftRef) => scenariosPanelPrefix + '-' + draftRef;
@@ -351,7 +424,13 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
     setExpandedDraft(null);
   }
   function openDiscard(liveRow) {
-    if (!liveRow || !liveRow.discard_write_context) return;
+    if (!liveRow) return;
+    if (activeDraftRef && liveRow.draft_ref === activeDraftRef) {
+      setDiscardNotice('');
+      onDiscardActiveDraft();
+      return;
+    }
+    if (liveRow.capabilities['trial.discard'] !== true) return;
     setDiscardNotice('');
     discardCommands.clearRejection();
     setDiscardTarget({
@@ -380,6 +459,7 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
             setExpandedDraft(null);
             setDiscardTarget(null);
             setDiscardNotice('');
+            setSummaryPatches({});
             reset({ status: 'all' });
           }}
         />
@@ -483,75 +563,78 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
             </tr>
           </thead>
           <tbody>
-            {shown &&
-              shown.items.map((r) => {
-                const draftRef = r.open_target.draft_ref;
-                const expanded = Boolean(isDrafts && draftRef && expandedRef === draftRef);
-                const liveRow = liveRowsByRef ? liveRowsByRef.get(draftRef) : null;
-                const discardCtx = liveRow && liveRow.discard_write_context ? liveRow.discard_write_context : null;
-                const canDiscard = Boolean(
-                  discardCtx && discardCtx.capabilities['trial.discard'] === true && discardCtx.write_token,
-                );
-                return (
-                  <tr
-                    key={r.detail_target}
-                    data-trial-ref={draftRef || r.open_target.scenario_ref}
-                    className={expanded ? 'tt-row-expanded' : undefined}
-                    data-scenarios-expanded={expanded ? 'true' : undefined}
-                  >
-                    <td>{r.display_name}</td>
-                    <td>{r.base_display_name}</td>
+            {shown?.items.map((r) => {
+              const draftRef = r.open_target.draft_ref;
+              const expanded = Boolean(isDrafts && draftRef && expandedRef === draftRef);
+              const liveRow = liveRowsByRef ? liveRowsByRef.get(draftRef) : null;
+              const isActiveDraft = Boolean(isDrafts && activeDraftRef && draftRef === activeDraftRef);
+              const canDiscard = Boolean(liveRow && liveRow.capabilities['trial.discard'] === true);
+              const summaryPatch = isDrafts && draftRef ? summaryPatches[draftRef] : null;
+              const scenarioCount = summaryPatch ? summaryPatch.scenario_count : r.scenario_count;
+              const latestSavedAt =
+                summaryPatch && 'latest_saved_at' in summaryPatch ? summaryPatch.latest_saved_at : r.latest_saved_at;
+              return (
+                <tr
+                  key={r.detail_target}
+                  data-trial-ref={draftRef || r.open_target.scenario_ref}
+                  className={expanded ? 'tt-row-expanded' : undefined}
+                  data-scenarios-expanded={expanded ? 'true' : undefined}
+                >
+                  <td>{r.display_name}</td>
+                  <td>{r.base_display_name}</td>
+                  <td>
+                    {isDrafts ? WorkbenchTerms.trial_draft_status(r.status) : WorkbenchTerms.trial_scenario_status}
+                  </td>
+                  <td>{r.task_count}</td>
+                  {isDrafts && (
                     <td>
-                      {isDrafts ? WorkbenchTerms.trial_draft_status(r.status) : WorkbenchTerms.trial_scenario_status}
-                    </td>
-                    <td>{r.task_count}</td>
-                    {isDrafts && (
-                      <td>
-                        <span>{r.scenario_count} 份</span>
-                        {r.latest_saved_at && <div className="tt-muted">最近 {U.timeLabel(r.latest_saved_at)}</div>}
-                        {r.scenario_count > 0 && (
-                          <U.Button
-                            data-trial-scenarios-toggle={draftRef}
-                            icon={expanded ? 'chevron-up' : 'chevron-down'}
-                            aria-expanded={expanded}
-                            aria-controls={expanded ? scenariosPanelId(draftRef) : undefined}
-                            disabled={discardCommands.busy || !data}
-                            onClick={() => toggleScenarios(r)}
-                          >
-                            {expanded ? '收起方案' : '查看方案'}
-                          </U.Button>
-                        )}
-                      </td>
-                    )}
-                    <td>{U.timeLabel(r.updated_at)}</td>
-                    <td>{r.local_operator}</td>
-                    <td className="wb-col-actions">
-                      <div className="tt-tools">
+                      <span>{scenarioCount} 份</span>
+                      {latestSavedAt && <div className="tt-muted">最近 {U.timeLabel(latestSavedAt)}</div>}
+                      {scenarioCount > 0 && (
                         <U.Button
-                          icon="arrow-right"
-                          disabled={actionsDisabled || !data}
-                          reason={openReason(r.open_target)}
-                          reasonDisplay="tooltip"
-                          onClick={() => onOpen(r.open_target)}
+                          data-trial-scenarios-toggle={draftRef}
+                          icon={expanded ? 'chevron-up' : 'chevron-down'}
+                          aria-expanded={expanded}
+                          aria-controls={expanded ? scenariosPanelId(draftRef) : undefined}
+                          disabled={discardCommands.busy || !data}
+                          onClick={() => toggleScenarios(r)}
                         >
-                          打开
+                          {expanded ? '收起方案' : '查看方案'}
                         </U.Button>
-                        {isDrafts && r.status === 'editing' && (
-                          <U.Button
-                            icon="trash-2"
-                            className="btn danger"
-                            data-trial-discard={draftRef}
-                            disabled={actionsDisabled || read.loading || !canDiscard}
-                            onClick={() => openDiscard(liveRow)}
-                          >
-                            放弃
-                          </U.Button>
-                        )}
-                      </div>
+                      )}
                     </td>
-                  </tr>
-                );
-              })}
+                  )}
+                  <td>{U.timeLabel(r.updated_at)}</td>
+                  <td>{r.local_operator}</td>
+                  <td className="wb-col-actions">
+                    <div className="tt-tools">
+                      <U.Button
+                        icon="arrow-right"
+                        disabled={actionsDisabled || !data}
+                        reason={openReason(r.open_target)}
+                        reasonDisplay="tooltip"
+                        onClick={() => onOpen(r.open_target)}
+                      >
+                        打开
+                      </U.Button>
+                      {isDrafts && r.status === 'editing' && (
+                        <U.Button
+                          icon="trash-2"
+                          className="btn danger"
+                          data-trial-discard={draftRef}
+                          disabled={
+                            actionsDisabled || read.loading || (isActiveDraft ? activeDraftDiscardBlocked : !canDiscard)
+                          }
+                          onClick={() => openDiscard(liveRow)}
+                        >
+                          放弃
+                        </U.Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
         {shown && !shown.items.length && <div className="tt-empty">此范围暂无{isDrafts ? '试调草稿' : '试调方案'}</div>}
@@ -559,8 +642,8 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
       <U.Pager
         page={shown ? shown.page : { number: activeQuery.page, size: activeQuery.size }}
         label="列表"
-        busy={read.loading || discardCommands.busy || !read.result}
-        onPage={(page) => setQuery({ ...activeQuery, page, snapshot_ref: read.result.meta.snapshot_ref })}
+        busy={read.loading || discardCommands.busy || !readResponse}
+        onPage={(page) => setQuery({ ...activeQuery, page })}
       />
       {expandedDraft && (
         <DraftScenarios
@@ -573,6 +656,9 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
           openReason={openReason}
           onClose={closeScenarios}
           headingRef={panelHeadingRef}
+          parentSyncSeq={reload}
+          getParentSeq={() => parentFetchSeqRef.current}
+          onSyncSummary={handleSyncSummary}
         />
       )}
       {discardTarget && (
@@ -580,7 +666,6 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
           target={discardTarget}
           liveRow={activeDiscardLiveRow}
           commands={discardCommands}
-          basis={discardBasis}
           read={read}
           onClose={() => setDiscardTarget(null)}
           onRefreshList={() => {
@@ -719,7 +804,7 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
           <U.Button
             icon="chevron-right"
             disabled={disabled || !live || !d.page.has_more}
-            onClick={() => setQ({ cursor: d.page.next_cursor, snapshot_ref: read.result.meta.snapshot_ref })}
+            onClick={() => setQ({ cursor: d.page.next_cursor })}
           >
             下一页
           </U.Button>
@@ -729,7 +814,7 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
           label="来源"
           page={shown ? shown.page : { number: query.page, size: query.size }}
           busy={disabled || !live}
-          onPage={(page) => setQ({ ...q, page, snapshot_ref: read.result.meta.snapshot_ref })}
+          onPage={(page) => setQ({ ...q, page })}
         />
       )}
     </>
@@ -752,32 +837,28 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
     previewErrorRef = React.useRef(null),
     commandErrorRef = React.useRef(null);
   // 新增预检归本窗，经发布门发布：重检被服务端明确否决或判旧由发布门撤下；新增命令被明确拒绝时，试调命令会话交出的 rejection
-  // 让发布门按票撤下拒绝前读到的那份预检，只能重新核对原来源；新预检发布即结束上一笔新增失败（commands.clearRejection）。
+  // 让发布门按 preview_ref 撤下被拒的预检，只能重新核对原来源；新预检发布即结束上一笔新增失败（commands.clearRejection）。
   const preview = usePublishedPreview({
     intent: commands,
-    guardOwner: guardId,
     getSubject: () => subjectKey,
-    tokenOf: (value) => value.data.write_context.write_token,
+    previewRefOf: (value) => value.data.preview_ref,
   });
   useFormErrorReveal({ error: preview.error, scopeRef: bodyRef, feedbackRef: previewErrorRef });
   useFormErrorReveal({ error: commands.error, scopeRef: bodyRef, feedbackRef: commandErrorRef });
   const d = !choosing && preview.value ? preview.value.data : null;
-  const { expired, checkExpired } = useWriteExpiry(d ? d.write_context.expires_at : null);
-  // 离开守卫只算在途新增、结果未决与用户自己改过的来源和名称；开窗自动预检不算未保存内容。
+  // 离开守卫只算在途新增与用户自己改过的来源和名称；开窗自动预检不算未保存内容。
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: baseKey !== baselineKey || Boolean(draftName.trim()) || commands.busy || !!commands.unconfirmed,
-    message: commands.unconfirmed
-      ? '上次新增试调结果尚未确认，离开前请先核对试调列表。'
-      : '新增试调的来源选择或名称还没提交。',
+    dirty: baseKey !== baselineKey || Boolean(draftName.trim()) || commands.busy,
+    message: '新增试调的来源选择或名称还没提交。',
   });
   // 带入来源或从目录选定来源并提交渲染后，由 autoCheckKey 驱动单一副作用自动发起预检，避免旧 subjectKey 被判 superseded 或与手动核对双发。
   React.useEffect(() => {
-    if (!autoCheckKey || choosing || !base || commands.isUnconfirmed()) return;
+    if (!autoCheckKey || choosing || !base) return;
     preview.run((signal) => A.preview(base, scope, signal));
   }, [autoCheckKey]);
   const actionBusy = commands.busy || preview.loading || Boolean(commands.refreshing);
-  const editLocked = actionBusy || Boolean(commands.unconfirmed);
+  const editLocked = actionBusy;
   async function close(detail) {
     if (commands.busy) return;
     if (
@@ -786,10 +867,6 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
     )
       return;
     preview.cancel();
-    if (commands.unconfirmed) {
-      commands.abandon();
-      preview.clear();
-    }
     onClose();
   }
   function select(value, title) {
@@ -810,10 +887,7 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
   }
   async function changeSource() {
     if (commands.busy) return;
-    if (commands.unconfirmed) {
-      if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-      commands.abandon();
-    } else commands.clearRejection();
+    commands.clearRejection();
     preview.clear();
     setAutoCheckKey(null);
     setChoosing(true);
@@ -821,10 +895,6 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
   async function openExisting() {
     if (commands.busy || !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
     preview.cancel();
-    if (commands.unconfirmed) {
-      commands.abandon();
-      preview.clear();
-    }
     onExisting();
   }
   const isScenarioBase = Boolean(base && base.scenario_ref);
@@ -838,18 +908,14 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
         '）'
       : WorkbenchTerms.trial_source_label(d.base_identity)
     : label || (base ? '已带入' + sourceType + '，请核对来源' : '尚未选择');
-  function replayCreate() {
-    preview.clearError();
-    return commands.replay();
-  }
   function confirmCreate() {
-    if (commands.unconfirmed) return replayCreate();
-    if (checkExpired()) return;
+    if (actionBusy || choosing || !d) return;
     preview.clearError();
-    return commands.execute(
-      { action: 'create', input: A.createInput(base, scope, draftName) },
-      d.write_context.write_token,
-    );
+    return commands.execute({
+      action: 'create',
+      base,
+      input: A.previewConfirmInput(d.preview_ref, draftName),
+    });
   }
   return (
     <U.Modal
@@ -872,24 +938,14 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
             核对来源
           </U.Button>
           <U.Button
-            icon={commands.unconfirmed ? 'refresh-cw' : 'plus'}
+            icon="plus"
             className="btn primary"
             busy={commands.busy}
-            reason={
-              commands.unconfirmed
-                ? ''
-                : choosing
-                  ? '请先选择并核对试调来源'
-                  : !d
-                    ? '请先核对来源'
-                    : expired
-                      ? '当前预检已过期，请重新核对来源'
-                      : ''
-            }
-            disabled={actionBusy || (!commands.unconfirmed && (choosing || !d || expired))}
+            reason={choosing ? '请先选择并核对试调来源' : !d ? '请先核对来源' : ''}
+            disabled={actionBusy || choosing || !d}
             onClick={confirmCreate}
           >
-            {commands.unconfirmed ? '重试并核对结果' : '确认新增草稿'}
+            确认新增草稿
           </U.Button>
         </>
       }
@@ -934,11 +990,6 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
                 : '将复制来源方案的 ' + d.task_count + ' 道工序。'}
               新增的是独立草稿，正式计划保持不变。
             </p>
-            {expired && !commands.unconfirmed && (
-              <p className="tt-notice" role="status">
-                当前预检已过期，请重新点击「核对来源」。
-              </p>
-            )}
             <DerivationSummary derivation={d.derivation} />
             <U.Issues rows={d.validation.issues} subjects={d.issue_subjects} layout="static" />
           </>
@@ -956,26 +1007,20 @@ function Refresh({ data, commands, onClose }) {
     commandErrorRef = React.useRef(null);
   const preview = usePublishedPreview({
     intent: commands,
-    guardOwner: guardId,
     getSubject: () => draftRef,
-    tokenOf: (value) => value.data.write_context.write_token,
+    previewRefOf: (value) => value.data.preview_ref,
   });
   useFormErrorReveal({ error: preview.error, scopeRef: bodyRef, feedbackRef: previewErrorRef });
   useFormErrorReveal({ error: commands.error, scopeRef: bodyRef, feedbackRef: commandErrorRef });
   const d = preview.value ? preview.value.data : null;
-  const { expired, checkExpired } = useWriteExpiry(d ? d.write_context.expires_at : null);
-  // 本窗没有用户可编辑的内容（开窗自动预检不算）：离开守卫只算在途刷新与结果未决。
+  // 本窗没有用户可编辑的内容（开窗自动预检不算）：离开守卫只算在途刷新。
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: commands.busy || !!commands.unconfirmed,
-    message: commands.unconfirmed
-      ? '上次按现场刷新结果尚未确认，离开前请先核对试调列表。'
-      : '按最新现场刷新草稿还在提交，请稍候。',
+    dirty: commands.busy,
+    message: '按最新现场刷新草稿还在提交，请稍候。',
   });
   React.useEffect(() => {
-    if (!commands.isUnconfirmed()) {
-      preview.run((signal) => A.refreshPreview(draftRef, signal));
-    }
+    preview.run((signal) => A.refreshPreview(draftRef, signal));
   }, []);
   const actionBusy = commands.busy || preview.loading || Boolean(commands.refreshing);
   async function close(detail) {
@@ -986,25 +1031,20 @@ function Refresh({ data, commands, onClose }) {
     )
       return;
     preview.cancel();
-    if (commands.unconfirmed) {
-      commands.abandon();
-      preview.clear();
-    }
     onClose();
   }
   async function recheck() {
     if (actionBusy) return;
     await preview.run((signal) => A.refreshPreview(draftRef, signal));
   }
-  function replayRefresh() {
-    preview.clearError();
-    return commands.replay();
-  }
   function confirmRefresh() {
-    if (commands.unconfirmed) return replayRefresh();
-    if (checkExpired()) return;
+    if (actionBusy || !d) return;
     preview.clearError();
-    return commands.execute({ action: 'refresh', draft_ref: draftRef, input: {} }, d.write_context.write_token);
+    return commands.execute({
+      action: 'refresh',
+      draft_ref: draftRef,
+      input: A.previewConfirmInput(d.preview_ref),
+    });
   }
   return (
     <U.Modal
@@ -1022,16 +1062,14 @@ function Refresh({ data, commands, onClose }) {
             重新核对现场
           </U.Button>
           <U.Button
-            icon={commands.unconfirmed ? 'refresh-cw' : 'check'}
+            icon="check"
             className="btn primary"
             busy={commands.busy}
-            reason={
-              commands.unconfirmed ? '' : !d ? '请先核对最新现场' : expired ? '当前预检已过期，请重新核对现场' : ''
-            }
-            disabled={actionBusy || (!commands.unconfirmed && (!d || expired))}
+            reason={!d ? '请先核对最新现场' : ''}
+            disabled={actionBusy || !d}
             onClick={confirmRefresh}
           >
-            {commands.unconfirmed ? '重试并核对结果' : '确认生成新草稿'}
+            确认生成新草稿
           </U.Button>
         </>
       }
@@ -1046,11 +1084,6 @@ function Refresh({ data, commands, onClose }) {
             <p>
               新草稿来源：{WorkbenchTerms.trial_source_label(d.base_identity)}，共 {d.task_count} 道工序。
             </p>
-            {expired && !commands.unconfirmed && (
-              <p className="tt-notice" role="status">
-                当前预检已过期，请重新点击「重新核对现场」。
-              </p>
-            )}
             <DerivationSummary derivation={d.derivation} />
             <U.Issues rows={d.validation.issues} subjects={d.issue_subjects} layout="static" />
           </>

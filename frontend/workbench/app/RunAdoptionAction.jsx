@@ -1,9 +1,10 @@
 import React from './shared/runtime/react.js';
 import A from './RunAdoptionAPI.js';
 import U from './RunAdoptionControls.jsx';
+import T from './shared/network/transport.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
-import { useIntentKey, useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
+import { useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { ref48 } from './shared/contract/kit.js';
 
@@ -32,62 +33,43 @@ function RunAdoptionAction({
     [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false),
     [failure, setFailure] = React.useState(NO_FAILURE);
-  const intentKey = useIntentKey('adoption');
-  const unconfirmed = intentKey.unconfirmed;
   const alive = React.useRef(false),
     lock = React.useRef(false);
   const refreshLock = useRefreshLock(lock);
   const guardId = React.useId();
-  // 结束上一笔已确定的采用失败；结果未知（未决）时不清，原键与它的错误留给重放。
   const clearRejection = React.useCallback(() => {
-    if (!intentKey.isUnconfirmed()) setFailure(NO_FAILURE);
-  }, [intentKey.isUnconfirmed]);
-  // 采用预检经发布门：绑定当前候选与未决意图，有未决先确认离开、加刷新锁，读到的预检仍属当前候选才发布。
-  // 结果未知的重检失败保留上次预检；重检被服务端明确否决或判旧，或确认被明确拒绝（rejection，判据见 RunAdoptionAPI.invalidatesAdoptionPreview），
-  // 由发布门撤下预检；新预检发布即结束上一笔采用失败（clearRejection）。
+    setFailure(NO_FAILURE);
+  }, []);
   const sessionIntent = React.useMemo(
     () => ({
-      isUnconfirmed: intentKey.isUnconfirmed,
-      frozen: intentKey.frozen,
-      abandon: intentKey.abandon,
       runRefresh: refreshLock.runRefresh,
       rejection: failure.rejection,
       clearRejection,
     }),
-    [
-      intentKey.isUnconfirmed,
-      intentKey.frozen,
-      intentKey.abandon,
-      refreshLock.runRefresh,
-      failure.rejection,
-      clearRejection,
-    ],
+    [refreshLock.runRefresh, failure.rejection, clearRejection],
   );
   const previewSession = usePublishedPreview({
     intent: sessionIntent,
-    guardOwner: guardId,
     getSubject: () => candidateRef,
-    tokenOf: (value) => value.write_context.write_token,
   });
   const preview = previewSession.value;
   const effectiveBusy = busy || previewSession.loading || refreshLock.refreshing;
-  const adoptionLocked = effectiveBusy || unconfirmed;
   const onLockChangeRef = React.useRef(onLockChange);
   onLockChangeRef.current = onLockChange;
   React.useEffect(() => {
-    if (onLockChangeRef.current) onLockChangeRef.current(adoptionLocked);
-  }, [adoptionLocked]);
+    if (onLockChangeRef.current) onLockChangeRef.current(effectiveBusy);
+  }, [effectiveBusy]);
   React.useEffect(
     () => () => {
       if (onLockChangeRef.current) onLockChangeRef.current(false);
     },
     [],
   );
-  // 离开确认只算在途采用提交（busy）、结果未决与已填的原因或改过的经办人；开窗自动预检与重检只是读取，不拦离开。
+  // 离开确认只算在途采用提交（busy）与已填的原因或改过的经办人；开窗自动预检与重检只是读取，不拦离开。
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: open && !result && (busy || unconfirmed || !!draft.reason || memory.changed(draft.declared_operator)),
-    message: unconfirmed ? '上次正式采用结果尚未确认，离开前请先核对正式计划。' : '正式采用的原因或经办人还没提交。',
+    dirty: open && !result && (busy || !!draft.reason || memory.changed(draft.declared_operator)),
+    message: '正式采用的原因或经办人还没提交。',
   });
   React.useEffect(() => {
     alive.current = true;
@@ -95,12 +77,10 @@ function RunAdoptionAction({
       alive.current = false;
     };
   }, []);
-  // 换了当前候选：还没提交的预检、在途预检和同键意图都属于上一个候选，一并作废重建；未确认提交期间保持冻结。
+  // 换了当前候选：还没提交的预检、在途预检都属于上一个候选，一并作废重建。
   const clearPreview = previewSession.clear;
   React.useEffect(() => {
-    if (intentKey.isUnconfirmed()) return;
     clearPreview();
-    intentKey.clear();
     setResult(null);
     setCommittedInput(null);
     setFailure(NO_FAILURE);
@@ -117,32 +97,10 @@ function RunAdoptionAction({
       return A.preview(targetRef, signal);
     });
   }
-  async function dispatchAdopt(entry) {
-    const { preview: frozenPreview, values } = entry.payload;
-    lock.current = true;
-    setBusy(true);
-    setFailure(NO_FAILURE);
-    previewSession.clearError();
-    try {
-      const receipt = await A.adopt(frozenPreview, entry.writeToken, values, entry.requestKey);
-      intentKey.settle(null);
-      memory.confirmed(values.declared_operator);
-      if (alive.current) {
-        setResult(receipt);
-        setCommittedInput(values);
-        onAdopted(receipt);
-      }
-    } catch (e) {
-      intentKey.settle(e);
-      if (alive.current) setFailure(commandFailure(e, entry.writeToken, A.invalidatesAdoptionPreview(e)));
-    } finally {
-      lock.current = false;
-      if (alive.current) setBusy(false);
-    }
-  }
   async function submit() {
-    if (externalLocked || lock.current || refreshLock.isRefreshing() || intentKey.isUnconfirmed()) return;
-    if (!preview || !preview.validation.can_adopt || candidateRef !== preview.candidate_ref) return;
+    if (externalLocked || lock.current || refreshLock.isRefreshing()) return;
+    if (!preview || !preview.validation.can_adopt || !preview.preview_ref || candidateRef !== preview.candidate_ref)
+      return;
     let values;
     try {
       values = A.input(draft);
@@ -151,15 +109,26 @@ function RunAdoptionAction({
       setFailure({ ...NO_FAILURE, error: e });
       return;
     }
-    const entry = intentKey.acquire(preview.write_context.write_token, { preview, values });
-    return dispatchAdopt(entry);
-  }
-  async function replay() {
-    if (externalLocked || lock.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
-    return intentKey.runReplay(dispatchAdopt, (e, entry) => {
-      previewSession.clearError();
-      if (alive.current) setFailure(commandFailure(e, entry.writeToken, false));
-    });
+    const frozenPreview = preview;
+    const requestKey = T.requestKey('adoption');
+    lock.current = true;
+    setBusy(true);
+    setFailure(NO_FAILURE);
+    previewSession.clearError();
+    try {
+      const receipt = await A.adopt(frozenPreview, values, requestKey);
+      memory.confirmed(values.declared_operator);
+      if (alive.current) {
+        setResult(receipt);
+        setCommittedInput(values);
+        onAdopted(receipt);
+      }
+    } catch (e) {
+      if (alive.current) setFailure(commandFailure(e, frozenPreview.preview_ref, A.invalidatesAdoptionPreview(e)));
+    } finally {
+      lock.current = false;
+      if (alive.current) setBusy(false);
+    }
   }
   async function close(detail) {
     if (lock.current || refreshLock.isRefreshing()) return;
@@ -169,7 +138,6 @@ function RunAdoptionAction({
     )
       return;
     previewSession.clear();
-    intentKey.abandon();
     setOpen(false);
     setFailure(NO_FAILURE);
     if (result) {
@@ -206,7 +174,6 @@ function RunAdoptionAction({
           draft={draft}
           busy={effectiveBusy}
           submitting={busy}
-          unconfirmed={unconfirmed}
           externalLocked={externalLocked}
           candidateDisplay={targetDisplay}
           canStart={canStart}
@@ -220,7 +187,6 @@ function RunAdoptionAction({
           onClose={close}
           onPreview={inspect}
           onConfirm={submit}
-          onReplay={replay}
           onNavigate={onNavigate}
         />
       )}

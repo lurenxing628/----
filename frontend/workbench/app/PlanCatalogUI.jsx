@@ -1,5 +1,5 @@
 import React from './shared/runtime/react.js';
-import { Button, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, ErrorBox } from './ResourceControls.jsx';
 import { useQuery } from './shared/session/query.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import APSPlanAPI from './PlanAPI.js';
@@ -74,13 +74,8 @@ function useCatalog({ selectedRef, autoSelect, onSelect }) {
     refresh();
   }
   function next() {
-    const page = { cursor: data.page.next_cursor, snapshot_ref: result.meta.snapshot_ref };
-    setPages((current) =>
-      current
-        .slice(0, index + 1)
-        .map((item) => ({ ...item, snapshot_ref: result.meta.snapshot_ref }))
-        .concat(page),
-    );
+    const page = { cursor: data.page.next_cursor };
+    setPages((current) => current.slice(0, index + 1).concat(page));
     setIndex(index + 1);
   }
   return {
@@ -179,7 +174,6 @@ function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest
           </Button>
         </div>
       )}
-      {result && <Issues issues={result.warnings} />}
       {!collapsed && (
         <div className="plan-catalog-scroll wb-table-frame" data-wb-scroll-key="plan-catalog" data-sticky-head>
           <table className="wb-table" aria-label="正式计划列表" aria-busy={read.loading}>

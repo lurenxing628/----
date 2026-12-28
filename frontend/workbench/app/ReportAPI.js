@@ -91,6 +91,8 @@ async function download(path, input, signal) {
   if (!/^\/api\/workbench\/v1\/(analytics|reports\/(overdue|utilization|downtime|official-review))\/export$/.test(path))
     throw failure('导出地址无效，请刷新后重试。');
   const file = await T.download(path, input, { signal, timeout: 20000, types: [T.types[input.format]] });
+  if (input.as_of && file.header('X-Workbench-As-Of') !== input.as_of)
+    throw failure('导出的数据时间不一致，文件没有保存，请刷新后重试。', { code: 'snapshot_stale' });
   if (signal && signal.aborted) {
     const aborted = new Error('导出已取消');
     aborted.name = 'AbortError';

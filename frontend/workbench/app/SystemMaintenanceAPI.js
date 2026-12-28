@@ -153,9 +153,8 @@ async function host() {
 function read(kind, input, signal) {
   return T.read(BASE + '/' + kind, input, { signal, timeout: TIMEOUT });
 }
-async function command(action, token, input, requestKey) {
-  const body =
-    action === 'config' ? { request_key: requestKey, write_token: token, input } : { write_token: token, input };
+async function command(action, input, requestKey) {
+  const body = action === 'config' ? { request_key: requestKey, input } : { input };
   const payload = await T.command(BASE + (action === 'config' ? '/config/save' : '/backups/' + action), body, {
     timeout: action === 'restore' ? RESTORE_TIMEOUT : TIMEOUT,
   });
@@ -179,7 +178,7 @@ async function download(format, input, signal) {
   T.saveBlob(file.filename, file.blob);
   return { filename: file.filename, bytes: file.blob.size };
 }
-async function downloadBackup(row, input, signal) {
+async function downloadBackup(row, input = {}, signal = undefined) {
   const file = await T.download(BASE + '/backups/' + encodeURIComponent(row.backup_ref) + '/download', input, {
     signal,
     timeout: TIMEOUT,
@@ -193,6 +192,21 @@ async function downloadBackup(row, input, signal) {
   T.saveBlob(file.filename, file.blob);
   return { filename: file.filename, bytes: file.blob.size };
 }
+async function importBackup(file, signal) {
+  const payload = await T.uploadStream(BASE + '/backups/import', file, {
+    headers: { 'X-APS-Import': '1' },
+    signal,
+  });
+  const data = T.envelope(payload).data;
+  check(nonempty(data.filename) && count(data.size_bytes));
+  return { filename: data.filename, size_bytes: data.size_bytes };
+}
+function restartRestoreHost(signal) {
+  return T.restartRestoreHost({ signal });
+}
+function probeHealth(signal) {
+  return T.probeHealth({ signal });
+}
 const SystemMaintenanceAPI = {
   host,
   read,
@@ -200,6 +214,9 @@ const SystemMaintenanceAPI = {
   lookupJob,
   download,
   downloadBackup,
+  importBackup,
+  restartRestoreHost,
+  probeHealth,
   hasChanged,
   fields,
   actions,
@@ -215,6 +232,9 @@ export {
   lookupJob,
   download,
   downloadBackup,
+  importBackup,
+  restartRestoreHost,
+  probeHealth,
   hasChanged,
   fields,
   actions,

@@ -1,19 +1,16 @@
 import FieldAPI from './FieldAPI.js';
-import { Button, CommandAction, Conflicts, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
+import { Button, Conflicts, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
 import { Icon } from './ResourceControls.jsx';
 import { failure } from './shared/contract/kit.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import React from './shared/runtime/react.js';
 import { useAsyncAction } from './shared/session/async-action.js';
 import { useIssueSheet, usePublishedPreview } from './shared/session/preview-session.js';
-import { useSnapshotTicket } from './shared/session/query.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-
-const fileToken = (value) => value.write_context.write_token;
 
 const RESULT_LABELS = {
   create: '新增',
@@ -36,22 +33,18 @@ const HISTORICAL_TEMPLATE_REASON =
 
 // reload 由宿主给出：导入确收后重读现场记录，返回读回的 Promise。读回成功就关窗，并经 onImported 把导入提示与这次加入的设备授权交回宿主；
 // 读回进行中锁住所有关闭入口，读回失败留窗给「刷新保存结果」（只重读、不重新导入），用户手动关窗时补交一次导入提示。
-function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, command, reload, onImported, onClose }) {
+function FieldFiles({ scope, isHistoricalPlan, command, reload, onImported, onClose }) {
   const [originalScope] = React.useState(() => scope);
   const [newRowsPerOperation, setNewRowsPerOperation] = React.useState(1);
   const [file, setFile] = React.useState(null),
     [error, setError] = React.useState(null);
   const guardId = React.useId();
   const transfer = useAsyncAction();
-  // 页面读票与开窗时的范围只用于下载模板与导出当前范围；导入预检只收文件，按工序永久编号核对当前正式计划，不看页面筛选。
-  const ticket = useSnapshotTicket(snapshot, (signal) => onRefreshSnapshot(originalScope, signal));
   // 文件预检绑定所选文件（读取范围开窗即定）：换文件撤旧预检并结束上一份文件的拒绝反馈，途中换了文件的晚到结果不发布。
   // 能否确认只由预检会话回答：确认被拒按票撤下；文件型预检的重检任何失败都撤下上次预检。
   const previewSession = usePublishedPreview({
     intent: command,
-    guardOwner: guardId,
     getSubject: () => file,
-    tokenOf: fileToken,
     withdrawOnAnyFailure: true,
   });
   const sheet = useIssueSheet({
@@ -66,12 +59,10 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
     formats: ['xlsx'],
     command,
     preview: previewSession,
-    expiresAt: preview ? preview.expires_at : null,
-    // 预检只能对已选文件发起，已选文件就覆盖了预检；预检本身不是用户草稿。提交在途与结果未决由 useImportFlow 补上。
+    // 预检只能对已选文件发起，已选文件就覆盖了预检；预检本身不是用户草稿。提交在途由 useImportFlow 补上。
     dirty: !!file,
     guardId,
-    guardMessage: '报工文件导入尚未完成，离开会放弃已选文件、预检结果或未确认的提交。',
-    unconfirmedMessage: '上次报工文件导入结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。',
+    guardMessage: '报工文件导入尚未完成，离开会放弃已选文件或预检结果。',
     extraErrors: [error, transfer.error, sheet.error],
     onClose,
     onCleanup: () => {
@@ -79,20 +70,8 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
       transfer.cancel();
     },
   });
-  const {
-    acceptFiles,
-    expired,
-    checkExpired,
-    replayExpired,
-    done,
-    guardOwner,
-    requestClose,
-    scopeRef,
-    previewFeedbackRef,
-    commandFeedbackRef,
-  } = flow;
-  const locked = activeBusy || command.busy || done,
-    editLocked = locked || command.unconfirmed;
+  const { acceptFiles, done, guardOwner, requestClose, scopeRef, previewFeedbackRef, commandFeedbackRef } = flow;
+  const locked = activeBusy || command.busy || done;
   const deliver = () => onImported(importNotice(command.result), command.result.data.machine_permissions_added);
   const settlement = useWriteSettlement(done ? command.result.receipt_ref : null, {
     read: reload,
@@ -103,12 +82,8 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
   });
   const closeLocked = activeBusy || command.busy || settlement.loading;
 
-  // 只能确认当前已发布、未过期且可确认的预检；结果未知时由页脚 CommandAction 按冻结原键重放。
-  const confirmable = !editLocked && preview !== null && preview.can_confirm && !expired;
-  // 确认被判过期说明现场记录已变：下载模板或导出前先续读页面快照。
-  React.useEffect(() => {
-    if (command.stale) ticket.markStale();
-  }, [command.stale, ticket]);
+  // 只能确认当前已发布且可确认的预检。
+  const confirmable = !locked && preview !== null && preview.can_confirm;
 
   function close(detail) {
     if (done && !settlement.dismiss(deliver)) return false;
@@ -144,25 +119,17 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
       return (await FieldAPI.previewFile(file, signal)).data;
     });
   }
-  function replayImport() {
-    if (locked || !command.unconfirmed) return;
-    setError(null);
-    transfer.clear();
-    previewSession.clearError();
-    return command.replay();
-  }
   function confirm() {
     if (!confirmable) return;
-    if (checkExpired()) return;
     setError(null);
     transfer.clear();
     previewSession.clearError();
-    command.submit('execution', 'import_confirm', preview.preview_ref, preview.write_context, {
+    command.submit('execution', 'import_confirm', preview.preview_ref, {
       preview_ref: preview.preview_ref,
     });
   }
   function downloadErrors() {
-    if (locked || !preview || expired || checkExpired()) return;
+    if (locked || !preview) return;
     setError(null);
     transfer.clear();
     previewSession.clearError();
@@ -177,36 +144,27 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
     setError(null);
     previewSession.clearError();
     await transfer.run(async (signal, isCurrent) => {
-      const download = await ticket.withFresh(
-        (snap) => FieldAPI.download(action, originalScope, snap, signal, newRowsPerOperation),
-        {
-          isAlive: isCurrent,
-          signal,
-        },
-      );
+      const download = await FieldAPI.download(action, originalScope, signal, newRowsPerOperation);
       if (download && isCurrent()) APSWorkbenchTransport.saveBlob(download.filename, download.blob);
     });
   }
   const recheck = Boolean(preview || previewSession.error || command.phase === 'rejected' || sheet.error);
-  const expiredReason = expired ? '预检结果已过期，请重新预检。' : '';
-  const commandStatus = command.busy ? '正在导入报工…' : command.unconfirmed ? '上次导入结果待核对' : '';
+  const commandStatus = command.busy ? '正在导入报工…' : '';
   const previewState = !preview
     ? null
-    : expired
-      ? { subtitle: '预检已过期，请重新预检', status: expiredReason, reason: expiredReason }
-      : preview.can_confirm
-        ? { subtitle: '预检通过，尚未写入报工', status: '预检通过，尚未写入报工。', reason: '' }
-        : preview.summary.rejected > 0
-          ? {
-              subtitle: '存在未通过检查的行',
-              status: '预检未通过，请按问题清单修正后重新上传。',
-              reason: '文件存在未通过检查的行，请修正后重新预检。',
-            }
-          : {
-              subtitle: '没有可导入的实际记录',
-              status: '没有可导入的实际记录，未写入报工。',
-              reason: '没有可导入的实际记录，未写入报工。',
-            };
+    : preview.can_confirm
+      ? { subtitle: '预检通过，尚未写入报工', status: '预检通过，尚未写入报工。', reason: '' }
+      : preview.summary.rejected > 0
+        ? {
+            subtitle: '存在未通过检查的行',
+            status: '预检未通过，请按问题清单修正后重新上传。',
+            reason: '文件存在未通过检查的行，请修正后重新预检。',
+          }
+        : {
+            subtitle: '没有可导入的实际记录',
+            status: '没有可导入的实际记录，未写入报工。',
+            reason: '没有可导入的实际记录，未写入报工。',
+          };
   const fileSubtitle = !file
     ? undefined
     : previewState
@@ -241,22 +199,18 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
                 {recheck ? '重新预检' : '开始预检'}
               </Button>
             )}
-            {!done && !replayExpired && (
-              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={replayImport}>
-                {preview && (
-                  <Button
-                    transfer="import"
-                    className="btn primary"
-                    disabled={!confirmable}
-                    busy={command.busy}
-                    reason={previewState.reason}
-                    reasonDisplay="tooltip"
-                    onClick={confirm}
-                  >
-                    确认导入
-                  </Button>
-                )}
-              </CommandAction>
+            {!done && preview && (
+              <Button
+                transfer="import"
+                className="btn primary"
+                disabled={!confirmable}
+                busy={command.busy}
+                reason={previewState.reason}
+                reasonDisplay="tooltip"
+                onClick={confirm}
+              >
+                确认导入
+              </Button>
             )}
           </>
         }
@@ -297,7 +251,7 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
                 </Button>
               </div>
               <div className="tmpl-s">
-                保留预填的任务编号、工序范围、单件编号和工序永久编号。每行使用各自的预配报工单号，不能清除或复制。
+                保留预填的任务编号和工序永久编号。每行使用各自的预配报工单号，不能清除或复制。
                 导入按工序永久编号记到当前正式计划，不受页面筛选影响。
               </div>
             </div>
@@ -316,7 +270,7 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
               ariaLabel="报工 XLSX 文件"
               dropTitle="选择或拖入报工 XLSX 文件"
               dropSubtitle="只接受 .xlsx 文件，单文件不超过 8 MB"
-              disabled={editLocked}
+              disabled={locked}
               onFiles={chooseFile}
             />
           )}
@@ -381,14 +335,7 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
                 </table>
               </div>
               {preview.summary.rejected > 0 && (
-                <Button
-                  transfer="export"
-                  busy={sheet.busy}
-                  disabled={locked || expired}
-                  reason={expiredReason}
-                  reasonDisplay="tooltip"
-                  onClick={downloadErrors}
-                >
+                <Button transfer="export" busy={sheet.busy} disabled={locked} onClick={downloadErrors}>
                   下载问题清单
                 </Button>
               )}

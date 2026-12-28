@@ -1,6 +1,6 @@
 import { object, ref48, failure } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 const domains = [
   ['part', '零件'],
   ['route', '工艺路线'],

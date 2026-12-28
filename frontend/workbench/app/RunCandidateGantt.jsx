@@ -5,7 +5,7 @@ import GanttGraphLayer from './GanttGraphLayer.jsx';
 import GanttPresentation, { useBarFocus } from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttViewport from './GanttViewport.js';
-import { GroupLabel } from './PlanGantt.jsx';
+import { GanttEmpty, GroupLabel } from './PlanGantt.jsx';
 import PointContract from './PointContract.js';
 import PointGantt from './PointGantt.jsx';
 import PointGanttModel from './PointGanttModel.js';
@@ -160,7 +160,6 @@ function Lane({
             sequence: M.number(item.task.sequence),
             process: item.task.process_label,
             batch: item.task.batch_label,
-            piece: M.pieceLabel(item.task),
             resource: ArrangementExecutor.summary(
               item.task.source,
               item.task.supplier && item.task.supplier.label,
@@ -342,11 +341,8 @@ function TaskCells({ task: t, planned, busy, onDetails, print }) {
         {t.batch_label}
         <small>{t.part_label}</small>
       </Cell>
-      <Cell role="cell" title={M.number(t.sequence) + ' ' + t.process_label + '\n' + M.pieceLabel(t)}>
-        {M.pieceLabel(t)}
-        <small>
-          {M.number(t.sequence)} {t.process_label}
-        </small>
+      <Cell role="cell" title={`${M.number(t.sequence)} ${t.process_label}`}>
+        {M.number(t.sequence)} {t.process_label}
       </Cell>
       <Cell role="cell" title={planned ? M.title(t) : t.reason.message}>
         {planned ? (
@@ -376,9 +372,7 @@ function TaskCells({ task: t, planned, busy, onDetails, print }) {
             icon="chevron-right"
             className="mini"
             disabled={busy}
-            aria-label={
-              '工序详情 ' + t.batch_label + ' ' + M.number(t.sequence) + ' ' + t.process_label + ' ' + M.pieceLabel(t)
-            }
+            aria-label={`工序详情 ${t.batch_label} ${M.number(t.sequence)} ${t.process_label}`}
             onClick={() => onDetails(t)}
           >
             详情
@@ -544,7 +538,7 @@ function RunCandidateGantt({
 }) {
   const [mode, setMode] = React.useState(resourceFocus && resourceFocus.kind === 'operator' ? 'operator' : 'machine'),
     [zoom, setZoom] = React.useState(1),
-    [viewport, setViewport] = React.useState(600);
+    [containerWidth, setContainerWidth] = React.useState(756);
   const [scroll, setScroll] = React.useState({ left: 0, top: 0 }),
     [hover, setHover] = React.useState(null),
     host = React.useRef(null),
@@ -558,16 +552,15 @@ function RunCandidateGantt({
   const [viewportHeight, setViewportHeight] = React.useState(310);
   const [localLocate, setLocalLocate] = React.useState(null);
   const search = React.useRef(null),
-    pendingCenter = React.useRef(null),
     localLocateSeqRef = React.useRef(0),
-    viewportMeta = React.useRef(null),
+    autoLocatedRef = React.useRef(null),
     prevHasQueryRef = React.useRef(hasQuery);
   const printing = WorkbenchControls.usePrintLayout();
   const printState = React.useRef(false),
-    savedScroll = React.useRef(null),
-    restoreScroll = React.useRef(null);
-  if (printing && !printState.current) savedScroll.current = scroll;
-  if (!printing && printState.current) restoreScroll.current = savedScroll.current;
+    savedTop = React.useRef(null),
+    restoreTop = React.useRef(null);
+  if (printing && !printState.current) savedTop.current = scroll.top;
+  if (!printing && printState.current) restoreTop.current = savedTop.current;
   printState.current = printing;
   const result = baseline.result;
   const operationRefs = changedOnly ? changedOps : null;
@@ -608,7 +601,8 @@ function RunCandidateGantt({
   }, [hasQuery]);
   // Draw the complete print range once; CSS maps this normalized axis onto the paper width.
   const labelWidth = 156,
-    width = printing ? 640 : Math.max(1, viewport) * zoom;
+    viewport = GanttViewport.trackViewport(containerWidth, labelWidth, 1),
+    width = printing ? 640 : viewport * zoom;
   const model = React.useMemo(
     () => B.layoutPrepared(prepared, width, { collapsed, printing }),
     [prepared, width, collapsed, printing],
@@ -691,6 +685,7 @@ function RunCandidateGantt({
         start: model.start,
         end: model.end,
       });
+      center.record();
     }
     syncScroll(node);
   }
@@ -720,47 +715,49 @@ function RunCandidateGantt({
     setHover(null);
     if (expanded) owner.current.focus();
   }, [expanded]);
-  React.useLayoutEffect(() => {
-    const measure = () => {
-      if (printState.current || window.matchMedia('print').matches) return;
-      const nextViewport = GanttViewport.trackViewport(owner.current.clientWidth, labelWidth, 1);
-      const prev = viewportMeta.current;
-      if (prev && prev.viewport !== nextViewport && prev.zoom > 1 && pendingCenter.current === null) {
-        pendingCenter.current = GanttViewport.centerTimeAt({
-          scrollLeft: owner.current.scrollLeft,
-          viewport: prev.viewport,
-          trackWidth: prev.width,
-          start: prev.start,
-          end: prev.end,
-        });
-      }
-      setViewport(nextViewport);
-      setViewportHeight(owner.current.clientHeight);
-    };
-    const observe = new ResizeObserver(measure);
-    observe.observe(host.current);
-    observe.observe(owner.current);
-    return () => observe.disconnect();
-  }, []);
-  React.useLayoutEffect(() => {
-    if (printing || !restoreScroll.current) return;
-    const position = restoreScroll.current;
-    const restore = () => {
-      owner.current.scrollLeft = position.left;
-      owner.current.scrollTop = position.top;
-      setScroll(position);
-    };
-    restore();
-    restoreScroll.current = null;
-    const frame = requestAnimationFrame(restore);
-    return () => cancelAnimationFrame(frame);
-  }, [printing]);
   const syncScroll = (node) =>
     setScroll((current) =>
       current.left === node.scrollLeft && current.top === node.scrollTop
         ? current
         : { left: node.scrollLeft, top: node.scrollTop },
     );
+  const center = GanttViewport.useGanttCenter(
+    owner,
+    {
+      containerWidth,
+      viewport,
+      trackWidth: width,
+      start: model.start,
+      end: model.end,
+      printing,
+    },
+    syncScroll,
+  );
+  React.useLayoutEffect(() => {
+    const measure = () => {
+      if (!owner.current || printState.current || window.matchMedia('print').matches) return;
+      setContainerWidth(owner.current.clientWidth);
+      setViewportHeight(owner.current.clientHeight);
+    };
+    measure();
+    const observe = new ResizeObserver(measure);
+    observe.observe(host.current);
+    observe.observe(owner.current);
+    return () => observe.disconnect();
+  }, []);
+  React.useLayoutEffect(() => {
+    if (printing || restoreTop.current === null) return;
+    const top = restoreTop.current;
+    restoreTop.current = null;
+    const restore = () => {
+      if (!owner.current) return;
+      owner.current.scrollTop = top;
+      syncScroll(owner.current);
+    };
+    restore();
+    const frame = requestAnimationFrame(restore);
+    return () => cancelAnimationFrame(frame);
+  }, [printing]);
   // 换维度、搜索、只看变化或读取范围（日期窗、批次）时画板归位；同一候选同一范围的原地重读（刷新）保留当前滚动位置。换候选时工作区按 candidate_ref 换 key 重新挂载。
   // changedOnly 只随用户勾选变化：父层在原地刷新期间保留完整依据的展示值（可比较状态与变化集合不翻转），这里不再为刷新补偿。
   React.useLayoutEffect(() => {
@@ -768,7 +765,7 @@ function RunCandidateGantt({
       owner.current.scrollTop = 0;
       owner.current.scrollLeft = 0;
     }
-    pendingCenter.current = null;
+    center.record();
     setScroll({ left: 0, top: 0 });
   }, [mode, query, data.time_scope.range_start, data.time_scope.range_end, data.batch_ref, changedOnly]);
   // 悬停、重叠消歧与键盘游标指向这一份读取结果里的条，换结果就收起。
@@ -777,38 +774,6 @@ function RunCandidateGantt({
     setOverlap(null);
     setCursor(null);
   }, [mode, query, data, changedOnly]);
-  React.useLayoutEffect(() => {
-    if (printing) return;
-    const node = owner.current;
-    const prev = viewportMeta.current;
-    if (
-      pendingCenter.current === null &&
-      node &&
-      prev &&
-      prev.zoom > 1 &&
-      (prev.start !== model.start || prev.end !== model.end)
-    ) {
-      pendingCenter.current = GanttViewport.centerTimeAt({
-        scrollLeft: node.scrollLeft,
-        viewport: prev.viewport,
-        trackWidth: prev.width,
-        start: prev.start,
-        end: prev.end,
-      });
-    }
-    if (pendingCenter.current !== null && node) {
-      node.scrollLeft = GanttViewport.scrollLeftForCenterTime({
-        centerTime: pendingCenter.current,
-        viewport,
-        trackWidth: width,
-        start: model.start,
-        end: model.end,
-      });
-      pendingCenter.current = null;
-      syncScroll(node);
-    }
-    viewportMeta.current = { viewport, width, zoom, start: model.start, end: model.end };
-  }, [width, viewport, model.start, model.end, zoom, printing]);
   // 按资源收窄（resourceFocus）时把画板切到对应资源轴并滚到该资源行，每次新资源焦点只消费一次：滚到过之后原地刷新、取消选中不再拉回。
   // 页内再次点击同一资源或切换设备/人员焦点时，父层传入新的 resourceFocus 对象，同步切轴并重置已消费标记。
   // 已带选中工序时由选中滚入负责，资源行定位直接记为已消费；资源行还不在画板里（如按批次查看）时等它出现再消费。
@@ -839,20 +804,27 @@ function RunCandidateGantt({
       consumedFocus.current = resourceFocus.ref;
     }
   }, [resourceFocus, model, selected, chosen, printing]);
-  // 选中的条在视口外时滚到它（含缩放后横向在视口右侧的实占段）；条已在视口内时保持当前滚动。
+  // 每次选中身份变化最多自动滚入一次（含缩放后横向在视口右侧的实占段）；后续纯缩放或窗口尺寸变化绝不把用户滚走的视口拉回旧选中项。
   // 有显式定位待执行或跨页恢复尚未完成时让位，绝不提前改写画板滚动坐标。
   React.useLayoutEffect(() => {
+    if (!targetBarKey) {
+      autoLocatedRef.current = null;
+      return;
+    }
     const node = owner.current;
     if (
+      autoLocatedRef.current === targetBarKey ||
       !node ||
       !target ||
       printing ||
-      restoreScroll.current ||
+      !center.canLocate() ||
+      restoreTop.current !== null ||
       locateRequest ||
       localLocate ||
       scrollRestored === false
     )
       return;
+    autoLocatedRef.current = targetBarKey;
     const row = model.rows[target.row],
       span = model.end - model.start;
     if (target.top < node.scrollTop || target.top + row.height > node.scrollTop + viewportHeight)
@@ -870,7 +842,7 @@ function RunCandidateGantt({
             model.start,
             width / span,
           );
-    if (hidden)
+    if (hidden) {
       node.scrollLeft = GanttViewport.scrollLeftForInterval({
         itemStart: target.item.start,
         itemEnd: target.item.end,
@@ -879,34 +851,46 @@ function RunCandidateGantt({
         start: model.start,
         end: model.end,
       });
+      center.record();
+    }
     syncScroll(node);
-  }, [target, model, width, viewport, viewportHeight, printing, scrollRestored]);
+  }, [
+    targetBarKey,
+    target,
+    model,
+    width,
+    viewport,
+    viewportHeight,
+    printing,
+    locateRequest,
+    localLocate,
+    scrollRestored,
+    center.canLocate,
+  ]);
   function changeZoom(next) {
-    const node = owner.current;
-    pendingCenter.current = GanttViewport.centerTimeAt({
-      scrollLeft: node ? node.scrollLeft : scroll.left,
-      viewport,
-      trackWidth: width,
-      start: model.start,
-      end: model.end,
-    });
+    center.record();
     setZoom(Math.max(1, Math.min(ZOOM_MAX, next)));
   }
   function pan(left) {
     const node = owner.current;
     if (node) {
       node.scrollLeft = Math.max(0, Math.min(width - viewport, left));
+      center.record();
       syncScroll(node);
     }
   }
   function fit() {
-    pendingCenter.current = null;
     setZoom(1);
-    pan(0);
+    if (owner.current) {
+      owner.current.scrollLeft = 0;
+      syncScroll(owner.current);
+    }
+    center.reset((model.start + model.end) / 2);
   }
   function scrollToLocation(loc, revealPage) {
     const node = owner.current;
     if (!node || !loc) return;
+    if (targetBarKey) autoLocatedRef.current = targetBarKey;
     node.scrollTop = GanttViewport.scrollTopForRow({ rowTop: loc.top, viewportHeight: node.clientHeight });
     pan(
       GanttViewport.scrollLeftForInterval({
@@ -967,7 +951,7 @@ function RunCandidateGantt({
   }
   React.useLayoutEffect(() => {
     const req = locateRequest || localLocate;
-    if (!req || printing || focusModeSwitchPending) return;
+    if (!req || printing || focusModeSwitchPending || !center.canLocate()) return;
     const isExternal = Boolean(locateRequest);
     if (isExternal && localLocate) setLocalLocate(null);
     if (req.crossPage && !scrollRestored) return;
@@ -980,7 +964,7 @@ function RunCandidateGantt({
         setLocalLocate((prev) => (prev && prev.seq === req.seq ? null : prev));
       }
     }
-  }, [locateRequest, localLocate, model, width, viewport, printing, scrollRestored]);
+  }, [locateRequest, localLocate, model, width, viewport, printing, scrollRestored, center.canLocate]);
   const currentIndex =
     selected && candidate.taskOrder.has(selected.row_ref) ? candidate.taskOrder.get(selected.row_ref) : -1;
   function move(direction) {
@@ -1156,8 +1140,10 @@ function RunCandidateGantt({
         aria-label={subject + '时间安排'}
         tabIndex={0}
         onScroll={(e) => {
-          if (!printState.current && !window.matchMedia('print').matches)
+          if (!printState.current && !window.matchMedia('print').matches) {
+            center.record();
             setScroll({ left: e.currentTarget.scrollLeft, top: e.currentTarget.scrollTop });
+          }
           setHover(null);
           setOverlap(null);
         }}
@@ -1260,8 +1246,18 @@ function RunCandidateGantt({
             <GanttGraphLayer.Lines geometry={geometry} width={width} height={model.height} labelWidth={labelWidth} />
           )}
           {!model.rows.length && (
-            <div className="rc-empty">
-              {changedOnly ? '当前范围没有匹配的变更安排。' : '当前范围没有可绘制的安排。'}
+            <div style={{ position: 'sticky', left: 0, width: containerWidth }}>
+              <GanttEmpty
+                count={model.tasks.length}
+                mode={mode}
+                hasQuery={hasQuery}
+                changedOnly={changedOnly}
+                onModeChange={setMode}
+                onClear={() => {
+                  onQuery('');
+                  onChangedOnlyChange(false);
+                }}
+              />
             </div>
           )}
         </div>

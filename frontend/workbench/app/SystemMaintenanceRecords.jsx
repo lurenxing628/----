@@ -3,14 +3,13 @@ import A from './SystemMaintenanceAPI.js';
 import { Confirm } from './SystemMaintenanceControls.jsx';
 import SystemRestoreStatus from './SystemRestoreStatus.js';
 import { SMIcon } from './shared/ui/icons.jsx';
+import { pickFiles } from './shared/ui/file-input.js';
 import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Button, EmptyState, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import { failure } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
-import { readPagedPage } from './shared/session/paged-read.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 
 const emptyFilters = { query: '', record_kind: '', type: '', status: '', level: '', file: '', start: '', end: '' };
@@ -327,49 +326,44 @@ function SystemMaintenanceRecords({
   const [draft, setDraft] = React.useState(initialFilters),
     [filters, setFilters] = React.useState(initialFilters);
   const [page, setPage] = React.useState(initialContext.page),
-    [snapshot, setSnapshot] = React.useState(''),
+    [logWindowRef, setLogWindowRef] = React.useState(''),
     [refresh, reload] = React.useReducer((value) => value + 1, 0);
   const [selection, setSelection] = React.useState(initialContext.selection),
     [confirm, setConfirm] = React.useState(null);
   const [filterError, setFilterError] = React.useState(null),
-    [transfer, setTransfer] = React.useState(null);
+    [transfer, setTransfer] = React.useState(null),
+    [importBusy, setImportBusy] = React.useState(false),
+    [importError, setImportError] = React.useState(null),
+    [importedFile, setImportedFile] = React.useState('');
   const sectionRef = React.useRef(null),
     filterErrorRef = React.useRef(null),
-    transferErrorRef = React.useRef(null);
+    transferErrorRef = React.useRef(null),
+    importInputRef = React.useRef(null);
   const transferSeq = React.useRef(0),
     transferController = React.useRef(null),
+    importController = React.useRef(null),
+    importBusyRef = React.useRef(false),
     alive = React.useRef(true);
-  const settled = React.useRef(null);
-  const queryKey = JSON.stringify([kind, filters, page, pageSize, snapshot, revision, refresh]);
-  const request = useQuery(
-    async (signal) => {
-      if (settled.current && settled.current.key === queryKey) {
-        const hit = settled.current.response;
-        settled.current = null;
-        return hit;
-      }
-      const { response, page: resolvedPage } = await readPagedPage({
-        page,
-        snapshotRef: snapshot,
-        load: (targetPage, snapshotRef) =>
-          A.read(kind, { ...filters, page: targetPage, page_size: pageSize, snapshot_ref: snapshotRef || '' }, signal),
-      });
-      if (!signal.aborted && resolvedPage !== page) {
-        settled.current = {
-          key: JSON.stringify([kind, filters, resolvedPage, pageSize, snapshot, revision, refresh]),
-          response,
-        };
-        setPage(resolvedPage);
-      }
-      return response;
-    },
-    [queryKey],
-    { enabled: active },
-  );
+  const queryParams =
+    kind === 'logs'
+      ? { ...filters, page, page_size: pageSize, ...(logWindowRef ? { log_window_ref: logWindowRef } : {}) }
+      : { ...filters, page, page_size: pageSize };
+  const queryKey = JSON.stringify([kind, filters, page, pageSize, logWindowRef, revision, refresh]);
+  async function loadRecords(signal) {
+    if (kind !== 'logs' || logWindowRef || page <= 1) return A.read(kind, queryParams, signal);
+    const first = await A.read('logs', { ...filters, page: 1, page_size: pageSize }, signal);
+    if (signal.aborted) throw new DOMException('读取已取消', 'AbortError');
+    const targetPage = Math.min(page, first.data.page.pages);
+    if (targetPage === 1) return first;
+    return A.read(
+      'logs',
+      { ...filters, page: targetPage, page_size: pageSize, log_window_ref: first.data.log_window_ref },
+      signal,
+    );
+  }
+  const request = useQuery(loadRecords, [queryKey], { enabled: active });
   const payload = request.result,
     data = payload && payload.data;
-  // 这次清单读取持有写入依据：新增用清单的新增票，删除、恢复用该文件行的票。票被明确判过期后，只有重新读取清单才恢复资格。
-  const basis = useWriteBasis(command.ledger, payload);
   const effectivePage = data ? data.page.number : page;
   const matches =
     selection && data
@@ -392,6 +386,14 @@ function SystemMaintenanceRecords({
     }
     transferSeq.current++;
     if (alive.current) setTransfer((current) => (current && current.busy ? null : current));
+  }
+  function abortImport() {
+    if (importController.current) {
+      importController.current.abort();
+      importController.current = null;
+    }
+    importBusyRef.current = false;
+    if (alive.current) setImportBusy(false);
   }
   function setSelected(row) {
     const nextBackupRef = row && kind === 'backups' && row.record_kind === 'backup_file' ? row.backup_ref : null;
@@ -416,10 +418,14 @@ function SystemMaintenanceRecords({
     return () => {
       alive.current = false;
       abortTransfer();
+      abortImport();
     };
   }, []);
   React.useEffect(() => {
-    if (!active) abortTransfer();
+    if (!active) {
+      abortTransfer();
+      abortImport();
+    }
   }, [active]);
   React.useEffect(() => () => abortTransfer(), [request.identity]);
   React.useEffect(() => {
@@ -427,9 +433,11 @@ function SystemMaintenanceRecords({
       abortTransfer();
   }, [selectedBackupRef, transfer]);
   React.useEffect(() => {
-    if (selected && kind === 'backups' && selected.record_kind === 'backup_file' && !selection.backup_ref)
+    if (!data || !selection) return;
+    if (!selected) setSelected(null);
+    else if (kind === 'backups' && selected.record_kind === 'backup_file' && !selection.backup_ref)
       setSelected(selected);
-  }, [selected, selection, kind]);
+  }, [data, selected, selection, kind]);
   const previousVersion = React.useRef(revision + ':' + pageSize);
   React.useEffect(() => {
     const next = revision + ':' + pageSize;
@@ -437,12 +445,12 @@ function SystemMaintenanceRecords({
     previousVersion.current = next;
     abortTransfer();
     setPage(1);
-    setSnapshot('');
+    setLogWindowRef('');
     setSelected(null);
     setConfirm(null);
   }, [revision, pageSize]);
-  const savedSelection = selection
-    ? { key: selection.key, ...(selection.record_kind ? { record_kind: selection.record_kind } : {}) }
+  const savedSelection = selected
+    ? { key: selected.key, ...(kind === 'backups' ? { record_kind: selected.record_kind } : {}) }
     : null;
   const savedScope = JSON.stringify({ filters, page: effectivePage, selection: savedSelection });
   React.useLayoutEffect(() => {
@@ -452,6 +460,7 @@ function SystemMaintenanceRecords({
   React.useEffect(() => {
     if (!active || command.locked) setConfirm(null);
   }, [active, command.locked]);
+  const hasFilter = Object.values(filters).some(Boolean);
   const ownedTransfer =
     transfer &&
     transfer.identity === request.identity &&
@@ -460,14 +469,26 @@ function SystemMaintenanceRecords({
       ? transfer
       : null;
   const downloadBusy = Boolean(ownedTransfer && ownedTransfer.busy);
-  const notice = ownedTransfer ? ownedTransfer.notice : '';
+  const importNotice = importedFile
+    ? hasFilter && !(data && data.rows.some((r) => r.record_kind === 'backup_file' && r.filename === importedFile))
+      ? '已导入备份 ' + importedFile + '；当前开启了筛选条件，若列表未显示请点“清除筛选”后选中恢复。'
+      : '已导入备份 ' + importedFile + '，可在下方列表中选中后点击“恢复备份”。'
+    : '';
+  const notice = importNotice || (ownedTransfer ? ownedTransfer.notice : '');
   const transferError = ownedTransfer ? ownedTransfer.error : null;
   const transferStale = Boolean(transferError && transferError.code === 'snapshot_stale');
   useFormErrorReveal({ error: filterError, scopeRef: sectionRef, feedbackRef: filterErrorRef, active });
-  useFormErrorReveal({ error: transferError, scopeRef: sectionRef, feedbackRef: transferErrorRef, active });
+  useFormErrorReveal({
+    error: [transferError, importError],
+    scopeRef: sectionRef,
+    feedbackRef: transferErrorRef,
+    active,
+  });
   async function runTransfer(backupRef, action) {
     if (transferStale) return;
     abortTransfer();
+    setImportError(null);
+    setImportedFile('');
     const controller = new AbortController();
     transferController.current = controller;
     const id = ++transferSeq.current,
@@ -509,10 +530,12 @@ function SystemMaintenanceRecords({
     abortTransfer();
     setFilterError(null);
     setTransfer(null);
+    setImportError(null);
+    setImportedFile('');
     setDraft(next);
     setFilters(next);
     setPage(1);
-    setSnapshot('');
+    setLogWindowRef('');
     setSelected(null);
     reload();
   }
@@ -520,40 +543,79 @@ function SystemMaintenanceRecords({
     unlockSidebar();
     abortTransfer();
     setPage(next);
-    setSnapshot(payload.meta.snapshot_ref);
+    setLogWindowRef(kind === 'logs' && data ? data.log_window_ref : '');
     setSelected(null);
     setFilterError(null);
     setTransfer(null);
+    setImportError(null);
+    setImportedFile('');
   }
   function chooseRecord(row) {
     unlockSidebar();
+    setImportError(null);
+    setImportedFile('');
     setSelected(row);
   }
-  // 刷新清单回到第 1 页、换新读快照并收起选中记录：已在第 1 页且没有选中记录时记住的位置不变，原地刷新保锁。
+  // 刷新清单回到第 1 页、放弃旧日志窗并收起选中记录：已在第 1 页且没有选中记录时记住的位置不变，原地刷新保锁。
   function refreshList() {
     if (effectivePage !== 1 || selection) unlockSidebar();
     abortTransfer();
     setFilterError(null);
     setTransfer(null);
+    setImportError(null);
+    setImportedFile('');
     setPage(1);
-    setSnapshot('');
+    setLogWindowRef('');
     setSelected(null);
     reload();
-    if (kind === 'backups' && command.unconfirmedFile) command.verifyUnconfirmedFile();
+    if (kind === 'backups' && command.pendingFile) command.verifyPendingFile();
+  }
+  async function handleImportFileChange(event) {
+    const files = pickFiles(event);
+    const file = files[0];
+    if (!file || importBusyRef.current) return;
+    command.clearOutcome();
+    abortTransfer();
+    setFilterError(null);
+    setTransfer(null);
+    setImportError(null);
+    setImportedFile('');
+    importBusyRef.current = true;
+    setImportBusy(true);
+    const controller = new AbortController();
+    importController.current = controller;
+    try {
+      const imported = await A.importBackup(file, controller.signal);
+      if (!alive.current || controller.signal.aborted || importController.current !== controller) return;
+      importController.current = null;
+      importBusyRef.current = false;
+      setImportBusy(false);
+      refreshList();
+      setImportedFile(imported.filename);
+    } catch (problem) {
+      if (
+        !alive.current ||
+        controller.signal.aborted ||
+        importController.current !== controller ||
+        problem.name === 'AbortError'
+      )
+        return;
+      setImportError(problem);
+    } finally {
+      if (importController.current === controller) {
+        importController.current = null;
+        importBusyRef.current = false;
+        if (alive.current) setImportBusy(false);
+      }
+    }
   }
   function download(format) {
     return runTransfer(null, (signal) =>
-      A.download(format, { ...filters, page: 1, page_size: pageSize, snapshot_ref: payload.meta.snapshot_ref }, signal),
+      A.download(format, { ...filters, page: 1, page_size: pageSize, log_window_ref: data.log_window_ref }, signal),
     );
   }
   function downloadBackup(row) {
-    return runTransfer(row.backup_ref, (signal) =>
-      A.downloadBackup(
-        row,
-        { ...filters, page: 1, page_size: pageSize, snapshot_ref: payload.meta.snapshot_ref },
-        signal,
-      ),
-    );
+    return runTransfer(row.backup_ref, (signal) => A.downloadBackup(row, {}, signal));
   }
   function switchRecordKind(nextKind) {
     const spec = recordKindSpec(kind, nextKind);
@@ -563,13 +625,11 @@ function SystemMaintenanceRecords({
   }
   const writeReason = command.lockedReason || (!data ? '请先读取有效的备份清单。' : '');
   const sharedReason = kind === 'backups' ? writeReason || (data && data.capabilities.blocked_reason) || '' : '';
-  const tokenOf = (row) => (row ? row.write_context.write_token : data.create_context.write_token);
-  const staleReason = (row) => (basis.usable(tokenOf(row)) ? '' : '这份备份清单已过期，请先点「刷新清单」后再操作。');
-  const createReason =
-    kind === 'backups' && !request.loading ? sharedReason || staleReason(null) || A.blocked(data, 'create') : '';
+  const staleReason = () => (command.isBackupsStale(payload) ? '这份备份清单已过期，请先点「刷新清单」后再操作。' : '');
+  const importReason = kind === 'backups' && !request.loading ? sharedReason : '';
+  const createReason = kind === 'backups' && !request.loading ? sharedReason || A.blocked(data, 'create') : '';
   // 恢复、删除只由备份文件详情发起（Detail 只给 backup_file 渲染这两个按钮）。
   const ask = (action, row) => setConfirm({ action, row });
-  const hasFilter = Object.values(filters).some(Boolean);
   return (
     <section
       ref={sectionRef}
@@ -579,20 +639,43 @@ function SystemMaintenanceRecords({
       <div className="sm-section-head">
         <h3>{kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}</h3>
         <div className="sm-actions">
-          <Button icon="refresh-cw" disabled={request.loading} onClick={refreshList}>
+          <Button icon="refresh-cw" disabled={request.loading || importBusy} onClick={refreshList}>
             刷新清单
           </Button>
           {kind === 'backups' ? (
-            <Button
-              icon="plus"
-              className="btn primary"
-              disabled={request.loading}
-              reason={createReason}
-              reasonDisplay="tooltip"
-              onClick={() => ask('create', null)}
-            >
-              新增备份
-            </Button>
+            <>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".db,.sqlite,.sqlite3,application/octet-stream"
+                hidden
+                disabled={importBusy || Boolean(importReason)}
+                onChange={handleImportFileChange}
+              />
+              <Button
+                transfer="import"
+                disabled={request.loading || importBusy}
+                busy={importBusy}
+                reason={importReason}
+                reasonDisplay="tooltip"
+                onClick={() => {
+                  if (importBusyRef.current) return;
+                  if (importInputRef.current) importInputRef.current.click();
+                }}
+              >
+                导入本地备份
+              </Button>
+              <Button
+                icon="plus"
+                className="btn primary"
+                disabled={request.loading || importBusy}
+                reason={createReason}
+                reasonDisplay="tooltip"
+                onClick={() => ask('create', null)}
+              >
+                新增备份
+              </Button>
+            </>
           ) : (
             <>
               <Button
@@ -636,10 +719,15 @@ function SystemMaintenanceRecords({
         onReset={() => apply(emptyFilters)}
       />
       <WorkbenchError ref={filterErrorRef} error={request.error || filterError} />
-      <WorkbenchError ref={transferErrorRef} error={transferError} />
+      <WorkbenchError ref={transferErrorRef} error={importError || transferError} />
       {notice && (
         <p className="sm-notice" role="status">
           {notice}
+        </p>
+      )}
+      {kind === 'backups' && importBusy && (
+        <p className="sm-note" role="status">
+          正在导入本地备份…
         </p>
       )}
       {kind === 'logs' && downloadBusy && (
@@ -785,7 +873,7 @@ function SystemMaintenanceRecords({
           onAction={ask}
           onDownload={downloadBackup}
           downloadBusy={downloadBusy}
-          downloadDisabled={transferStale}
+          downloadDisabled={importBusy || transferStale}
           onClose={() => chooseRecord(null)}
         />
       )}
@@ -799,8 +887,8 @@ function SystemMaintenanceRecords({
             const { action, row } = confirm;
             setConfirm(null);
             const note = action === 'create' ? options.note : '';
-            const payload = row ? { backup_ref: row.backup_ref } : note ? { note } : {};
-            command.execute(action, tokenOf(row), payload, row ? { filename: row.filename } : null);
+            const actionInput = row ? { backup_ref: row.backup_ref } : note ? { note } : {};
+            command.execute(action, payload, actionInput, row ? { filename: row.filename } : null);
           }}
         />
       )}

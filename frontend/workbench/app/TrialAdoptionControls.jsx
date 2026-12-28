@@ -126,8 +126,7 @@ function Dialog({
   const subjects = issueRows ? C.taskIndexes(tasks, unplannedOperations, closedOutOperations) : null;
   const activePreview = s.result ? s.committedPreview : valid ? s.preview : null;
   const value = activePreview || s.original;
-  const expired = Boolean(s.expired);
-  const canConfirm = valid && !s.disabled && !s.draftClosed && !expired;
+  const canConfirm = valid && !s.disabled && !s.draftClosed;
   const excludePaths = isSaveAndAdopt ? SAVE_AND_ADOPT_FIELDS : RunAdoptionAPI.INPUT_FIELDS;
   const bodyRef = React.useRef(null);
   const feedbackRef = React.useRef(null);
@@ -201,14 +200,13 @@ function Dialog({
                 重新预检
               </Button>
               <Button
-                icon={s.unconfirmed ? 'refresh-cw' : 'check'}
+                icon="check"
                 className="btn primary"
-                busy={s.submitting || s.replaying}
-                reason={s.unconfirmed ? '' : expired ? '当前预检已过期，请重新预检后再确认采用' : ''}
-                disabled={s.busy || (!s.unconfirmed && !canConfirm)}
-                onClick={s.unconfirmed ? s.replay : s.submit}
+                busy={s.submitting}
+                disabled={s.busy || !canConfirm}
+                onClick={s.submit}
               >
-                {s.unconfirmed ? '重试并核对结果' : isSaveAndAdopt ? '确认保存并采用' : '确认正式采用'}
+                {isSaveAndAdopt ? '确认保存并采用' : '确认正式采用'}
               </Button>
             </>
           )}
@@ -227,25 +225,21 @@ function Dialog({
             <p>当前正式计划可在计划列表查看。</p>
           </div>
         )}
-        {!s.result && (s.submitting || s.replaying || s.inspecting || !s.unconfirmed) && (
+        {!s.result && (
           <p className="ta-note" role="status" aria-label="当前采用预检">
             {s.submitting
               ? isSaveAndAdopt
                 ? '正在保存并正式采用…'
                 : '正在提交正式采用…'
-              : s.replaying
-                ? '正在重试并核对上次采用结果…'
-                : s.inspecting
-                  ? '正在核对当前采用条件…'
-                  : s.preview
-                    ? valid
-                      ? expired
-                        ? '本次采用预检已过期，请点击「重新预检」后再确认采用。'
-                        : warnings.length > 0
-                          ? '本次采用预检已通过，但包含不重排时段调整提示，核对后即可确认采用。'
-                          : '本次采用预检已通过，核对经办人后即可确认采用。'
-                      : '本次采用预检未通过，请按提示处理后重新预检。'
-                    : '当前采用条件尚未完成预检。'}
+              : s.inspecting
+                ? '正在核对当前采用条件…'
+                : s.preview
+                  ? valid
+                    ? warnings.length > 0
+                      ? '本次采用预检已通过，但包含不重排时段调整提示，核对后即可确认采用。'
+                      : '本次采用预检已通过，核对经办人后即可确认采用。'
+                    : '本次采用预检未通过，请按提示处理后重新预检。'
+                  : '当前采用条件尚未完成预检。'}
           </p>
         )}
         <Scope
@@ -257,7 +251,7 @@ function Dialog({
           impactSummary={activePreview && activePreview.impact_summary}
           label={activePreview ? '这次预检核对的正式计划' : '建草稿时的正式计划'}
         />
-        {!s.result && !s.unconfirmed && !(isSaveAndAdopt && s.draftClosed) && (
+        {!s.result && !(isSaveAndAdopt && s.draftClosed) && (
           <p className="ta-note">
             {isSaveAndAdopt
               ? '将在一次确认中保存为独立试调方案并发布为新一版正式计划；当前试调草稿保留供另存对比，不能再次直接采用。'

@@ -9,19 +9,13 @@ import { instant } from './PointGanttModel.js';
 function barKey(rowRef, segIndex, baseline = false) {
   return (baseline ? 'baseline:' : '') + rowRef + (segIndex === null ? '' : '#seg:' + segIndex);
 }
-// 分段角色：'planned' 为续排段，'actual' 为报工段，其余历史无 role 字段写“分段”。
+// 分段角色：'planned' 为续排段，'actual' 为报工段。
 const isPlanned = (seg) => seg.role === 'planned';
-const isActual = (seg) => seg.role !== 'planned';
-const roleLabel = (seg) => (isPlanned(seg) ? '续排段' : seg.role === 'actual' ? '报工段' : '分段');
-// 分段序号对用户从 1 数起，并写出这道工序共有几段；带 role 时区分报工与续排。
+const isActual = (seg) => seg.role === 'actual';
+const roleLabel = (seg) => (isPlanned(seg) ? '续排段' : '报工段');
+// 分段序号对用户从 1 数起，并写出这道工序共有几段，区分续排与报工。
 const segmentOrdinal = (segIndex, count, seg) =>
-  '第 ' +
-  (segIndex + 1) +
-  ' / ' +
-  count +
-  ' 段' +
-  (isPlanned(seg) ? '（续排）' : seg.role === 'actual' ? '（报工）' : '') +
-  '：';
+  '第 ' + (segIndex + 1) + ' / ' + count + ' 段' + (isPlanned(seg) ? '（续排）' : '（报工）') + '：';
 function actualSegments(side) {
   return side.occupied_segments.filter(isActual);
 }
@@ -75,11 +69,11 @@ const onFocus = (seg, focus) => !focus || (!!seg[focus.kind] && seg[focus.kind].
 const entryShown = (entry, range, focus) => inWindow(entry, range) && onFocus(entry.seg, focus);
 // fact（laneFact 的结果）在 mode 维度上落到时间轴的甘特条。设备、人员视图有实占段时逐段一条，只出显示在甘特上的段（entryShown）；
 // 批次视图和没有分段的工序整道一条，跨度取完整占用包络 fact.span，包络与日期窗不相交时不上轴。每条带 seg（这一段，整道条为 null）、
-// segIndex（整道条为 null）、segIndexes（批次视图有实占段的整道条代表的段序号：落在窗内、且在聚焦资源上的那些；分段条与没有展开段的
-// 整道条为 null），以及连线端点 entry / exit：分段条是首段（入边落点）与末段（出边起点）；批次视图的整道条只在首段 / 末段本身显示在
-// 甘特上时才是入边落点 / 出边起点；没有展开段的整道条两端都在自己。range 是显式日期窗 [start, end)（完整计划视图为 null）：先判定入窗
-// 再构造条，跨界的条起止裁到窗内，作为绘制、定位与打印的区间；真实起止仍在 task 与 seg 上，供详情与悬浮提示展示。
-// focus 是候选页的资源焦点（正式计划与值班台为 null）。
+// segIndex（整道条为 null）、segmentSpans（批次视图有实占段的整道条代表的段映射 Map<segIndex, { start, end }>：落在窗内、且在聚焦资源
+// 上的那些；分段条与没有展开段的整道条为 null；整道包络入窗但无可见段时为空 Map），以及连线端点 entry / exit：分段条是首段（入边落点）
+// 与末段（出边起点）；批次视图的整道条只在首段 / 末段本身显示在甘特上时才是入边落点 / 出边起点；没有展开段的整道条两端都在自己。
+// range 是显式日期窗 [start, end)（完整计划视图为 null）：先判定入窗再构造条，跨界的条起止裁到窗内，作为绘制、定位与打印的区间；
+// 真实起止仍在 task 与 seg 上，供详情与悬浮提示展示。focus 是候选页的资源焦点（正式计划与值班台为 null）。
 function bars(fact, mode, range, focus) {
   const segments = fact.segments;
   const low = (start) => (range === null ? start : Math.max(start, range.start)),
@@ -93,14 +87,15 @@ function bars(fact, mode, range, focus) {
         end: high(entry.end),
         seg: entry.seg,
         segIndex: entry.segIndex,
-        segIndexes: null,
+        segmentSpans: null,
         entry: entry.segIndex === 0,
         exit: entry.segIndex === segments.exit,
       }));
   }
   if (!inWindow(fact.span, range)) return [];
-  const segIndexes = segments
-    ? segments.entries.filter((entry) => entryShown(entry, range, focus)).map((entry) => entry.segIndex)
+  const shownEntries = segments ? segments.entries.filter((entry) => entryShown(entry, range, focus)) : null;
+  const segmentSpans = shownEntries
+    ? new Map(shownEntries.map((entry) => [entry.segIndex, { start: low(entry.start), end: high(entry.end) }]))
     : null;
   return [
     {
@@ -109,39 +104,42 @@ function bars(fact, mode, range, focus) {
       end: high(fact.span.end),
       seg: null,
       segIndex: null,
-      segIndexes,
-      entry: segIndexes === null || segIndexes.includes(0),
-      exit: segIndexes === null || segIndexes.includes(segments.exit),
+      segmentSpans,
+      entry: segmentSpans === null || segmentSpans.has(0),
+      exit: segmentSpans === null || segmentSpans.has(segments.exit),
     },
   ];
 }
 // 段序号是否落在选中上：选中整道工序（null）点亮这道工序的全部；选中某段只点亮这一段，整道一片（segIndex 为 null）也算这一段的位置。
 const segmentPicked = (picked, segIndex) => picked === null || segIndex === null || picked === segIndex;
 // 选中（picked 段序号，null 为整道工序）是否落在这条甘特条上：分段条与没有展开段的整道条同 segmentPicked；批次视图有实占段的整道条
-// 只代表它的 segIndexes（落在窗内、且在聚焦资源上的段），窗外的段不投影到这一条上。高亮、定位与“日期窗内有没有这一条”都按它判断。
+// 只代表它的 segmentSpans（落在窗内、且在聚焦资源上的段），窗外的段不投影到这一条上。高亮、定位与“日期窗内有没有这一条”都按它判断。
 const barPicked = (picked, item) =>
-  item.segIndexes === null ? segmentPicked(picked, item.segIndex) : picked === null || item.segIndexes.includes(picked);
-// 一条甘特条代表的条身份：整道身份，加上实占段身份（分段条是它那一段；批次视图有实占段的整道条是它代表的 segIndexes，窗外的段不算）。
-// 定位表（place）与折叠组登记（recordCollapsedBar）共用这一份取法，选中在展开与折叠时按同一身份找到。
-function representedKeys(rowRef, baseline, item) {
-  const keys = [barKey(rowRef, null, baseline)];
-  if (item.segIndex !== null) keys.push(barKey(rowRef, item.segIndex, baseline));
-  else if (item.segIndexes) for (const segIndex of item.segIndexes) keys.push(barKey(rowRef, segIndex, baseline));
-  return keys;
-}
+  item.segmentSpans === null ? segmentPicked(picked, item.segIndex) : picked === null || item.segmentSpans.has(picked);
 // 把一条已排好位置的甘特条记进定位表 locations（barKey → { row, top, item }）。条已按日期窗入轴裁剪（bars），所以整道身份落在开始早的
-// 一条上；实占段身份落在那一段的条上。
+// 一条上；实占段身份落在那一段的条上（批次视图有实占段时，各段键带该段裁剪后的真实起止，供视口定位落到该段中点）。
 function place(locations, rowRef, baseline, location) {
   const item = location.item;
-  for (const key of representedKeys(rowRef, baseline, item)) {
+  const put = (key, entry) => {
     const existing = locations.get(key);
-    if (!existing || item.start < existing.item.start) locations.set(key, location);
+    if (!existing || entry.item.start < existing.item.start) locations.set(key, entry);
+  };
+  put(barKey(rowRef, null, baseline), location);
+  if (item.segIndex !== null) {
+    put(barKey(rowRef, item.segIndex, baseline), location);
+  } else if (item.segmentSpans) {
+    for (const [segIndex, span] of item.segmentSpans) {
+      put(barKey(rowRef, segIndex, baseline), {
+        ...location,
+        item: { ...item, start: span.start, end: span.end },
+      });
+    }
   }
 }
 // 把折叠组 groupId 里一条通过筛选的甘特条记进 collapsedBarGroups（barKey → 组号）：折叠组不出条，选中的条不在定位表里时
 // 按这张表找到要展开的组。只有外协组会折叠（isGroupCollapsed），一条身份只落在这一个组里。
-function recordCollapsedBar(collapsedBarGroups, rowRef, baseline, item, groupId) {
-  for (const key of representedKeys(rowRef, baseline, item)) collapsedBarGroups.set(key, groupId);
+function recordCollapsedBar(collapsedBarGroups, rowRef, baseline, groupId) {
+  collapsedBarGroups.set(barKey(rowRef, null, baseline), groupId);
 }
 // 一道安排落在 kind 资源 ref 上的那一段实占段的序号（负荷行跳转与恢复资源焦点共用）：读取范围 scope 内的优先（日期窗内的段才有甘特条），
 // 再取开始早的（实占段按开始先后排好）。segments 是这道安排已解析的实占段（parse 的结果，甘特事实的 segments）；

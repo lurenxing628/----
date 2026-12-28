@@ -1,17 +1,15 @@
 import React from './shared/runtime/react.js';
 import C from './DashboardContract.js';
-import { useIntentKey, isRevokingError, useRefreshLock } from './shared/session/command-session.js';
-import { useBasisLedger } from './shared/session/write-basis.js';
+import { isRevokingError, useRefreshLock } from './shared/session/command-session.js';
+import T from './shared/network/transport.js';
 import { failure } from './shared/contract/kit.js';
 
-// ledger 是值班台条目读取的写入依据登记表：所发写票被明确撤销类拒绝（isRevokingError）就登记这张实际送出的票；
-// 哪次条目读取还能发起新提交由 DashboardWorkspace 的持有者按它判断。
 function useCommand() {
   const [saved, setSaved] = React.useState(null);
   const [error, setError] = React.useState(null),
     [busy, setBusy] = React.useState(false);
-  const ledger = useBasisLedger();
-  const intentKey = useIntentKey('dashboard');
+  const revokedRef = React.useRef(new WeakSet());
+  const [revokedVersion, bumpRevoked] = React.useReducer((n) => n + 1, 0);
   const mounted = React.useRef(false),
     running = React.useRef(false);
   const refreshLock = useRefreshLock(running);
@@ -22,25 +20,30 @@ function useCommand() {
     };
   }, []);
 
-  async function dispatch(entry) {
+  async function submit(item, action, input) {
+    if (running.current || refreshLock.isRefreshing() || saved) return;
+    if (item.capabilities[action] !== true) {
+      setError(failure('这条记录现在不能处置，请刷新后重试。'));
+      return;
+    }
     running.current = true;
     setBusy(true);
     setError(null);
-    const { item, action, input } = entry.payload;
     const intent = {
-      request_key: entry.requestKey,
+      request_key: T.requestKey('dashboard'),
       item_ref: item.item_ref,
       action,
       input,
     };
     try {
-      const receipt = await C.command(intent, entry.writeToken);
-      intentKey.settle(null);
+      const receipt = await C.command(intent);
       if (mounted.current) setSaved({ subject: item.subject, receipt });
     } catch (e) {
-      intentKey.settle(e);
       if (mounted.current) {
-        if (isRevokingError(e) && entry.writeToken) ledger.reject(entry.writeToken);
+        if (isRevokingError(e)) {
+          revokedRef.current.add(item);
+          bumpRevoked();
+        }
         setError(e);
       }
     } finally {
@@ -49,22 +52,7 @@ function useCommand() {
     }
   }
 
-  async function submit(item, action, input) {
-    if (running.current || refreshLock.isRefreshing() || saved || intentKey.isUnconfirmed()) return;
-    if (item.write_context.capabilities[action] !== true) {
-      setError(failure('这条记录现在不能处置，请刷新后重试。'));
-      return;
-    }
-    const entry = intentKey.acquire(item.write_context.write_token, { item, action, input });
-    return dispatch(entry);
-  }
-
-  async function replay() {
-    if (running.current || refreshLock.isRefreshing() || saved || !intentKey.isUnconfirmed()) return;
-    return intentKey.runReplay(dispatch, (e) => {
-      if (mounted.current) setError(e);
-    });
-  }
+  const isRevoked = React.useCallback((item) => Boolean(item && revokedRef.current.has(item)), [revokedVersion]);
 
   function finish() {
     if (running.current || !saved) return null;
@@ -75,31 +63,17 @@ function useCommand() {
   }
 
   function clearRejection() {
-    if (!intentKey.isUnconfirmed()) setError(null);
+    setError(null);
   }
 
-  function abandon() {
-    if (!running.current && !saved) {
-      intentKey.abandon();
-      setError(null);
-    }
-  }
-
-  const unconfirmed = intentKey.unconfirmed;
   return {
     saved,
     busy,
     refreshing: refreshLock.refreshing,
     error,
-    ledger,
-    unconfirmed,
-    isUnconfirmed: intentKey.isUnconfirmed,
-    replayExpired: intentKey.replayExpired,
-    frozen: intentKey.frozen,
+    isRevoked,
     runRefresh: refreshLock.runRefresh,
     submit,
-    replay,
-    abandon,
     finish,
     clearRejection,
   };

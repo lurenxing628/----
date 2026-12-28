@@ -5,8 +5,11 @@ import re
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 _CSS_TOKEN = re.compile(
-    r"/\*.*?\*/|@import\s+(?:url\(\s*[\"']?([^\"')]+)[\"']?\s*\)|[\"']([^\"']+)[\"'])\s*;"
-    r"|url\(\s*([\"']?)([^\"')]+)\3\s*\)",
+    r"/\*.*?\*/"
+    r'|"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"'
+    r"|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'"
+    r"|(@import(?![A-Za-z0-9_-])[^;{}]*;?)"
+    r"|url\(\s*([\"']?)([^\"')]+)\2\s*\)",
     re.I | re.S,
 )
 
@@ -21,18 +24,13 @@ def bundle_styles(payload, styles, destination):
             raise ValueError("Missing stylesheet dependency: " + path)
         return path, value
 
-    def inline(source, parents):
-        if source in parents:
-            raise ValueError("Cyclic stylesheet import: " + source)
-
+    def rewrite(source):
         def replace(match):
-            if match[0].startswith("/*"):
+            if match[1] is not None:
+                raise ValueError(f"Nested stylesheet @import is disallowed in {source}: {match[1].strip()}")
+            if match[3] is None:
                 return match[0]
-            imported = match[1] or match[2]
-            if imported is not None:
-                path, _ = target(source, imported)
-                return inline(path, parents + (source,))
-            reference = match[4].strip()
+            reference = match[3].strip()
             if reference.lower().startswith(("data:", "#")):
                 return match[0]
             path, url = target(source, reference)
@@ -41,5 +39,5 @@ def bundle_styles(payload, styles, destination):
 
         return _CSS_TOKEN.sub(replace, payload[source].decode("utf-8"))
 
-    combined = "\n\n".join("/* " + name + " */\n" + inline(name, ()) for name in styles)
+    combined = "\n\n".join("/* " + name + " */\n" + rewrite(name) for name in styles)
     return re.sub(r"[ \t]+\n", "\n", combined).encode("utf-8")

@@ -88,55 +88,10 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
   };
 }
 
-// 独立持有的读快照票：父查询失败把 snapshot 置空时不覆写已知非空票，而是记待续票；
-// 续票失败仍保持待续票，下次操作可再次续票；遇 snapshot_stale 自动独立续票并限重试一次。
-function useSnapshotTicket(snapshot, refreshSnapshot) {
-  const ticket = React.useRef(snapshot || null);
-  const seen = React.useRef(snapshot);
-  const needsRefresh = React.useRef(!snapshot);
-  const refreshRef = React.useRef(refreshSnapshot);
-  refreshRef.current = refreshSnapshot;
-  if (seen.current !== snapshot) {
-    seen.current = snapshot;
-    if (snapshot) {
-      ticket.current = snapshot;
-      needsRefresh.current = false;
-    } else needsRefresh.current = true;
-  }
-  const markStale = React.useCallback(() => {
-    needsRefresh.current = true;
-  }, []);
-  const withFresh = React.useCallback(async (work, { isAlive, signal }) => {
-    const refreshedBeforeWork = needsRefresh.current;
-    let current = ticket.current;
-    if (refreshedBeforeWork) {
-      current = await refreshRef.current(signal);
-      if (!isAlive()) return undefined;
-      ticket.current = current;
-      needsRefresh.current = false;
-    }
-    try {
-      return await work(current);
-    } catch (error) {
-      if (error.code === 'snapshot_stale') {
-        needsRefresh.current = true;
-        if (!refreshedBeforeWork && isAlive()) {
-          current = await refreshRef.current(signal);
-          if (!isAlive()) return undefined;
-          ticket.current = current;
-          needsRefresh.current = false;
-          try {
-            return await work(current);
-          } catch (retryError) {
-            if (retryError.code === 'snapshot_stale' && isAlive()) needsRefresh.current = true;
-            throw retryError;
-          }
-        }
-      }
-      throw error;
-    }
-  }, []);
-  return React.useMemo(() => ({ markStale, withFresh }), [markStale, withFresh]);
+export function useReadSeq(value) {
+  const ref = React.useRef({ value: null, seq: 0 });
+  if (value && ref.current.value !== value) ref.current = { value, seq: ref.current.seq + 1 };
+  return value ? ref.current.seq : null;
 }
 
-export { useQuery, useSnapshotTicket, usePendingRead, hasPendingReads };
+export { useQuery, usePendingRead, hasPendingReads };

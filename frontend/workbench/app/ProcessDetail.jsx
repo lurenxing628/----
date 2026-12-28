@@ -13,7 +13,6 @@ import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -357,7 +356,6 @@ function DetailView({ partRef, onClose, initialStage, templateOperationRef }) {
         )}
         {entity && (
           <>
-            <Issues issues={result.warnings} />
             <Issues issues={entity.issues} />
             <Steps entity={entity} stage={selected} disabled onStage={setStage} panelId={panelId} sharedPanel />
             <Browse
@@ -423,10 +421,29 @@ function DetailSession({
   }, []);
   const loadPart = (signal) => readPart(partRef, target, browsing, signal);
   const detail = useQuery(loadPart, [partRef], { enabled: !initialDetail });
-  // 这道零件的权威详情读取：路线、归属、外协段的预检消费它的读快照票，工时直写消费它的写票；
-  // 各阶段刷新、提交后回读与文件导入后回读都向它发布，读取失败（404 以外）记在它身上，404 让主体退役。
-  const basis = useWriteBasis(command.ledger, initialDetail || detail.result);
-  const result = basis.current,
+  // 这道零件的权威详情读取：带单调递增 readSeq 与 loadFailed；各阶段刷新、提交后回读与文件导入后回读都同步回这里。
+  const [detailState, setDetailState] = React.useState(() => ({
+    result: initialDetail,
+    readSeq: initialDetail ? 1 : 0,
+    loadFailed: false,
+  }));
+  React.useEffect(() => {
+    if (!detail.result) return;
+    setDetailState((prev) =>
+      prev.result === detail.result ? prev : { result: detail.result, readSeq: prev.readSeq + 1, loadFailed: false },
+    );
+  }, [detail.result]);
+  const publishPart = React.useCallback((fresh) => {
+    setDetailState((prev) => ({ result: fresh, readSeq: prev.readSeq + 1, loadFailed: false }));
+  }, []);
+  const markPartLoadFailed = React.useCallback(() => {
+    setDetailState((prev) => (prev.loadFailed ? prev : { ...prev, loadFailed: true }));
+  }, []);
+  const partSnapshot = React.useMemo(
+    () => ({ current: detailState.result, readSeq: detailState.readSeq, loadFailed: detailState.loadFailed }),
+    [detailState.result, detailState.readSeq, detailState.loadFailed],
+  );
+  const result = partSnapshot.current,
     entity = result && result.data;
   // 由 ProcessDetail 唯一持有该零件详情刷新的 AbortController 与递增序号 partReadSeq：
   // 任何阶段刷新、提交后回读与文件导入后回读共用这一调度原语，开始新读取即取消旧的在途读取；被取代的读取以 AbortError 结束，不交出结果。
@@ -477,7 +494,7 @@ function DetailSession({
               fresh,
               commit() {
                 if (!isCurrent()) return false;
-                basis.publish(fresh);
+                publishPart(fresh);
                 return true;
               },
             };
@@ -485,7 +502,7 @@ function DetailSession({
           (error) => {
             if (!isCurrent()) return null;
             if (isEntityNotFound(error)) subject.retire();
-            else basis.fail();
+            else markPartLoadFailed();
             throw error;
           },
         )
@@ -495,7 +512,7 @@ function DetailSession({
           if (partReadSeq.current === seq) setReloadingPart(false);
         });
     },
-    [partRef, target, basis.publish, basis.fail, subject.retire],
+    [partRef, target, publishPart, markPartLoadFailed, subject.retire],
   );
   React.useLayoutEffect(() => {
     if (isEntityNotFound(detail.error)) subject.retire();
@@ -519,7 +536,7 @@ function DetailSession({
       return readSaved();
     },
     onSettled: (fresh) => {
-      basis.publish(fresh);
+      publishPart(fresh);
       setStage(fresh.data.workflow.stage);
       if (expectedStage === 'route') {
         setEntry(false);
@@ -537,7 +554,7 @@ function DetailSession({
   const fileSettlement = useWriteSettlement(fileReceipt ? fileReceipt.receipt_ref : null, {
     read: readSaved,
     onSettled: (fresh) => {
-      basis.publish(fresh);
+      publishPart(fresh);
       setStage(fresh.data.workflow.stage);
       resetDrafts();
       onCommitted(fileReceipt);
@@ -549,12 +566,10 @@ function DetailSession({
   });
   const reading = reread.loading || saveSettlement.loading || fileSettlement.loading;
   const draftDirty = Object.values(dirty).some(Boolean);
-  const hasDraft = subject.guardDirty(draftDirty, { busy: command.busy, unconfirmed: command.unconfirmed });
-  const guardOwner = WorkbenchGuards.useDirtyGuard({
+  const hasDraft = subject.guardDirty(draftDirty, { busy: command.busy });
+  WorkbenchGuards.useDirtyGuard({
     dirty: hasDraft,
-    message: command.unconfirmed
-      ? '上次工艺提交结果尚未确认，离开前请先核对。'
-      : '零件工艺的路线、归属或工时输入尚未保存。',
+    message: '零件工艺的路线、归属或工时输入尚未保存。',
   });
   const locked = command.busy || command.refreshing || reading || overlay || !!fileAction;
   const editingBlocked = locked || subject.retired || command.phase === 'done';
@@ -578,7 +593,7 @@ function DetailSession({
     return () => cancelAnimationFrame(frame);
   }, [fileAction, discard, locked, entry]);
   function fileRequest() {
-    return { target_ref: partRef, refs: [partRef], scope: {}, snapshot_ref: result.meta.snapshot_ref, page_size: 20 };
+    return { target_ref: partRef, refs: [partRef], scope: {} };
   }
   function resetDrafts() {
     setSaved((old) => ({ source: old.source + 1, hours: old.hours + 1 }));
@@ -593,8 +608,7 @@ function DetailSession({
       setDiscard({ kind, mode });
       return;
     }
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!command.reset()) return;
     resetDrafts();
     setDiscard(false);
     setReread({ loading: false, error: null });
@@ -604,10 +618,6 @@ function DetailSession({
   }
   function changeStage(next) {
     if (next === selected || editingBlocked) return;
-    if (command.unconfirmed) {
-      setDiscard({ stage: next });
-      return;
-    }
     setStage(next);
   }
   function refreshDetail() {
@@ -617,13 +627,13 @@ function DetailSession({
       setNotice(null);
       try {
         const fresh = await readLatest(browsing);
-        basis.publish(fresh);
+        publishPart(fresh);
         setStage(fresh.data.workflow.stage);
         setReread({ loading: false, error: null });
       } catch (error) {
         if (error.name !== 'AbortError') {
           if (isEntityNotFound(error)) subject.retire();
-          else basis.fail();
+          else markPartLoadFailed();
         }
         setReread({ loading: false, error: error.name === 'AbortError' ? null : error });
       }
@@ -639,12 +649,12 @@ function DetailSession({
       refreshDetail();
     }
   }
-  // 保存（阶段提交或文件导入）确收后重读这道零件：读取失败记在详情写入依据上（编辑器据此锁住保存、提示再刷新），404 不在这里退役主体。
+  // 保存（阶段提交或文件导入）确收后重读这道零件：读取失败记在详情状态上（编辑器据此锁住保存、提示再刷新），404 不在这里退役主体。
   async function readSaved() {
     try {
       return await readLatest(browsing);
     } catch (error) {
-      if (error.name !== 'AbortError' && !isEntityNotFound(error)) basis.fail();
+      if (error.name !== 'AbortError' && !isEntityNotFound(error)) markPartLoadFailed();
       throw error;
     }
   }
@@ -696,7 +706,6 @@ function DetailSession({
         )}
         {entity && (
           <>
-            <Issues issues={result.warnings} />
             <Issues issues={entity.issues} />
             <Steps
               entity={entity}
@@ -743,7 +752,7 @@ function DetailSession({
                 >
                   <RouteView
                     entity={entity}
-                    disabled={editingBlocked || command.unconfirmed}
+                    disabled={editingBlocked}
                     onFileAction={openFile}
                     onEntry={() => {
                       setEntryStarted(true);
@@ -759,9 +768,8 @@ function DetailSession({
                 >
                   <ProcessSourceEditor
                     key={saved.source}
-                    basis={basis}
+                    partSnapshot={partSnapshot}
                     command={command}
-                    guardOwner={guardOwner}
                     active={!browsing && !entry && selected === 'source'}
                     disabled={editorDisabled}
                     subjectRetired={subject.retired}
@@ -780,9 +788,8 @@ function DetailSession({
                 >
                   <ProcessHoursEditor
                     key={saved.hours}
-                    basis={basis}
+                    partSnapshot={partSnapshot}
                     command={command}
-                    guardOwner={guardOwner}
                     active={!browsing && !entry && selected === 'hours'}
                     disabled={editorDisabled}
                     subjectRetired={subject.retired}
@@ -815,9 +822,8 @@ function DetailSession({
       {entryStarted && result && (
         <div hidden={!entry}>
           <ProcessRouteEntry
-            basis={basis}
+            partSnapshot={partSnapshot}
             command={command}
-            guardOwner={guardOwner}
             active={entry}
             disabled={reading}
             subjectRetired={subject.retired}
@@ -839,25 +845,18 @@ function DetailSession({
       )}
       {discard && (
         <E.DiscardDialog
-          title={discard.stage ? '放弃未确认提交并切换阶段？' : '放弃未保存的工艺草稿？'}
-          confirmLabel={discard.kind ? '放弃草稿并打开文件' : discard.stage ? '放弃并切换阶段' : '放弃草稿并关闭'}
+          title="放弃未保存的工艺草稿？"
+          confirmLabel={discard.kind ? '放弃草稿并打开文件' : '放弃草稿并关闭'}
           onCancel={() => setDiscard(false)}
           onDiscard={() => {
             if (discard.kind) openFile(discard.kind, discard.mode, true);
-            else if (discard.stage) {
-              if (command.unconfirmed) command.abandon();
-              setDiscard(false);
-              setStage(discard.stage);
-            } else {
-              if (command.unconfirmed) command.abandon();
-              else if (!saveSettlement.dismiss(deliverSaved) || !command.reset()) return;
+            else {
+              if (!saveSettlement.dismiss(deliverSaved) || !command.reset()) return;
               onClose();
             }
           }}
         >
-          {command.unconfirmed
-            ? '上次工艺提交尚未收到结果，离开将无法核对本次结果，请先点「重试并核对结果」。'
-            : '未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。'}
+          未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。
         </E.DiscardDialog>
       )}
     </div>

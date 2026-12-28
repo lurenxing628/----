@@ -1,8 +1,8 @@
 import APSWorkbenchTransport from './shared/network/transport.js';
 import C from './resource-contract.js';
-import { failure, object, token32, ref48 } from './shared/contract/kit.js';
+import { failure, object, ref48 } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 function create(kind = 'material', label = '物料') {
   const fields = {
     business_code: '物料编号',
@@ -21,8 +21,7 @@ function create(kind = 'material', label = '物料') {
     retained: 'imports/' + kind + '/preview-retained',
     errors: 'imports/' + kind + '/import-errors',
     bulk: 'entities/' + kind + '/bulk-preview',
-    export: 'exports/' + kind + '/preview',
-    download: 'exports/' + kind,
+    export: 'exports/' + kind,
     template: 'templates/' + kind,
   };
   function selection(request) {
@@ -56,20 +55,16 @@ function create(kind = 'material', label = '物料') {
       if (Object.keys(input.column_filters).length) scope.column_filters = input.column_filters;
     }
     if (kind === 'op_type') scope.category = category(request);
-    const snapshot = request.snapshot_ref;
-    const size = input.size;
-    if (!token32(snapshot) || !Number.isSafeInteger(size) || size < 1 || size > 200)
-      throw failure('列表状态已失效，请关闭弹窗后返回列表刷新。');
-    return { scope, snapshot_ref: snapshot, page_size: size };
+    return { scope };
   }
-  function requestBody(mode, request, selected) {
+  function requestBody(mode, request, selected, format) {
     const body = listContext(request);
     if (mode === 'bulk') {
       const refs = selection(request);
       if (!refs.length) throw failure('未选中' + label + '，请选择后重试。');
       return { ...body, action: 'delete', refs };
     }
-    return { ...body, selection: selected, ...(selected === 'selected' ? { refs: selection(request) } : {}) };
+    return { ...body, format, selection: selected, ...(selected === 'selected' ? { refs: selection(request) } : {}) };
   }
   async function validateFile(file, format) {
     if (!file.size) throw failure('文件为空，请重新选择。');

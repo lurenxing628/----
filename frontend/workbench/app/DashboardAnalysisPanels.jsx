@@ -317,15 +317,15 @@ function Section({
   planRef,
   resourceRef,
   locateBatchRef,
-  snapshotRef,
+  readAnchor,
   enabled = true,
   disabled,
   label,
   ownedIssues,
   render,
 }) {
-  // 同一计划、同一时间轴快照内本页设备工序批次与已答复没有设备安排（整批待料、纯外协）的批次统一缓存；
-  // 换计划、外层快照或时间轴快照自动失效，刷新、改页大小或出错清空重来。
+  // 同一计划、同一外层读取内本页设备工序批次与已答复没有设备安排（整批待料、纯外协）的批次统一缓存；
+  // 换计划或外层刷新自动失效，刷新、改页大小或出错清空重来。
   const timelineCache = React.useRef(null);
   const base = React.useMemo(
     () => ({
@@ -337,35 +337,34 @@ function Section({
     }),
     [section, planRef, resourceRef, locateBatchRef],
   );
-  const [paging, setPaging] = React.useState(() => ({ base, snapshotRef, query: base }));
+  const [paging, setPaging] = React.useState(() => ({ base, readAnchor, query: base }));
   const query = React.useMemo(() => {
-    if (paging.base === base && paging.snapshotRef === snapshotRef) return paging.query;
+    if (paging.base === base && paging.readAnchor === readAnchor) return paging.query;
     const cached = timelineCache.current;
-    // An in-page task selection keeps this read identity and its mounted timeline focus.
+    // An in-page task selection keeps this read and its mounted timeline focus.
     if (
       section === 'timeline' &&
       cached &&
       cached.planRef === planRef &&
-      cached.snapshotRef === snapshotRef &&
+      cached.readAnchor === readAnchor &&
       cached.query.size === paging.query.size
     ) {
       if (cached.batches.has(locateBatchRef) || cached.unlocated.has(locateBatchRef)) return cached.query;
-      // 未命中缓存的新定位请求续用当前时间轴快照与页码，使服务端跨秒保票且在未定位时停留在当前页。
+      // 未命中缓存的新定位请求沿用当前页码，未定位时停留在当前页。
       if (locateBatchRef)
         return {
           ...base,
           page: cached.result.data.pagination.number,
           size: paging.query.size,
-          snapshot_ref: cached.timelineSnapshotRef,
         };
     }
     return { ...base, size: paging.query.size };
-  }, [base, paging, snapshotRef]);
+  }, [base, paging, readAnchor]);
   const cached = timelineCache.current;
   const reusedResult = cached && cached.query === query ? cached.result : null;
   const read = useQuery(
     (signal) => (reusedResult ? Promise.resolve(reusedResult) : readAnalysis(planRef, signal, query)),
-    [planRef, query, snapshotRef],
+    [planRef, query, readAnchor],
     { enabled, keep: section + ':' + planRef },
   );
   const result = read.result || reusedResult,
@@ -383,29 +382,21 @@ function Section({
     if (!read.result) return;
     const prev = timelineCache.current;
     if (prev && prev.result === read.result) return;
-    const timelineSnapshotRef = read.result.meta.snapshot_ref,
-      pageData = read.result.data;
-    const unlocated =
-      prev &&
-      prev.planRef === planRef &&
-      prev.snapshotRef === snapshotRef &&
-      prev.timelineSnapshotRef === timelineSnapshotRef
-        ? prev.unlocated
-        : new Set();
+    const pageData = read.result.data;
+    const unlocated = prev && prev.planRef === planRef && prev.readAnchor === readAnchor ? prev.unlocated : new Set();
     if (pageData.located_batch === false) unlocated.add(query.locate_batch_ref);
-    // 本页上有设备工序的批次与本快照内已答复没有设备安排的批次：同一快照下再选它们沿用本页，不重发定位。
+    // 本页上有设备工序的批次与本次读取内已答复没有设备安排的批次：同一轮外层读取下再选它们沿用本页，不重发定位。
     timelineCache.current = {
       planRef,
-      snapshotRef,
-      timelineSnapshotRef,
+      readAnchor,
       query,
       result: read.result,
       batches: new Set(pageData.tasks.filter(isMachineTask).map((task) => task.batch_ref)),
       unlocated,
     };
-  }, [read.result, read.error, query, planRef, section, snapshotRef]);
-  // 只认当前读取身份的结果：换批次的读取进行中时屏上保留的旧页不代表新选择；
-  // 同一时间轴快照内已答复过没有设备安排的批次，再选它（或手动翻页后）沿用本页，照常提示。
+  }, [read.result, read.error, query, planRef, section, readAnchor]);
+  // 只认当前读取的结果：换批次的读取进行中时屏上保留的旧页不代表新选择；
+  // 同一轮外层读取内已答复过没有设备安排的批次，再选它（或手动翻页后）沿用本页，照常提示。
   const unlocated =
     section === 'timeline' &&
     !!locateBatchRef &&
@@ -413,21 +404,21 @@ function Section({
     ((data.located_batch === false && query.locate_batch_ref === locateBatchRef) ||
       (!!cached &&
         cached.planRef === planRef &&
-        cached.snapshotRef === snapshotRef &&
-        cached.timelineSnapshotRef === result.meta.snapshot_ref &&
+        cached.readAnchor === readAnchor &&
+        cached.result === result &&
         cached.unlocated.has(locateBatchRef)));
   function reload() {
     timelineCache.current = null;
-    setPaging({ base, snapshotRef, query: { ...base, size: query.size } });
+    setPaging({ base, readAnchor, query: { ...base, size: query.size } });
   }
   function page(number) {
-    const next = { ...query, page: number, snapshot_ref: result.meta.snapshot_ref };
+    const next = { ...query, page: number };
     delete next.locate_batch_ref;
-    setPaging({ base, snapshotRef, query: next });
+    setPaging({ base, readAnchor, query: next });
   }
   function size(value) {
     timelineCache.current = null;
-    setPaging({ base, snapshotRef, query: { ...base, size: value } });
+    setPaging({ base, readAnchor, query: { ...base, size: value } });
   }
   if (!enabled) return null;
   const shown = new Set(ownedIssues.map(issueKey)),
@@ -455,7 +446,7 @@ function Section({
       {loading && <p role="status">正在读取{label}。</p>}
       {displayData && (
         <>
-          {render(displayData, ownedIssues.concat(sectionIssues), shownResult.meta.snapshot_ref, unlocated, locked)}
+          {render(displayData, ownedIssues.concat(sectionIssues), shownResult, unlocated, locked)}
           <DashboardPanels.Pager
             page={displayData.pagination}
             busy={locked}
@@ -469,15 +460,15 @@ function Section({
   );
 }
 
-// snapshotRef 是外层压力分区屏上这份数据的读取身份：刷新值班台或刷新压力分区读回了新身份，已展开的逐日明细随之重读一次；身份没变不重读。
+// readAnchor 是外层压力分区屏上这份数据的读取结果引用：刷新值班台或刷新压力分区读回新结果，已展开的逐日明细随之重读一次；没变不重读。
 // disabled 是外层压力分区的动作锁：外层还没读回当前结果时逐日明细的翻页同样禁用。
-function ResourceDays({ planRef, resourceRef, snapshotRef, enabled, disabled, ownedIssues }) {
+function ResourceDays({ planRef, resourceRef, readAnchor, enabled, disabled, ownedIssues }) {
   return (
     <Section
       section="resource_days"
       planRef={planRef}
       resourceRef={resourceRef}
-      snapshotRef={snapshotRef}
+      readAnchor={readAnchor}
       enabled={enabled}
       disabled={disabled}
       label="资源逐日明细"
@@ -531,7 +522,7 @@ function ResourceDays({ planRef, resourceRef, snapshotRef, enabled, disabled, ow
   );
 }
 
-function PressureDetails({ resource, planRef, snapshotRef, shownIssues, disabled }) {
+function PressureDetails({ resource, planRef, readAnchor, shownIssues, disabled }) {
   const [open, setOpen] = React.useState(false),
     w = resource.window_metrics;
   return (
@@ -570,7 +561,7 @@ function PressureDetails({ resource, planRef, snapshotRef, shownIssues, disabled
       <ResourceDays
         planRef={planRef}
         resourceRef={resource.resource_ref}
-        snapshotRef={snapshotRef}
+        readAnchor={readAnchor}
         enabled={open}
         disabled={disabled}
         ownedIssues={shownIssues}
@@ -580,8 +571,8 @@ function PressureDetails({ resource, planRef, snapshotRef, shownIssues, disabled
 }
 
 // 资源压力明细只读本分区自己的分析读取 analysis；shownIssues 是上层已经展示过的读取说明，交给逐日明细扣除；
-// snapshotRef 是这次读取的身份，交给逐日明细跟着重读。
-function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
+// readAnchor 是这次读取的结果引用，交给逐日明细跟着重读。
+function Pressure({ analysis, shownIssues, readAnchor, disabled, navigate }) {
   const common = analysis.resource_common,
     rows = analysis.resources,
     scopeRange = analysis.time_scope
@@ -648,7 +639,7 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
                       <PressureDetails
                         resource={r}
                         planRef={analysis.plan.plan_ref}
-                        snapshotRef={snapshotRef}
+                        readAnchor={readAnchor}
                         shownIssues={shownIssues}
                         disabled={disabled}
                       />
@@ -686,7 +677,7 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
 
 // ownedIssues 是顶部汇总已展示的读取说明，各分区只补列自己新增的说明。
 // disabled 是值班台列表正在重读：各分区照常显示；选批、对比候选、跳转与翻页按各分区的动作锁（外层重读或本节还没读回）禁用。
-function Workspace({ data, snapshotRef, category, selected, disabled, onSelect, onCompare, navigate, ownedIssues }) {
+function Workspace({ data, readAnchor, category, selected, disabled, onSelect, onCompare, navigate, ownedIssues }) {
   const planRef = data.plan && data.plan.plan_ref,
     section = ['actual', 'downtime', 'material'].includes(category) ? category : 'delivery';
   const labels = {
@@ -700,11 +691,11 @@ function Workspace({ data, snapshotRef, category, selected, disabled, onSelect, 
       <Section
         section={section}
         planRef={planRef}
-        snapshotRef={snapshotRef}
+        readAnchor={readAnchor}
         disabled={disabled}
         label={labels[section]}
         ownedIssues={ownedIssues}
-        render={(analysis, _shownIssues, _snapshotRef, _unlocated, locked) =>
+        render={(analysis, _shownIssues, _sectionAnchor, _unlocated, locked) =>
           section === 'material' ? (
             <Material data={analysis} />
           ) : !analysis.plan ? (
@@ -722,12 +713,12 @@ function Workspace({ data, snapshotRef, category, selected, disabled, onSelect, 
         <Section
           section="timeline"
           planRef={planRef}
-          snapshotRef={snapshotRef}
+          readAnchor={readAnchor}
           disabled={disabled}
           locateBatchRef={selected}
           label="计划时间轴工序"
           ownedIssues={ownedIssues}
-          render={(analysis, _shownIssues, _snapshotRef, unlocated, locked) => (
+          render={(analysis, _shownIssues, _sectionAnchor, unlocated, locked) => (
             <DashboardTimeline
               data={analysis}
               selectedBatch={selected}
@@ -742,15 +733,15 @@ function Workspace({ data, snapshotRef, category, selected, disabled, onSelect, 
         <Section
           section="pressure"
           planRef={planRef}
-          snapshotRef={snapshotRef}
+          readAnchor={readAnchor}
           disabled={disabled}
           label="资源压力明细"
           ownedIssues={ownedIssues}
-          render={(analysis, shownIssues, pressureSnapshotRef, _unlocated, locked) => (
+          render={(analysis, shownIssues, pressureAnchor, _unlocated, locked) => (
             <Pressure
               analysis={analysis}
               shownIssues={shownIssues}
-              snapshotRef={pressureSnapshotRef}
+              readAnchor={pressureAnchor}
               disabled={locked}
               navigate={navigate}
             />

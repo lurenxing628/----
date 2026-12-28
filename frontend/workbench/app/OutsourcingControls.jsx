@@ -2,7 +2,6 @@ import React from './shared/runtime/react.js';
 import C from './OutsourcingContract.js';
 import {
   Button,
-  CommandAction,
   ErrorBox,
   Issues,
   Modal,
@@ -68,7 +67,6 @@ function factText(k, v, total) {
   if (v === null) return k === 'returned' ? '未回齐' : '还没有到货';
   return when(v);
 }
-const previewToken = (preview) => preview.data.write_context.write_token;
 
 function Pager({ page, busy, onPage, onSize, label }) {
   return (
@@ -87,7 +85,7 @@ function Pager({ page, busy, onPage, onSize, label }) {
   );
 }
 
-// reported 是登记详情并列给出的各成员已报合格数量（执行台账已知的完成数），只在详情里有。
+// reported 是登记详情并列给出的各成员已报工计数与已报合格数量，只在详情里有。
 function Target({ target, reported }) {
   return (
     <section className="os-target" aria-label="本次外协成员">
@@ -107,8 +105,7 @@ function Target({ target, reported }) {
         {target.operations.map((o) => (
           <span key={o.operation_ref}>
             第 {o.sequence} 序 · {o.label} · {o.business_code}
-            {o.piece !== null ? ' · 分件 ' + o.piece : ' · 整批'}
-            {reported && ' · 已报合格 ' + reported[o.operation_ref] + ' 件'}
+            {reported && C.reportedText(reported[o.operation_ref])}
           </span>
         ))}
       </div>
@@ -223,7 +220,7 @@ function TargetPicker({
       if (initialTarget && initialPendingRef.current && !refs.includes(initialTarget.operation_ref)) {
         refs.push(initialTarget.operation_ref);
       }
-      return C.read('targets', q, undefined, signal, !q.snapshot_ref ? refs : null).then((response) => ({
+      return C.read('targets', q, undefined, signal, q.page === 1 ? refs : null).then((response) => ({
         query: q,
         response,
       }));
@@ -250,16 +247,13 @@ function TargetPicker({
   const firstSelected = selected[0] || null;
   function change(patch, paging = false) {
     const next = { ...q, ...patch, page: paging ? patch.page : 1 };
-    delete next.snapshot_ref;
     if (next.batch_ref === undefined) delete next.batch_ref;
     if (next.query === '') delete next.query;
-    if (paging) next.snapshot_ref = result.meta.snapshot_ref;
     setQuery(next);
   }
   const search = useSearchDraft(q.query, (query) => change({ query }));
   function reset() {
     const next = { ...q, page: 1 };
-    delete next.snapshot_ref;
     setQuery(next);
   }
   return (
@@ -302,7 +296,7 @@ function TargetPicker({
           type="search"
           aria-label="查找外协工序"
           maxLength={200}
-          placeholder="批次号、图号、工序、分件或外协供应商"
+          placeholder="批次号、图号、工序或外协供应商"
           disabled={disabled}
           {...search.inputProps}
         />
@@ -360,7 +354,6 @@ function TargetPicker({
                           第 {r.sequence} 序 · {r.label}
                         </b>
                         <div>{r.business_code}</div>
-                        <div className="os-muted">{r.piece === null ? '整批工序' : '分件 ' + r.piece}</div>
                       </td>
                       <td>
                         {r.batch.business_code + ' · ' + (r.batch.label || '名称未填写')}
@@ -426,7 +419,7 @@ function TargetPicker({
             const problem = selectedRowIssue(r, firstSelected, mode);
             return (
               <span key={r.operation_ref}>
-                第 {r.sequence} 序 · {r.label} · {r.piece === null ? '整批' : '分件 ' + r.piece} · {r.business_code}
+                第 {r.sequence} 序 · {r.label} · {r.business_code}
                 {problem ? '（' + problem + '）' : ''}
                 <Button
                   className="mini"
@@ -703,12 +696,11 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
     errorRef = React.useRef(null),
     initialDraft = React.useRef(draft),
     guardId = 'outsourcing-' + React.useId();
-  // 预检绑定本窗的填写与所选成员：改填写、返回修改即撤下。能否确认只由预检会话回答：确认被拒按票撤下，保留草稿和勾选供重新预检。
+  // 预检绑定本窗的填写与所选成员：改填写、返回修改即撤下。能否确认只由预检会话回答：确认被拒按预检编号撤下，保留草稿和勾选供重新预检。
   const previewSession = usePublishedPreview({
     intent: command,
-    guardOwner: guardId,
     getSubject: () => item,
-    tokenOf: previewToken,
+    previewRefOf: (value) => value.data.preview_ref,
   });
   const preview = previewSession.value,
     error = previewSession.error,
@@ -800,16 +792,14 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
   }, [clearPreviewError]);
   const saved = command.phase === 'done' ? { receipt: command.result } : null;
   const locked = reading || command.busy,
-    editLocked = locked || !!command.unconfirmed,
+    editLocked = locked,
     closeLocked = locked || settlement.loading;
   const selectionDirty = !sameRefSet(Array.from(selectedRows.keys()), initialSelectedRefs);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    // 只守在途、未决的提交与用户改过的成员和填写；预检读取与预检结果本身不算未保存内容。
-    dirty:
-      !saved &&
-      (command.busy || !!command.unconfirmed || selectionDirty || !sameOutsourcingDraft(draft, initialDraft.current)),
-    message: command.unconfirmed ? '上次外协登记结果尚未确认，离开前请先核对。' : '外协登记有尚未保存的填写内容。',
+    // 只守在途提交与用户改过的成员和填写；预检读取与预检结果本身不算未保存内容。
+    dirty: !saved && (command.busy || selectionDirty || !sameOutsourcingDraft(draft, initialDraft.current)),
+    message: '外协登记有尚未保存的填写内容。',
   });
   async function close(detail) {
     if (closeLocked) return;
@@ -818,20 +808,14 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
     )
       return;
-    if (command.unconfirmed) command.abandon();
     onClose();
   }
   async function openExisting(ref) {
     if (locked || !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-    if (command.unconfirmed) command.abandon();
     onOpen(ref);
   }
   async function backToEdit() {
     if (locked) return;
-    if (command.unconfirmed) {
-      if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-      command.abandon();
-    }
     previewSession.clear();
   }
   useFormErrorReveal({ error: [error, command.error], scopeRef: formRef, feedbackRef: errorRef });
@@ -851,15 +835,10 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
     });
   }
   function confirmSave() {
-    if (command.unconfirmed) return;
     const d = preview.data;
-    return command.submit(
-      'outsourcing',
-      d.outsourcing_ref ? 'update' : 'create',
-      d.outsourcing_ref || null,
-      d.write_context,
-      d.input,
-    );
+    return command.submit('outsourcing', d.outsourcing_ref ? 'update' : 'create', d.outsourcing_ref || null, {
+      preview_ref: d.preview_ref,
+    });
   }
   const footer = saved ? (
     <Button disabled={closeLocked} onClick={close}>
@@ -875,30 +854,28 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
           返回修改
         </Button>
       )}
-      <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={command.replay}>
-        {preview ? (
-          <Button className="btn primary" icon="check" busy={command.busy} disabled={reading} onClick={confirmSave}>
-            确认保存外协登记
-          </Button>
-        ) : (
-          <Button
-            className="btn primary"
-            icon="list-checks"
-            busy={reading}
-            disabled={command.busy || pickerUnavailable}
-            reason={
-              pickerUnavailable
-                ? pickerState.loading
-                  ? '正在刷新可登记工序，请稍候再预检。'
-                  : '可登记工序列表读取失败，请先刷新列表后再预检。'
-                : ''
-            }
-            onClick={review}
-          >
-            预检核对
-          </Button>
-        )}
-      </CommandAction>
+      {preview ? (
+        <Button className="btn primary" icon="check" busy={command.busy} disabled={reading} onClick={confirmSave}>
+          确认保存外协登记
+        </Button>
+      ) : (
+        <Button
+          className="btn primary"
+          icon="list-checks"
+          busy={reading}
+          disabled={command.busy || pickerUnavailable}
+          reason={
+            pickerUnavailable
+              ? pickerState.loading
+                ? '正在刷新可登记工序，请稍候再预检。'
+                : '可登记工序列表读取失败，请先刷新列表后再预检。'
+              : ''
+          }
+          onClick={review}
+        >
+          预检核对
+        </Button>
+      )}
     </>
   );
   return (

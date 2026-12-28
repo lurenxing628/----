@@ -1,8 +1,8 @@
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { ref48, isDate, parseDecimalText, sameFieldValue } from './shared/contract/kit.js';
+import { ref48, isDate, parseDecimalText, sameFieldValue, sameNumText, sameTrimText } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
 const fields = ['quantity', 'due_date', 'priority', 'ready_status', 'ready_date', 'remark'];
 const fieldNames = {
   quantity: '数量',
@@ -82,6 +82,105 @@ function opTypeLabel(op) {
 function amount(value) {
   return WorkbenchFormat.number(value, { exact: true });
 }
+function approxLabel(frac) {
+  return frac.length <= 15 ? frac : '精确约值';
+}
+function approxAmount(val, frac) {
+  if (frac !== null && frac !== undefined) {
+    return val === 0 ? '<0.000001' : `≈ ${amount(val)}`;
+  }
+  return amount(val);
+}
+function approxTitle(frac) {
+  return frac !== null && frac !== undefined
+    ? `拆批精确份额：${approxLabel(frac)}（未手工改写时系统按精确份额计算齐套与撤拆）`
+    : undefined;
+}
+function sameExactCell(valA, fracA, valB, fracB) {
+  const exactA = fracA !== null && fracA !== undefined;
+  const exactB = fracB !== null && fracB !== undefined;
+  if (exactA !== exactB) return false;
+  if (exactA) return fracA === fracB;
+  return sameNumText(valA, valB);
+}
+function sameArrival(a, b) {
+  return (
+    sameTrimText(a.arrival_date, b.arrival_date) &&
+    sameExactCell(a.quantity, a.quantity_fraction, b.quantity, b.quantity_fraction)
+  );
+}
+function sameArrivals(listA, listB) {
+  if (listA.length !== listB.length) return false;
+  const byKeyB = new Map(listB.map((x) => [x.arrival_key, x]));
+  return listA.every((item) => {
+    const peer = byKeyB.get(item.arrival_key);
+    return peer !== undefined && sameArrival(item, peer);
+  });
+}
+function mergeTextScalar(localVal, prevVal, freshVal, conflicts, label) {
+  const localChanged = !sameTrimText(localVal, prevVal);
+  const freshChanged = !sameTrimText(freshVal, prevVal);
+  if (localChanged && !freshChanged) return localVal;
+  if (localChanged && freshChanged && !sameTrimText(localVal, freshVal)) conflicts.push(label);
+  return freshVal;
+}
+function mergeExactScalar(localVal, localFrac, prevVal, prevFrac, freshVal, freshFrac, conflicts, label) {
+  const localChanged = !sameExactCell(localVal, localFrac, prevVal, prevFrac);
+  const freshChanged = !sameExactCell(freshVal, freshFrac, prevVal, prevFrac);
+  if (localChanged && !freshChanged) return { value: localVal, fraction: localFrac };
+  if (localChanged && freshChanged && !sameExactCell(localVal, localFrac, freshVal, freshFrac)) conflicts.push(label);
+  return { value: freshVal, fraction: freshFrac };
+}
+function mergeArrivalsByKey(localArrivals, prevArrivals, freshArrivals, name, conflicts) {
+  const prevByKey = new Map(prevArrivals.map((x) => [x.arrival_key, x]));
+  const localByKey = new Map(localArrivals.filter((x) => x.arrival_key !== null).map((x) => [x.arrival_key, x]));
+  const freshByKey = new Map(freshArrivals.map((x) => [x.arrival_key, x]));
+  const merged = [];
+  for (const fresh of freshArrivals) {
+    const key = fresh.arrival_key;
+    const prev = prevByKey.get(key);
+    const local = localByKey.get(key);
+    if (!prev) {
+      merged.push(fresh);
+      continue;
+    }
+    if (!local) {
+      if (!sameArrival(fresh, prev)) {
+        merged.push(fresh);
+        conflicts.push(`${name} 分批到料（${fresh.arrival_date}）在最新资料中已有改动，已取消移除`);
+      }
+      continue;
+    }
+    const arrival_date = mergeTextScalar(
+      local.arrival_date,
+      prev.arrival_date,
+      fresh.arrival_date,
+      conflicts,
+      `${name} 分批到料日期（${prev.arrival_date}）`,
+    );
+    const qty = mergeExactScalar(
+      local.quantity,
+      local.quantity_fraction,
+      prev.quantity,
+      prev.quantity_fraction,
+      fresh.quantity,
+      fresh.quantity_fraction,
+      conflicts,
+      `${name} 分批到料数量（${prev.arrival_date}）`,
+    );
+    merged.push({ ...fresh, arrival_date, quantity: qty.value, quantity_fraction: qty.fraction });
+  }
+  for (const [key, local] of localByKey.entries()) {
+    const prev = prevByKey.get(key);
+    if (!freshByKey.has(key) && prev && !sameArrival(local, prev)) {
+      conflicts.push(`${name} 分批到料（${prev.arrival_date}）已被删除`);
+    }
+  }
+  for (const localNew of localArrivals) {
+    if (localNew.arrival_key === null) merged.push(localNew);
+  }
+  return merged;
+}
 // 批次在当前正式计划里的状态，带上当前正式版的版本号；还没有正式计划时版本号为空。批次详情与撤出窗共用。
 function membership(value) {
   const state = WorkbenchTerms.plan_memberships[value.state];
@@ -148,6 +247,15 @@ const APSBatchContract = {
   readyLabel,
   opTypeLabel,
   amount,
+  approxLabel,
+  approxAmount,
+  approxTitle,
+  sameExactCell,
+  sameArrival,
+  sameArrivals,
+  mergeTextScalar,
+  mergeExactScalar,
+  mergeArrivalsByKey,
   membership,
   label,
   draft,
@@ -171,6 +279,15 @@ export {
   readyLabel,
   opTypeLabel,
   amount,
+  approxLabel,
+  approxAmount,
+  approxTitle,
+  sameExactCell,
+  sameArrival,
+  sameArrivals,
+  mergeTextScalar,
+  mergeExactScalar,
+  mergeArrivalsByKey,
   membership,
   label,
   draft,

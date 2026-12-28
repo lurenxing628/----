@@ -79,7 +79,7 @@ const resourceText = (assignment) =>
   ]
     .filter(Boolean)
     .join('；');
-function SyncPreview({ preview, draft, active, stale, expired, loading, disabled, onSelect }) {
+function SyncPreview({ preview, draft, active, stale, loading, disabled, onSelect }) {
   const choose = (row, choice) => onSelect({ ...draft, choices: { ...draft.choices, [row.operation_ref]: choice } });
   const target = (row, value) =>
     onSelect({ ...draft, materials: { ...draft.materials, [row.row_key]: value === START ? null : value } });
@@ -214,7 +214,6 @@ function SyncPreview({ preview, draft, active, stale, expired, loading, disabled
           {loading ? '正在按当前选择重新预检…' : '尚未按当前选择完成预检，请点「重新预检」重新核对。'}
         </p>
       )}
-      {active && !stale && expired && <p role="status">当前预检已过期，请点「重新预检」重新核对。</p>}
       <p>
         内容不变和保留批次修改的工序沿用原来的工序编号、设备人员指定和用料绑定
         {active ? '；由你选择的工序请逐道选择用新工艺还是保留批次现状，每次选择都会重新预检。' : '。'}
@@ -325,7 +324,7 @@ function SyncPreview({ preview, draft, active, stale, expired, loading, disabled
         )}
       </div>
       {active && <Issues issues={preview.problems} />}
-      {active && !stale && !expired && preview.can_confirm && (
+      {active && !stale && preview.can_confirm && (
         <p>确认后按上表更新：替换和新增的工序按新工艺生成，删除的工序连同它的指定一起去掉。</p>
       )}
     </>

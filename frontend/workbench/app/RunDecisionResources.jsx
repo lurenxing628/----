@@ -9,7 +9,7 @@ import T from './WorkbenchTerms.js';
 import A from './RunDecisionAPI.js';
 import F from './WorkbenchFormat.js';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
-import { useQuery } from './shared/session/query.js';
+import { useQuery, useReadSeq } from './shared/session/query.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import RunDecisionResourceHeatmap from './RunDecisionResourceHeatmap.jsx';
@@ -27,7 +27,6 @@ const leafKeys = [
   'order',
   'page',
   'size',
-  'snapshot_ref',
   'heatmap_page',
   'heatmap_size',
   'heatmap_mode',
@@ -35,7 +34,6 @@ const leafKeys = [
   'day_resource_ref',
   'day_page',
   'day_size',
-  'day_snapshot_ref',
   'day_bucket_start',
   'day_bucket_end',
   'day_grain',
@@ -70,7 +68,6 @@ function storedQuery(query, cohort, scope) {
     refs = cohort[next.resource_kind || 'machine'];
   if (next.day_resource_ref && !refs.includes(next.day_resource_ref)) {
     delete next.day_resource_ref;
-    delete next.day_snapshot_ref;
     delete next.day_bucket_start;
     delete next.day_bucket_end;
     delete next.day_grain;
@@ -81,7 +78,6 @@ function storedQuery(query, cohort, scope) {
     delete next.day_bucket_start;
     delete next.day_bucket_end;
     delete next.day_grain;
-    delete next.day_snapshot_ref;
     delete next.heatmap_focus;
     next.day_page = 1;
   }
@@ -602,9 +598,10 @@ function DayFacts({ value, label, row, onDrill }) {
     </details>
   );
 }
-// result 是展示值；live 是当前身份的逐日结果，过渡展示期间为 null：导出、翻页和续票只认它。
-function Days({ result, live, query, definitions, onQuery, onRefresh, onClose, onDrill }) {
+// result 是展示值；live 是当前身份的逐日结果，过渡展示期间为 null：导出与翻页只认它。
+function Days({ result, live, query, definitions, onQuery, onClose, onDrill }) {
   const data = result.data,
+    liveSeq = useReadSeq(live),
     fields = ['available_hours', 'occupied_hours', 'utilization_ratio'],
     extraFields = ['summed_load_hours', 'demand_ratio', 'outside_calendar_hours', 'overlap_hours'];
   return (
@@ -616,11 +613,10 @@ function Days({ result, live, query, definitions, onQuery, onRefresh, onClose, o
         </h3>
         <div className="rc-tools">
           <Export
-            key={live ? live.meta.snapshot_ref : 'unavailable'}
+            key={liveSeq !== null ? liveSeq : 'unavailable'}
             result={live}
             initialSection="resource-days"
             filterQuery={{ ...query, ...data.filters }}
-            onRefresh={onRefresh}
           />
           <Button icon="x" aria-label="关闭资源逐日明细" onClick={onClose} />
         </div>
@@ -729,7 +725,6 @@ function SelectedWindow({
   query,
   definitions,
   onQuery,
-  onRefresh,
   onClose,
   onWhole,
   onDrill,
@@ -737,6 +732,7 @@ function SelectedWindow({
   onRevealed,
 }) {
   const data = result.data,
+    liveSeq = useReadSeq(live),
     whole = data.filters.bucket_start === null,
     cell = whole ? { ...data.summary, start: data.scope.range_start, end: data.scope.range_end } : data.items[0],
     value = cell.after,
@@ -772,11 +768,10 @@ function SelectedWindow({
         </div>
         <div className="rc-tools">
           <Export
-            key={live ? live.meta.snapshot_ref : 'unavailable'}
+            key={liveSeq !== null ? liveSeq : 'unavailable'}
             result={live}
             initialSection="resource-days"
             filterQuery={{ ...query, ...data.filters }}
-            onRefresh={onRefresh}
           />
           {!whole && (
             <Button icon="calendar-days" disabled={!live} onClick={onWhole}>
@@ -907,7 +902,6 @@ function SelectedWindow({
             definitions={definitions}
             query={query}
             onQuery={onQuery}
-            onRefresh={onRefresh}
             onClose={onClose}
             onDrill={onDrill}
           />
@@ -1074,10 +1068,11 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     queryDeps,
     { enabled: enabled && !stale && !paused, keep: runRef + ':resources:' + q.selected_candidate_ref },
   );
-  // detail 是展示值：本面板换范围、换筛选的读取进行中继续显示上一次结果。定位甘特、导出、翻页和续票只认 liveDetail——
+  // detail 是展示值：本面板换范围、换筛选的读取进行中继续显示上一次结果。定位甘特、导出和翻页只认 liveDetail——
   // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。逐日明细的 liveDays 同理。
   const detail = read.shown,
     liveDetail = stale ? null : read.result,
+    detailSeq = useReadSeq(liveDetail),
     drill = liveDetail ? onDrill : null;
   const data = detail && detail.data;
   const activeResource =
@@ -1101,7 +1096,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
             pressure_threshold: q.pressure_threshold,
             page: source.day_page || 1,
             size: source.day_size || 20,
-            snapshot_ref: source.day_snapshot_ref,
           },
           'resource-days',
         )
@@ -1117,7 +1111,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
   const [daysPausedIdentity, setDaysPausedIdentity] = React.useState(null);
   const daysPaused = daysPausedIdentity === dayQueryIdentity;
   // 同一资源（同一资源种类）的逐日明细换时段、换粒度、翻页以及父读取刷新的读取进行中，继续显示上一次逐日结果（days.shown，标 aria-busy）；
-  // 导出、翻页、续票、查看整个范围与定位只认 liveDays（当前读取的结果），过渡展示或读取进行中时是 null。
+  // 导出、翻页、查看整个范围与定位只认 liveDays（当前读取的结果），过渡展示或读取进行中时是 null。
   const days = useQuery((signal) => A.resourceDays(runRef, dayQ, signal), dayQueryDeps, {
     enabled: enabled && !stale && !!dayQ && !daysPaused,
     keep: JSON.stringify([runRef, dayRef, q.resource_kind]),
@@ -1126,20 +1120,17 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
   React.useEffect(() => {
     if (
       revealIntent &&
-      (stale ||
-        !enabled ||
-        revealIntent.snapshot !== result.meta.snapshot_ref ||
-        (days.error && revealIntent.dayKey === dayKey))
+      (stale || !enabled || revealIntent.parentResult !== result || (days.error && revealIntent.dayKey === dayKey))
     ) {
       setRevealIntent(null);
     }
-  }, [revealIntent, stale, enabled, result.meta.snapshot_ref, days.error, dayKey]);
+  }, [revealIntent, stale, enabled, result, days.error, dayKey]);
   const activeReveal =
     !stale &&
     enabled &&
     liveDays &&
     revealIntent &&
-    revealIntent.snapshot === result.meta.snapshot_ref &&
+    revealIntent.parentResult === result &&
     revealIntent.dayKey === dayKey
       ? revealIntent.reveal
       : null;
@@ -1148,24 +1139,20 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
   function beginReveal(next) {
     setRevealIntent({
       reveal: { token: ++revealSeq.current, opener: document.activeElement || null },
-      snapshot: result.meta.snapshot_ref,
+      parentResult: result,
       dayKey: JSON.stringify(makeDayScope(next)),
     });
   }
-  // type：filter 改筛选回第 1 页；page、heatmap 同票翻页；presentation 只改显示方式；cursor 是热力图单元格得到焦点时记下的光标；refresh 刷新回第 1 页。
+  // type：filter 改筛选回第 1 页；page、heatmap 翻页；presentation 只改显示方式；cursor 是热力图单元格得到焦点时记下的光标；refresh 刷新回第 1 页。
   // 用户改筛选、翻页和显示方式：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新不解锁，光标跟着焦点走（页面归还焦点也会触发），也不解锁。
   function change(value, type = 'filter') {
     if (type !== 'refresh' && type !== 'cursor') unlockSidebar();
     const next = { ...stored, ...value };
     if (type === 'filter' || type === 'refresh') {
       next.page = 1;
-      delete next.snapshot_ref;
     }
-    if (type === 'refresh' || value.pressure_threshold !== undefined) delete next.day_snapshot_ref;
-    if (['page', 'heatmap'].includes(type) && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     if (type === 'heatmap' && q.grain === 'hour') {
       next.page = 1;
-      delete next.snapshot_ref;
       delete next.display_start;
       delete next.display_end;
     }
@@ -1174,7 +1161,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
       delete next.display_start;
       delete next.display_end;
       delete next.day_resource_ref;
-      delete next.day_snapshot_ref;
       delete next.day_bucket_start;
       delete next.day_bucket_end;
       delete next.day_grain;
@@ -1187,31 +1173,20 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     setPausedIdentity(null);
     onQuery(next);
   }
-  // An open day detail refreshes with the overview: a snapshot or pause change starts its one read, otherwise reload it.
   function refresh() {
-    const reloadDays = !!dayRef && stored.day_snapshot_ref === undefined && !daysPaused;
+    const reloadDays = !!dayRef && !daysPaused;
     change({}, 'refresh');
     setDaysPausedIdentity(null);
     read.reload();
     if (reloadDays) days.reload();
   }
-  function refreshDays(forceResetPage = false) {
+  function refreshDays() {
     setRevealIntent(null);
     setDaysPausedIdentity(null);
-    if (
-      (forceResetPage || (days.error && days.error.code === 'snapshot_stale')) &&
-      (stored.day_snapshot_ref !== undefined || (stored.day_page || 1) !== 1)
-    ) {
-      const next = { ...stored, day_page: 1 };
-      delete next.day_snapshot_ref;
-      onQuery(next);
-    } else {
-      days.reload();
-    }
+    days.reload();
   }
   function focus(row, cell, trigger = 'cell') {
     const next = { ...stored, day_resource_ref: row.resource_ref, day_page: 1, day_grain: cell ? q.grain : 'day' };
-    delete next.day_snapshot_ref;
     if (cell) {
       next.heatmap_focus = RunDecisionResourceHeatmap.cursor(row, cell, trigger);
       next.day_bucket_start = cell.start;
@@ -1235,8 +1210,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
   function dayQuery(value, paging = false) {
     unlockSidebar();
     const next = { ...stored, day_page: paging ? value.page : 1, ...(value.size ? { day_size: value.size } : {}) };
-    delete next.day_snapshot_ref;
-    if (paging && liveDays) next.day_snapshot_ref = liveDays.meta.snapshot_ref;
     setRevealIntent(null);
     setDaysPausedIdentity(null);
     onQuery(next);
@@ -1249,7 +1222,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
       owner = host.current;
     const origin = dayOpener && dayOpener.resource_ref === dayRef ? dayOpener : stored.heatmap_focus;
     delete next.day_resource_ref;
-    delete next.day_snapshot_ref;
     delete next.day_bucket_start;
     delete next.day_bucket_end;
     delete next.day_grain;
@@ -1283,7 +1255,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     const next = { ...stored, day_page: 1, day_grain: 'day', heatmap_focus: { resource_ref: dayRef } };
     delete next.day_bucket_start;
     delete next.day_bucket_end;
-    delete next.day_snapshot_ref;
     beginReveal(next);
     unlockSidebar();
     setDaysPausedIdentity(null);
@@ -1483,11 +1454,10 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
         <div className="rc-tools rd-detail-actions">
           {data && (
             <Export
-              key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'}
+              key={detailSeq !== null ? detailSeq : 'unavailable'}
               result={liveDetail}
               initialSection="resources"
               filterQuery={{ ...q, ...data.filters }}
-              onRefresh={refresh}
             />
           )}
           <Button icon="refresh-cw" aria-label="刷新资源影响" disabled={busy} onClick={refresh} />
@@ -1518,7 +1488,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
       )}
       {data && (
         <>
-          <Reasons rows={detail.warnings} />
           <RunDecisionResourceHeatmap.Heatmap
             data={data}
             definitions={overview.metric_definitions}
@@ -1575,7 +1544,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
       )}
       {days.error && (
         <div className="rc-tools">
-          <Button icon="refresh-cw" onClick={() => refreshDays(false)}>
+          <Button icon="refresh-cw" onClick={refreshDays}>
             重试逐日读取
           </Button>
           <Button onClick={closeDays}>关闭逐日明细</Button>
@@ -1593,7 +1562,6 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
               stored.heatmap_focus && stored.heatmap_focus.resource_ref === dayRef ? stored.heatmap_focus.date : null,
           }}
           onQuery={dayQuery}
-          onRefresh={() => refreshDays(true)}
           onClose={closeDays}
           onWhole={wholeDays}
           onDrill={liveDays ? onDrill : null}

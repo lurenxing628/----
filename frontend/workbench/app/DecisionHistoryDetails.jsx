@@ -6,9 +6,15 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import { deltaText } from './RunDecisionMetrics.jsx';
 import { Pager } from './ResourceControls.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import {
+  HISTORY_FIELD_LABELS,
+  HISTORY_PAIR_STATE_LABELS,
+  HISTORY_SCORE_FIELD_LABELS,
+  HISTORY_TIME_BASIS_LABELS,
+} from './shared/generated/workbench-terms.generated.js';
 
 const savedSourceLabels = { run: '排产归档', trial: '试调归档' };
-const pairLabels = { equal: '相同', different: '有变化', unknown: '待确认' };
+const pairLabels = HISTORY_PAIR_STATE_LABELS;
 const gateLabels = {
   comparable: '条件一致，可直接对比',
   different_conditions: '生产条件有变化',
@@ -18,119 +24,15 @@ const gateLabels = {
   unavailable: '资料不全，无法对比',
 };
 const directionLabels = { better: '改善', worse: '变差', equal: '持平', neutral: '仅供参考' };
-const timeBasisLabels = {
-  accepted_at_factory_local: '排产提交时间',
-  adopted_at_factory_local: '方案采用时间',
-  committed_at_utc_to_factory_local: '保存提交时间',
-};
-const fieldLabels = Object.freeze({
-  availability: '资料是否齐全',
-  start_date: '排产起日',
-  end_date: '排产止日',
-  ready_check: '齐套检查',
-  material_strategy: '物料齐套规则',
-  hold_window: '不重排时段',
-  missing_resource_policy: '缺设备人员规则',
-  completed_policy: '执行记录规则',
-  quantity: '数量',
-  due_date: '交期',
-  priority: '优先级',
-  ready_status: '齐套状态',
-  ready_date: '齐套日期',
-  status: '状态',
-  piece_id: '分件编号',
-  seq: '工序顺序',
-  source: '安排类型',
-  op_type_id: '工种',
-  setup_hours: '准备定额',
-  unit_hours: '单件加工定额',
-  machine_id: '指定设备',
-  operator_id: '指定人员',
-  supplier_id: '外协供应商',
-  ext_days: '外协周期',
-  target_quantity: '目标数量',
-  remaining_quantity: '剩余数量',
-  objective: '优化目标',
-  search_depth_tier: '搜索深度',
-  batch_member: '参排批次',
-  operation_member: '应排工序',
-  frozen_member: '冻结不重排工序',
-  part_no: '所属零件',
-  sort_strategy: '排产规则',
-  priority_weight: '优先级权重',
-  due_weight: '交期权重',
-  ready_weight: '齐套权重',
-  dispatch_mode: '工序派工方式',
-  dispatch_rule: '工序派工规则',
-  auto_assign_enabled: '未指定设备或人员时，系统自动分配',
-  algo_mode: '算法模式',
-  graph_analysis_mode: '工序关联优化',
-  objective_name: '目标名称',
-  primary_objective: '主目标',
-  target_objectives: '同时探索方向',
-  material_ref: '物料',
-  available_qty: '可用量',
-  required_qty: '需求量',
-  use_operation_ref: '用料工序',
-  reviewed_quantity: '已核对批次数量',
-  quantity_review_required: '待重新核对用料',
-  end_sequence: '外协段末序',
-  group_ref: '外协组',
-  merge_mode: '外协周期计算方式',
-  sequence: '外协工序序号',
-  start_sequence: '外协段首序',
-  total_days: '整段周期（天）',
-  supplier_facts: '供应商资料',
-  default_days: '默认外协周期（天）',
-  internal_work_type_eligible: '工种可用于自制',
-  resource_ref: '设备或人员',
-  work_type_ref: '设备支持工种',
-  work_type_eligible: '人员具备该工种资格',
-  max_concurrent_machines: '同时看机上限',
-  authorization: '人员设备授权',
-  is_primary: '主操设备',
-  skill_rank: '技能等级',
-  effective_hours: '当日有效工时',
-  allow_normal: '允许普通件',
-  allow_urgent: '允许急件',
-  efficiency: '时段效率',
-  end: '时段结束',
-  start: '时段开始',
-  pinned: '批次钉死',
-  execution_state: '执行状态',
-  first_actual_start: '首次实际开工时间',
-  confirmed_finish: '已确认完工时间',
-  known_completed_quantity: '已知累计完工数量',
-  quantity_complete: '报工数量已达目标',
-  records_complete: '报工必填项已齐全',
-  target_basis: '目标数量依据',
-  finish_estimate: '预计完工时间',
-  open_pause_ref: '未恢复的暂停编号',
-  open_pause_at: '暂停时间',
-  actual_start: '实际开始时间',
-  actual_end: '实际结束时间',
-  actual_machine_ref: '实际设备',
-  actual_operator_ref: '实际人员',
-  completed_quantity: '本次报工完工数量',
-  effective_processing_hours: '本次有效加工工时',
-  reserved_wall_hours: '原正式计划占用时长（小时）',
-  end_time: '正式安排结束',
-  start_time: '正式安排开始',
-});
-const scoreFieldLabels = Object.freeze({
-  failed_ops: '未安排工序',
-  overdue_count: '超期批次',
-  total_tardiness_hours: '总拖期',
-  weighted_tardiness_hours: '加权拖期',
-  makespan_hours: '排产总时长',
-  changeover_count: '工种切换',
-});
+const timeBasisLabels = HISTORY_TIME_BASIS_LABELS;
+const fieldLabels = HISTORY_FIELD_LABELS;
+const scoreFieldLabels = HISTORY_SCORE_FIELD_LABELS;
 const number = (value, unit, precision = 0) => A.numberText(value, unit, precision);
 const localTime = (value) => (value === null ? '未记录' : F.dateTime(value, { seconds: true }));
 function Reason({ value }) {
   return value ? <p className="dh-note">{value.message}</p> : null;
 }
-// 文本取值按字段查词表（WorkbenchTerms.condition_value）：受控枚举显示中文，图号、分件编号等自由文本照原值。
+// 文本取值按字段查词表（WorkbenchTerms.condition_value）：受控枚举显示中文，图号等自由文本照原值。
 function SavedSide({ value, row }) {
   const hasDisplay = value.display_value !== null && value.display_value !== undefined;
   const saved = hasDisplay ? value.display_value : value.value,
@@ -512,7 +414,6 @@ function Sources({ data, result }) {
             历次排产 {data.totals.run} 次 · 已采用方案 {data.totals.official} 次
           </div>
           <div>刷新时间：{F.dateTime(result.meta.as_of, { seconds: true })}</div>
-          <WorkbenchReference value={result.meta.snapshot_ref} label="数据版本" />
           {entry && <WorkbenchReference value={entry.entry_ref} label="当前记录编号" />}
           {reference && <WorkbenchReference value={reference.entry_ref} label="对比基准编号" />}
           {entry && (

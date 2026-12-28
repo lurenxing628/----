@@ -151,8 +151,7 @@ function HeldRows({ rows, label }) {
           const heldRange = WorkbenchFormat.rangeParts(row.held.start, row.held.end);
           return (
             <li key={row.operation_code} data-held-basis={row.held.basis}>
-              {row.batch_id} · {row.sequence} {row.label}
-              {row.piece_id ? ' · ' + row.piece_id : ''} · 原安排 <span title={heldRange.title}>{heldRange.text}</span>
+              {row.batch_id} · {row.sequence} {row.label} · 原安排 <span title={heldRange.title}>{heldRange.text}</span>
             </li>
           );
         })}
@@ -187,7 +186,7 @@ function HoldSummary({ data }) {
         {source}
         {pinnedText} · 查看明细
       </summary>
-      {holdRows.length > 0 && <HeldRows rows={holdRows} label="不重排时段内保持原安排" />}
+      {holdRows.length > 0 && <HeldRows rows={holdRows} label="因不重排时段保留（含前道）" />}
       {pinnedRows.length > 0 && <HeldRows rows={pinnedRows} label="批次钉死保持原安排" />}
     </details>
   );
@@ -314,8 +313,7 @@ function Reasons({ rows, data, onOpenField, onOpenMaintenance, className = 'pf-a
     const task =
       (item.operation_code && detailIndex.tasksByCode.get(item.operation_code)) ||
       (item.operation_ref && detailIndex.tasksByRef.get(item.operation_ref));
-    if (task)
-      return task.batch_id + ' · ' + task.sequence + ' ' + task.label + (task.piece_id ? ' · ' + task.piece_id : '');
+    if (task) return `${task.batch_id} · ${task.sequence} ${task.label}`;
     if (item.batch_id && item.operation_code) return item.batch_id + ' · ' + item.operation_code;
     return item.batch_id || detailIndex.batches.get(item.batch_ref) || item.operation_code || '';
   }

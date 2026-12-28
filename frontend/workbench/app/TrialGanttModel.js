@@ -9,8 +9,8 @@ const PAGE_SIZE = 30;
 const compareText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const trialSideKey = (taskRef, side) => taskRef + ':' + side;
 const sideData = (task, side) => (side === 'original' ? task.original : task);
-const isZeroActualAnchor = (task) =>
-  !PointContract.isPoint(task) &&
+const isZeroActualAnchor = (task, isPoint = PointContract.isPoint(task)) =>
+  !isPoint &&
   Boolean(task.execution_anchor && task.execution_anchor.basis === 'completed_actuals') &&
   task.start === task.end;
 
@@ -64,7 +64,7 @@ function sideBars(task, side) {
   const isOriginal = side === 'original';
   const raw = sideData(task, side);
   const isPoint = PointContract.isPoint(raw);
-  const isZeroActual = !isOriginal && isZeroActualAnchor(task);
+  const isZeroActual = !isOriginal && isZeroActualAnchor(task, isPoint);
   const bars = [];
   if (isPoint || isZeroActual || !raw.occupancy.length) {
     bars.push({
@@ -178,9 +178,10 @@ function trialGroupLabel(mode, group, sampleTask, name) {
   return name(group);
 }
 
-// 「原显示范围」只表达来源实际生效的结构筛选：成对起止（半开窗）、批次（显式 [] 表示零匹配）、资源，各自判断再取交集，不要求命中同一段。
+// 「原显示范围」只表达来源实际生效的结构筛选：成对起止（半开窗）、批次（显式 [] 表示零匹配）、资源。
 // 只有 query（只用来初始化搜索框）或只有 resource_type（只是分组偏好）时没有结构筛选，返回 null：不筛行、不显示开关、不揭示。
-// 时间窗按整道工序的选定安排（点、零时长实绩锚各按发生时刻）或任一有效占用段判断；设备、人员只看实际占用段（occupancy）用的资源，
+// 同时限定时间窗与设备/人员资源时，按同一占用段同时命中时间窗与该资源判断，与源端 SegmentLaneModel.entryShown 一致；
+// 单独时间窗按整道工序的选定安排（点、零时长实绩锚各按发生时刻）或任一有效占用段判断；单独设备/人员只看实际占用段（occupancy），
 // 与候选页按正时长实占筛资源同一口径：不占设备人员的零工时点不算命中，报工更正后的资源按更正后的段判断。
 function scopeFilter(scope) {
   const low = scope.range_start;
@@ -190,6 +191,7 @@ function scopeFilter(scope) {
   const batches = scope.batch_refs === undefined ? null : new Set(scope.batch_refs);
   if (!windowed && !batches && resource === undefined) return null;
   const field = scope.resource_type + '_ref';
+  const sameSegment = windowed && resource !== undefined && scope.resource_type !== 'batch';
   const inWindow = (task) =>
     (isZeroActualAnchor(task) ? task.start >= low && task.start < high : PointContract.overlaps(task, low, high)) ||
     task.occupancy.some((segment) => PointContract.overlaps(segment, low, high));
@@ -197,10 +199,15 @@ function scopeFilter(scope) {
     scope.resource_type === 'batch'
       ? task.batch_ref === resource
       : task.occupancy.some((segment) => segment[field] === resource);
-  return (task) =>
-    (!windowed || inWindow(task)) &&
-    (!batches || batches.has(task.batch_ref)) &&
-    (resource === undefined || onResource(task));
+  return (task) => {
+    if (batches && !batches.has(task.batch_ref)) return false;
+    if (sameSegment) {
+      return task.occupancy.some(
+        (segment) => PointContract.overlaps(segment, low, high) && segment[field] === resource,
+      );
+    }
+    return (!windowed || inWindow(task)) && (resource === undefined || onResource(task));
+  };
 }
 
 // 任务对象只读、刷新读回新对象，资源搜索词函数随资源表一起换新（resourceDirectory）：同一任务配同一份资源表、同一对照开关时搜索文本只拼一次。
@@ -226,7 +233,6 @@ function matchesQuery(task, needle, search, searchRef, baseline) {
         task.part_no,
         task.part_name,
         task.process_label,
-        task.piece_id,
         ...words(task),
         ...(baseline ? words(task.original) : []),
       ]

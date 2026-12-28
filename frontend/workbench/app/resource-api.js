@@ -1,11 +1,10 @@
 import T from './shared/network/transport.js';
 import { useQuery } from './shared/session/query.js';
-import { readPagedPage } from './shared/session/paged-read.js';
 import APSResourceContract from './resource-contract.js';
 import { object, ref48, failure, commandReceipt } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
-// 本文件另外保证（基础资料族）：列表页落在有效页码上（无票跨页或越过末页时先定版本再读目标页），命令结果已到终态。
+// 定型对象：transport 校验过的信封——数据在 .data，元信息在 .meta（as_of 及按需 source_stamp）。
+// 本文件另外保证（基础资料族）：列表页由后端夹断到有效页码，命令结果已到终态。
 const prefix = '/api/workbench/v1/';
 const kinds = new Set(['material', 'op_type', 'machine', 'operator', 'supplier', 'machine_group', 'shift_profile']);
 const fileKinds = new Set(['material', 'op_type', 'machine', 'operator', 'supplier']);
@@ -34,7 +33,7 @@ function resource(kind, ref) {
 function tableScope(scope) {
   if (!object(scope)) throw failure('列表范围不完整，请刷新后重试。');
   const result = { ...scope };
-  ['status', 'category', 'snapshot_ref'].forEach((key) => {
+  ['status', 'category'].forEach((key) => {
     if (result[key] === '' || result[key] === null || result[key] === undefined) delete result[key];
   });
   if (Object.prototype.hasOwnProperty.call(result, 'column_filters')) {
@@ -100,15 +99,13 @@ function create(namespace) {
         ? api.preview(resource(kind) + '/query', normalized, signal)
         : api.query(resource(kind), normalized, signal);
     },
-    // 列表页：无快照票直接请求第 2+ 页（刷新、外部写入或恢复旧页码）时经统一分页首读原语按服务端 page.pages 夹断后再读目标页。
-    async listPage(kind, scope, signal) {
-      const { response } = await readPagedPage({
-        page: scope.page,
-        snapshotRef: scope.snapshot_ref,
-        load: (targetPage, snapshotRef) =>
-          api.list(kind, { ...scope, page: targetPage, snapshot_ref: snapshotRef }, signal),
-      });
-      return response;
+    choices(kind, scope, signal) {
+      const normalized = tableScope(scope);
+      if (Array.isArray(normalized.selected_refs)) {
+        if (normalized.selected_refs.length) normalized.selected_refs = normalized.selected_refs.join(',');
+        else delete normalized.selected_refs;
+      }
+      return api.query(resource(kind) + '/choices', normalized, signal);
     },
     facets(kind, request, signal) {
       return api.preview(resource(kind) + '/facets', { ...request, scope: tableScope(request.scope) }, signal);
@@ -131,14 +128,8 @@ function create(namespace) {
     async machinePermissionChoices(ref, signal) {
       return (await api.query(resource('operator', ref) + '/machine-permissions/choices', {}, signal)).data;
     },
-    async machinePermissionsPreview(ref, body, signal) {
-      return (await api.preview(resource('operator', ref) + '/machine-permissions/preview', body, signal)).data;
-    },
     operatorPermissions(ref, signal) {
       return api.query(resource('machine', ref) + '/operator-permissions', {}, signal);
-    },
-    async operatorPermissionsPreview(ref, body, signal) {
-      return (await api.preview(resource('machine', ref) + '/operator-permissions/preview', body, signal)).data;
     },
     downtimes(ref, signal) {
       return api.query(resource('machine', ref) + '/downtimes', {}, signal);

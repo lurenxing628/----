@@ -15,15 +15,7 @@ import DashboardHandling, { receiptText } from './DashboardHandling.jsx';
 import DashboardCandidateComparisonAPI from './DashboardCandidateComparisonAPI.js';
 import { ref48 } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
-import { readPagedPage } from './shared/session/paged-read.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
-
-function durableScope(query) {
-  const result = { ...query };
-  delete result.snapshot_ref;
-  return result;
-}
 
 // entryContext 是本页准入时的页面状态：首读落定前，跳转带出的返回链接回到它。
 function Content({ start, entryContext, onNavigate }) {
@@ -55,57 +47,33 @@ function Content({ start, entryContext, onNavigate }) {
     analysisBatchRef = React.useRef(analysisBatch);
   selectedRef.current = selected;
   analysisBatchRef.current = analysisBatch;
-  const listSettled = React.useRef(null),
-    historySettled = React.useRef(null),
-    historyBound = React.useRef(null);
-  // 刷新与处置写后重读要把处置历史交接回第 1 页：由下一次读回的列表在接纳时一并改页码，与新读票同一次渲染生效，
-  // 不在请求发出前先改（那样会拿屏上的旧读票先读一次第 1 页）。
+  // 刷新与处置写后重读要把处置历史交接回第 1 页：由下一次读回的列表在接纳时一并改页码，与新结果同一次渲染生效。
   const historyHandover = React.useRef(false);
   const listKey = JSON.stringify([q, revision]);
   // 按给定查询读列表：自然刷新读当前 q；处置确收后的重读带上要切到的查询，等这次读取结果再决定关窗。
   async function readList(query, signal) {
-    if (listSettled.current && listSettled.current.key === JSON.stringify([query, revision])) {
-      const hit = listSettled.current.response;
-      listSettled.current = null;
-      return hit;
-    }
-    const { response, page: resolvedPage } = await readPagedPage({
-      page: query.page,
-      snapshotRef: query.snapshot_ref,
-      load: (targetPage, snapshotRef) => {
-        const nextQ = {
-          ...durableScope(query),
-          page: targetPage,
-          ...(snapshotRef ? { snapshot_ref: snapshotRef } : {}),
-        };
-        return C.list(nextQ, signal, selectedRef.current, undefined, analysisBatchRef.current);
-      },
-    });
-    if (!signal.aborted) {
-      if (historyHandover.current) {
-        historyHandover.current = false;
-        setHistoryPage(1);
-      }
-      if (resolvedPage !== query.page) {
-        const nextQ = { ...durableScope(query), page: resolvedPage };
-        listSettled.current = { key: JSON.stringify([nextQ, revision]), response };
-        setQuery(nextQ);
-      }
+    const response = await C.list(query, signal, selectedRef.current, analysisBatchRef.current);
+    if (!signal.aborted && historyHandover.current) {
+      historyHandover.current = false;
+      setHistoryPage(1);
     }
     return response;
   }
-  // result / data / snapshot 只属于当前这次列表读取：翻页带的读票、清选核验与发布页面状态只认它们。
+  // result / data 只属于当前这次列表读取：清选核验与发布页面状态只认它们。
   // 页面展示读 shown：同一异常类别里翻页、改筛选、刷新的读取进行中继续显示上一次的列表、汇总与分析，不塌成空白；
   // 这期间行点击、详情动作、分析钻取与翻页按 listBusy 禁用，等新一页读回再接着操作。
   const list = useQuery((signal) => readList(q, signal), [listKey], { keep: q.category });
   const result = list.result,
-    data = result && result.data,
-    snapshot = result && result.meta.snapshot_ref;
+    data = result && result.data;
   const displayResult = list.shown,
-    displayData = displayResult && displayResult.data,
-    displaySnapshot = displayResult && displayResult.meta.snapshot_ref;
+    displayData = displayResult && displayResult.data;
   const listBusy = list.loading || !result;
-  // 选中条目按屏上这份列表核验：同类别重读期间它和读票都沿用上一次读回的，详情与处置历史不断开；新列表读回后按新票重读。
+  // 后端缩页夹取后，从本次已落定结果的实际页码派生 effectiveQuery，供后续操作、弹窗与返回链共用，不改写请求意图 q、不触发二次读取。
+  const effectiveQuery = React.useMemo(
+    () => (data && data.page.number !== q.page ? { ...q, page: data.page.number } : q),
+    [q, data],
+  );
+  // 选中条目按屏上这份列表核验：同类别重读期间它沿用上一次读回的，详情与处置历史不断开；新列表读回后同步重读。
   const verifiedSelected =
     selected &&
     displayData &&
@@ -125,58 +93,55 @@ function Content({ start, entryContext, onNavigate }) {
   const officialAnalysisBatch = batchOutOfPlan ? null : analysisBatch;
   const analysisData = displayData && displayData.analysis;
   const analysisRead = { loading: list.loading, error: displayData && displayData.analysis_error };
-  // 条目详情只按筛选范围与读票读取（后端核对的范围不含列表页码）：同一范围翻页、刷新列表不让详情重读。
-  const { page: _listPage, snapshot_ref: _listSnapshot, ...detailScope } = q,
+  // 条目详情按筛选范围读取（后端核对的范围不含列表页码）：外层列表读回新结果时跟随重读。
+  const { page: _listPage, ...detailScope } = q,
     detailScopeKey = JSON.stringify(detailScope);
-  const detailQuery = React.useMemo(
-    () => ({ ...detailScope, snapshot_ref: displaySnapshot }),
-    [detailScopeKey, displaySnapshot],
-  );
+  const detailQuery = React.useMemo(() => detailScope, [detailScopeKey]);
   const external = q.category === 'external';
   const activeTabs = external ? { items: '处置清单', records: '处置历史' } : S.tabs;
   const activeTab = Object.prototype.hasOwnProperty.call(activeTabs, tab) ? tab : 'items',
     tabKeys = Object.keys(activeTabs);
   const currentSummary = displayData && q.category !== 'all' && displayData.categories[q.category];
-  const historyScopeKey = verifiedSelected && displaySnapshot ? verifiedSelected + ':' + displaySnapshot : null;
-  const historyKey = JSON.stringify([verifiedSelected, detailQuery, historyPage]);
   const history = useQuery(
-    async (signal) => {
-      if (historySettled.current && historySettled.current.key === historyKey) {
-        const hit = historySettled.current.response;
-        historySettled.current = null;
-        return hit;
-      }
-      const bound = historyScopeKey !== null && historyBound.current === historyScopeKey;
-      const { response, page: resolvedPage } = await readPagedPage({
-        page: historyPage,
-        snapshotRef: bound ? displaySnapshot : null,
-        readPages: (res) => res.data.history.page.pages,
-        load: (targetPage) => C.detail(verifiedSelected, detailQuery, targetPage, signal),
-      });
-      if (!signal.aborted) {
-        historyBound.current = historyScopeKey;
-        if (resolvedPage !== historyPage) {
-          historySettled.current = { key: JSON.stringify([verifiedSelected, detailQuery, resolvedPage]), response };
-          setHistoryPage(resolvedPage);
-        }
-      }
-      return response;
-    },
-    [historyKey],
-    { enabled: activeTab === 'records' && !!verifiedSelected && !!displaySnapshot, keep: verifiedSelected },
+    (signal) => C.detail(verifiedSelected, detailQuery, historyPage, signal),
+    [verifiedSelected, detailQuery, historyPage, displayResult],
+    { enabled: activeTab === 'records' && !!verifiedSelected && !!displayResult, keep: verifiedSelected },
   );
   // 清单详情的屏上保留由 lastItem 负责（见下），这里不另设展示保留。
   const detail = useQuery(
     (signal) => C.detail(verifiedSelected, detailQuery, undefined, signal),
-    [verifiedSelected, detailQuery],
-    { enabled: activeTab !== 'records' && !!verifiedSelected && !!displaySnapshot },
+    [verifiedSelected, detailQuery, displayResult],
+    { enabled: activeTab !== 'records' && !!verifiedSelected && !!displayResult },
   );
   // 选中条目的活动读取只由当前页签决定：处置历史页签读处置历史，其余页签读清单详情。写入依据、屏上条目的撤下与页面快照只认这一路，
   // 另一路停用后留着的结果不抢占。
   const activeRead = activeTab === 'records' ? history : detail;
   // 选中条目在当前筛选下的读取持有者：活动读取是它的来源，处置弹窗内的重读向它发布；
-  // 处置、看历史与跳转的按钮和处置弹窗都从它取条目与写票（item，只认这次读取），弹窗关了重开也接着用最新发布、拒绝事实与刷新失败标记。
-  const basis = useWriteBasis(command.ledger, activeRead.result);
+  // 处置、看历史与跳转的按钮和处置弹窗都从它取最新条目，弹窗关了重开也接着用最新发布、撤销状态与刷新失败标记。
+  const [publishedRead, setPublishedRead] = React.useState(null);
+  const [basisLoadFailed, setBasisLoadFailed] = React.useState(false);
+  const seenActiveReadRef = React.useRef(activeRead.result);
+  if (activeRead.result !== seenActiveReadRef.current) {
+    seenActiveReadRef.current = activeRead.result;
+    if (publishedRead !== null) setPublishedRead(null);
+    if (basisLoadFailed) setBasisLoadFailed(false);
+  }
+  const basisCurrent = publishedRead || activeRead.result;
+  const basis = React.useMemo(
+    () => ({
+      current: basisCurrent,
+      loadFailed: basisLoadFailed,
+      usable: (targetItem) => Boolean(targetItem && !command.isRevoked(targetItem)),
+      publish(nextRead) {
+        setPublishedRead(nextRead);
+        setBasisLoadFailed(false);
+      },
+      fail() {
+        setBasisLoadFailed(true);
+      },
+    }),
+    [basisCurrent, basisLoadFailed, command.isRevoked],
+  );
   const item = basis.current && basis.current.data.item;
   // 屏上的条目（shownItem）：同一条目切页签、换票重读而活动读取还在途时，接着显示它最近一次读回的条目，只作展示，
   // 这期间依赖条目的动作按 itemBusy 禁用；换条目或活动读取失败就撤下。
@@ -219,9 +184,7 @@ function Content({ start, entryContext, onNavigate }) {
   }, [selected, data, verifiedSelected]);
   function change(patch, paging = false) {
     unlockSidebar();
-    const next = { ...q, ...patch, page: paging ? patch.page : 1 };
-    delete next.snapshot_ref;
-    if (paging) next.snapshot_ref = snapshot;
+    const next = { ...effectiveQuery, ...patch, page: paging ? patch.page : 1 };
     setQuery(C.scope(next));
     if (!paging) {
       choose(null);
@@ -233,15 +196,11 @@ function Content({ start, entryContext, onNavigate }) {
     command.clearRejection();
     if (!item) return;
     setNotice(null);
-    setDialog({ itemRef: item.item_ref, scope: durableScope(q) });
+    setDialog({ itemRef: item.item_ref, scope: effectiveQuery });
   }
   function reload() {
     command.clearRejection();
-    setQuery((prev) => {
-      const next = { ...prev, page: 1 };
-      delete next.snapshot_ref;
-      return next;
-    });
+    setQuery((prev) => ({ ...prev, page: 1 }));
     historyHandover.current = true;
     refresh();
   }
@@ -251,12 +210,11 @@ function Content({ start, entryContext, onNavigate }) {
     setDialog(null);
     setNotice(receiptText(saved));
   }
-  // 处置确收后按这次回执重读第 1 页（丢掉旧读快照）：读回成功自动交付；读回进行中处置窗锁住关闭；
+  // 处置确收后按这次回执重读第 1 页：读回成功自动交付；读回进行中处置窗锁住关闭；
   // 读回失败时窗口保持已确认的结果与「刷新保存结果」（只重读不重提交），被别的读取取代同样等用户再刷新，用户这时关窗经 dismiss 补交一次。
   const settlement = useWriteSettlement(command.saved ? command.saved.receipt.receipt_ref : null, {
     read: () => {
-      const next = { ...q, page: 1 };
-      delete next.snapshot_ref;
+      const next = { ...effectiveQuery, page: 1 };
       setQuery(next);
       historyHandover.current = true;
       return list.reloadAndWait((signal) => readList(next, signal));
@@ -288,7 +246,7 @@ function Content({ start, entryContext, onNavigate }) {
         ? officialAnalysisBatch || (shownItem && shownItem.source.batch_ref) || null
         : null;
   const pageContext = {
-    scope: durableScope(q),
+    scope: effectiveQuery,
     tab,
     ...(verifiedSelected ? { item_ref: verifiedSelected, history_page: historyPage } : {}),
     ...(analysisBatch ? { analysis_batch_ref: analysisBatch } : {}),
@@ -467,9 +425,7 @@ function Content({ start, entryContext, onNavigate }) {
               </Button>
             )}
             {list.loading && !displayData && <EmptyState kind="loading" title="正在读取风险、资源与候选方案列表" />}
-            {external && (
-              <P.ExternalRegistration summary={currentSummary} busy={listBusy} navigate={navigate} onStale={reload} />
-            )}
+            {external && <P.ExternalRegistration summary={currentSummary} busy={listBusy} navigate={navigate} />}
             {displayData && (
               <>
                 <P.Gaps
@@ -477,7 +433,6 @@ function Content({ start, entryContext, onNavigate }) {
                   selected={q.category}
                   analysis={showingAnalysis ? analysisData : null}
                   busy={listBusy}
-                  onStale={reload}
                 />
                 {external && <P.ExternalHandlingState summary={currentSummary} />}
               </>
@@ -485,19 +440,19 @@ function Content({ start, entryContext, onNavigate }) {
             {activeTab === 'items' && (
               <div className={shownItem ? 'wb-detail-layout dy-detail-layout' : ''}>
                 <div>
-                  <P.Filters query={q} busy={list.loading} onChange={change} />
+                  <P.Filters query={effectiveQuery} busy={list.loading} onChange={change} />
                   {displayData && (
                     <P.List
                       data={displayData}
                       selected={verifiedSelected}
                       busy={listBusy}
                       onSelect={select}
-                      query={q}
+                      query={effectiveQuery}
                       onClear={() => change({ query: '', status: 'all' })}
                     />
                   )}
                   <P.Pager
-                    page={displayData ? displayData.page : { number: q.page, size: q.size }}
+                    page={displayData ? displayData.page : { number: effectiveQuery.page, size: effectiveQuery.size }}
                     busy={listBusy}
                     onPage={(page) => change({ page }, true)}
                     onSize={(size) => change({ size })}
@@ -530,7 +485,7 @@ function Content({ start, entryContext, onNavigate }) {
                   <DashboardAnalysisPanels.Workspace
                     key={(displayData.plan ? displayData.plan.plan_ref : 'no-plan') + q.category}
                     data={displayData}
-                    snapshotRef={displaySnapshot}
+                    readAnchor={displayResult}
                     category={q.category}
                     disabled={listBusy}
                     selected={officialAnalysisBatch}
@@ -624,7 +579,6 @@ function WorkbenchDashboardWorkspace({ initialContext, onNavigate }) {
       candidateBatch: comparison === undefined ? undefined : entryBatch || null,
       comparison: comparisonChoice,
     };
-    start.q = durableScope(start.q);
   } catch (error) {
     return (
       <div className="plana dashboard-live">

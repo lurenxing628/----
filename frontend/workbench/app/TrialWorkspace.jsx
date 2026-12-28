@@ -5,7 +5,6 @@ import { failure } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
 import A from './TrialAPI.js';
 import TrialCatalog from './TrialCatalog.jsx';
@@ -24,85 +23,77 @@ import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-// 草稿写入依据失效时确认按钮说明原因并指向本窗的「刷新草稿」；是否失效、报哪一种由页面派生的 writeState 给出（TrialEditSession.useDraftWriteState）。
-const finishLapseReasons = {
-  revoked: '当前试调草稿或正式计划已更新，请点击「刷新草稿」后再提交',
-  expired: '当前草稿页面已过期，请点击「刷新草稿」后再提交',
-};
-// 保存/放弃窗只从编辑中的草稿进入，草稿读取必带写入上下文；能否按读到的写票再发由页面派生的写入依据 writeState 判断，与工序调整共用。
-// 保存方案后端只收 {name}：保存生成独立方案、草稿照旧可继续调整，填名即可提交，存在排程阻断或未安排工序时只如实说明它们一并保留；
-// 放弃草稿不可撤回，保留显式确认勾选并提交 {confirm:true}。
-function Finish({ data, kind, commands, read, writeState, guardOwner, onClose, onRecheck }) {
+// 保存/放弃窗只从编辑中的草稿进入：保存方案按 (expected_draft_revision, expected_plan_version) 提交并生成独立方案，草稿照旧可继续调整；
+// 放弃草稿不可撤回，界面保留显式确认勾选，并按 expected_draft_revision 提交。
+function Finish({ data, kind, commands, modalGuardOwner, read, editSession, onClose, onRecheck }) {
   const save = kind === 'save';
   const initialName = save ? data.name : '';
   const [name, setName] = React.useState(initialName),
     [confirm, setConfirm] = React.useState(false);
   const bodyRef = React.useRef(null),
     feedbackRef = React.useRef(null);
-  useFormErrorReveal({ error: commands.error, scopeRef: bodyRef, feedbackRef });
-  const { lapse, checkExpired } = writeState;
-  const editLocked = commands.busy || !!commands.unconfirmed;
-  const capable = data.write_context.capabilities['trial.' + kind] === true;
-  // 窗开着时刷新读回已关闭的草稿（另一页已放弃）：没有未决命令时，确认按钮只说后端给的关闭原因，正文撤下保存或放弃的操作承诺；
-  // 未决命令仍按原键重放，不受关闭影响。
-  const closedReason =
-    !commands.unconfirmed && !capable ? data.write_context.blocked_reasons.map((row) => row.message).join(' ') : '';
+  const activeIntent = commands.activeIntent || null;
+  const ownAction = Boolean(activeIntent && activeIntent.action === kind && activeIntent.draft_ref === data.draft_ref);
+  const ownError = ownAction ? commands.error : null;
+  useFormErrorReveal({ error: ownError, scopeRef: bodyRef, feedbackRef });
+  const editLocked = commands.busy;
+  const capable = data.capabilities['trial.' + kind] === true;
+  // 窗开着时刷新读回已关闭的草稿（另一页已放弃）：确认按钮只说后端给的关闭原因，正文撤下保存或放弃的操作承诺。
+  const closedReason = !capable ? data.blocked_reasons.map((row) => row.message).join(' ') : '';
   React.useEffect(() => {
     setConfirm(false);
   }, [data]);
-  React.useEffect(() => {
-    if (lapse) setConfirm(false);
-  }, [lapse]);
   const hasIssues = data.validation.constraints_status === 'blocked';
   const hasUnplanned = data.unplanned_operations.length > 0;
+  const hasUnsavedEdit = !save && editSession.localDirty;
+  const hasEditConflicts = hasUnsavedEdit && editSession.session.pendingConflicts.length > 0;
   const keptNote =
     save && (hasIssues || hasUnplanned)
       ? '保存后' +
         (hasIssues && hasUnplanned ? '当前约束问题和未安排工序' : hasIssues ? '当前约束问题' : '未安排工序') +
         '一并保留在方案里。'
       : '';
-  // 守卫登记在页面的守卫主人下：刷新草稿有未决命令时由页面的受守卫读取统一确认离开，本窗不再另问一次。
-  // 未保存内容只有改过的方案名称；放弃的确认勾选只是提交前的确认，不算未保存内容。
+  // 弹窗自身守卫与工序编辑会话独立：放弃弹窗里点「取消」仅关闭弹窗，不误触本地未保存工序编辑的离开确认。
   WorkbenchGuards.useDirtyGuard({
-    owner: guardOwner,
-    dirty: (capable && save && name !== initialName) || commands.busy || !!commands.unconfirmed,
-    message: commands.unconfirmed
-      ? '上次操作结果尚未确认，离开前请先核对。'
-      : save
-        ? '试调方案名称还没提交。'
-        : '放弃草稿还在提交，请稍候。',
+    owner: modalGuardOwner,
+    dirty: (capable && save && name !== initialName) || (ownAction && commands.busy),
+    message: save ? '试调方案名称还没提交。' : '放弃草稿还在提交，请稍候。',
   });
   async function close(detail) {
     if (commands.busy) return;
     if (
-      !(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) &&
-      !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
+      !(detail && detail.guardConfirmed === true && detail.guardOwner === modalGuardOwner) &&
+      !(await WorkbenchGuards.confirmLeave({ owner: modalGuardOwner }))
     )
       return;
-    if (commands.unconfirmed) commands.abandon();
+    if (ownAction) commands.clearRejection();
     onClose();
   }
   async function recheck() {
     if (commands.busy || commands.refreshing) return;
     if (await onRecheck()) setConfirm(false);
   }
-  const confirmDisabled = commands.unconfirmed
-    ? commands.busy || Boolean(commands.refreshing)
-    : (save ? !name.trim() : !confirm) || commands.blocked || lapse !== null || !capable;
+  const confirmDisabled = (save ? !name.trim() : !confirm) || commands.blocked || !capable;
   function submit() {
-    if (commands.unconfirmed) return commands.replay();
-    if (confirmDisabled || checkExpired()) return;
-    return commands.execute(
-      { action: kind, draft_ref: data.draft_ref, input: save ? { name } : { confirm: true } },
-      data.write_context.write_token,
-    );
+    if (confirmDisabled) return;
+    return commands.execute({
+      action: kind,
+      draft_ref: data.draft_ref,
+      input: save
+        ? {
+            name,
+            expected_draft_revision: data.revision,
+            expected_plan_version: data.baseline_freshness.current_official.version,
+          }
+        : { expected_draft_revision: data.revision },
+    });
   }
   return (
     <U.Modal
       title={save ? '保存试调方案' : '确认放弃草稿'}
       icon={save ? 'save' : 'trash-2'}
       locked={commands.busy}
-      guardOwner={guardOwner}
+      guardOwner={modalGuardOwner}
       onClose={close}
       footer={
         <>
@@ -113,14 +104,14 @@ function Finish({ data, kind, commands, read, writeState, guardOwner, onClose, o
             刷新草稿
           </U.Button>
           <U.Button
-            className={save || commands.unconfirmed ? 'btn primary' : 'btn danger'}
-            icon={commands.unconfirmed ? 'refresh-cw' : save ? 'save' : 'trash-2'}
-            busy={commands.busy}
-            reason={closedReason || (lapse ? finishLapseReasons[lapse] : '')}
+            className={save ? 'btn primary' : 'btn danger'}
+            icon={save ? 'save' : 'trash-2'}
+            busy={ownAction && commands.busy}
+            reason={closedReason}
             disabled={confirmDisabled}
             onClick={submit}
           >
-            {commands.unconfirmed ? '重试并核对结果' : save ? '确认保存试调方案' : '确认放弃'}
+            {save ? '确认保存试调方案' : '确认放弃'}
           </U.Button>
         </>
       }
@@ -131,6 +122,13 @@ function Finish({ data, kind, commands, read, writeState, guardOwner, onClose, o
             {save
               ? '保存后生成独立的试调方案，当前草稿保持可继续试调，可继续调整并再次保存。'
               : '放弃后草稿不可继续调整，可查看历史记录。'}
+          </p>
+        )}
+        {!closedReason && hasUnsavedEdit && (
+          <p className="tt-notice" role="status">
+            {hasEditConflicts
+              ? '当前草稿还有未保存且待核对冲突的本地工序调整，确认放弃将一并丢弃。'
+              : '当前草稿还有未保存的本地工序调整，确认放弃将一并丢弃。'}
           </p>
         )}
         <p>
@@ -150,7 +148,7 @@ function Finish({ data, kind, commands, read, writeState, guardOwner, onClose, o
               value={name}
               disabled={!capable || editLocked}
               onChange={(e) => {
-                commands.clearRejection();
+                if (ownAction) commands.clearRejection();
                 setName(e.target.value);
               }}
               autoComplete="off"
@@ -162,14 +160,14 @@ function Finish({ data, kind, commands, read, writeState, guardOwner, onClose, o
             <input
               type="checkbox"
               checked={confirm}
-              disabled={!capable || editLocked || lapse !== null}
+              disabled={!capable || editLocked}
               onChange={(e) => setConfirm(e.target.checked)}
             />
             确认放弃当前草稿
           </label>
         )}
         <U.RefreshFeedback read={read} />
-        <U.ErrorBox ref={feedbackRef} error={commands.error} />
+        <U.ErrorBox ref={feedbackRef} error={ownError} />
       </div>
     </U.Modal>
   );
@@ -182,6 +180,7 @@ const targetKeyOf = (value) =>
   value.scenario_ref ? 'scenario:' + value.scenario_ref : value.draft_ref ? 'draft:' + value.draft_ref : '';
 function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTargetChange }) {
   const guardOwner = React.useId();
+  const modalGuardOwner = React.useId();
   React.useEffect(() => {
     let original,
       printing = false;
@@ -319,6 +318,10 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     setCreateBase(undefined);
     setModal(null);
     editSession.clear();
+    if (action === 'change' && receipt.result === 'unchanged') {
+      setNotice('当前排布未发生变化，无需保存。');
+      return;
+    }
     if (action === 'save') {
       setLastSavedScenario({ scenario_ref: d.scenario_ref, name: d.name });
       setNotice('已保存为方案《' + d.name + '》。');
@@ -328,7 +331,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     const next = { draft_ref: d.draft_ref };
     const keepOrigin =
       action === 'create'
-        ? Boolean(origin && intent.input && intent.input.base && intent.input.base.plan_ref === origin.plan_ref)
+        ? Boolean(origin && intent.base && intent.base.plan_ref === origin.plan_ref)
         : action !== 'refresh';
     const nextOrigin = keepOrigin ? origin : null;
     setLastSavedScenario(null);
@@ -356,10 +359,6 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     );
     notifyTarget(next, nextOrigin);
   }, key);
-  // 草稿详情读取的持有者：保存、放弃与工序调整的写票都按它判断能否再发；刷新成功读回的新结果就是新的依据。
-  // 据它与当前展示草稿的写票有效期派生一次写入依据 writeState，保存/放弃窗与工序编辑会话共用。
-  const basis = useWriteBasis(commands.ledger, read.result);
-  const writeState = TrialEditSession.useDraftWriteState({ basis, data, commands });
   const workspaceLiveRef = React.useRef(null);
   workspaceLiveRef.current = {
     key,
@@ -375,7 +374,12 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     blocked:
       commands.busy || (!!key && (!read.result || !!read.error || read.loading || (!!origin && !originalTask.task))),
   };
-  const editSession = TrialEditSession.useTrialEditSession({ data, commands: actions, guardOwner, writeState });
+  const discardBlocked = actions.blocked || commands.refreshing || !data || data.status !== 'editing';
+  function openDiscard() {
+    if (discardBlocked) return;
+    setModal('discard');
+  }
+  const editSession = TrialEditSession.useTrialEditSession({ data, commands: actions, guardOwner });
   async function guard() {
     if (commands.busy) return false;
     if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) {
@@ -387,9 +391,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     }
     cancelContinue();
     setError(null);
-    if (commands.isUnconfirmed()) commands.abandon();
     if (editSession.active) {
-      commands.clearRejection();
+      if (editSession.ownChange) commands.clearRejection();
       editSession.clear();
     }
     return true;
@@ -399,7 +402,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     const capturedTargetKey = targetKey;
     if (ref !== selected) {
       if (editSession.active && !editSession.dirty) {
-        commands.clearRejection();
+        if (editSession.ownChange) commands.clearRejection();
         editSession.clear();
       } else if (!(await guard())) {
         return false;
@@ -477,25 +480,13 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       setError(error);
     }
   }
-  // 目录一键放弃草稿成功后：若当前正打开着同一份草稿，同步刷新为已放弃只读态并清理编辑抽屉；
-  // 若当前未打开该草稿（未开稿、已开他稿或已开方案），留在目录绝不自动打开已弃草稿。
-  function handleDirectoryDiscarded(discardedDraftRef) {
-    if (isScenario || target.draft_ref !== discardedDraftRef) return;
-    cancelContinue();
-    setCreateBase(undefined);
-    setModal(null);
-    if (editSession.active) {
-      commands.clearRejection();
-      editSession.clear();
-    }
-    setDetailsOpen(false);
-    setLastSavedScenario(null);
-    refresh();
-  }
-  // 刷新当前试调：有未决命令时先确认离开（守卫主人覆盖工序编辑器与保存/放弃窗），读回成功才放弃它；
-  // 刷新锁、请求代次与“读取期间换了试调就作废”由受守卫的读取负责。读取失败由 read.error 显示。
+  const finishing = !!data && ['save', 'discard'].includes(modal);
+  // 刷新当前试调：刷新锁、请求代次与“读取期间换了试调就作废”由受守卫的读取负责。读取失败由 read.error 显示。
   // 读回当前试调的新详情才结束上一笔命令失败；没有打开试调时只刷新目录（以 null 交接），不清。
-  const reread = useGuardedRun({ intent: commands, guardOwner, getSubject: () => key });
+  const reread = useGuardedRun({
+    intent: commands,
+    getSubject: () => key,
+  });
   async function reload() {
     if (commands.busy || commands.refreshing || read.loading) return false;
     const outcome = await reread.run(
@@ -552,7 +543,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       }
     }
   }
-  // 一步采用弹窗打开时不并发其他草稿命令，离开未决采用命令的唯一确认归采用会话自身守卫所有；此处只负责直连重读最新草稿。
+  // 一步采用弹窗打开时不并发其他草稿命令；此处只负责直连重读最新草稿。
   async function reloadDraftForAdoption() {
     const live = workspaceLiveRef.current;
     if (live.commandsBusy || live.commandsRefreshing || live.readLoading || !live.key) return null;
@@ -561,7 +552,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   }
   // 一步采用预检新发现正式计划升版，或一步采用确认收到 409 snapshot_stale 时，交回父草稿主查询重读：
   // 仅在仍处于同一草稿、仍是发起时那份 read.result 且不在忙/在途加载时触发，同一份新 read.result 同步更新
-  // baseline_freshness 与 useWriteBasis 普通写票。
+  // baseline_freshness 与当前草稿修订号。
   function syncParentDraftForAdoption({ draftRef, expectedData, requireFreshBaseline }) {
     const live = workspaceLiveRef.current;
     if (
@@ -579,7 +570,6 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     read.reload();
     return true;
   }
-  const finishing = !!data && ['save', 'discard'].includes(modal);
   const adopting = !!data && modal === 'adopt';
   const pageOwnsRead = !finishing && !adopting;
   const adoption = {
@@ -591,7 +581,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     read,
   };
   const dialog = modal === 'create' || (!!data && (modal === 'derive' || modal === 'refresh')) || finishing;
-  const editorOwnsFeedback = editSession.active && detailsOpen;
+  const editorOwnsFeedback = editSession.active && detailsOpen && editSession.ownChange;
   const localFeedbackRef = React.useRef(null),
     commandFeedbackRef = React.useRef(null);
   useFormErrorReveal({ error, scopeRef: localFeedbackRef, feedbackRef: localFeedbackRef });
@@ -603,8 +593,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   });
   WorkbenchGuards.useDirtyGuard({
     owner: guardOwner,
-    dirty: !dialog && !editSession.active && (commands.busy || !!commands.unconfirmed),
-    message: '上次操作结果尚未确认，离开前请先核对。',
+    dirty: !dialog && !editSession.ownChange && commands.busy,
+    message: '操作还在提交，请稍候。',
   });
   const scopeRange = data ? WorkbenchFormat.rangeParts(data.time_scope.start, data.time_scope.end) : null;
   const rawReturnTo = initialTarget.return_to || null;
@@ -778,16 +768,6 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       <U.ErrorBox ref={localFeedbackRef} error={error} />
       {!dialog && !editorOwnsFeedback && <U.ErrorBox ref={commandFeedbackRef} error={commands.error} />}
       <U.ErrorBox error={originalTask.error} />
-      {!dialog && !editorOwnsFeedback && commands.unconfirmed && !commands.busy && (
-        <U.Button
-          icon="refresh-cw"
-          className="btn primary"
-          disabled={read.loading || Boolean(commands.refreshing)}
-          onClick={commands.replay}
-        >
-          重试并核对结果
-        </U.Button>
-      )}
       {commands.error && !dialog && !editorOwnsFeedback && (
         <U.Button
           icon="refresh-cw"
@@ -819,7 +799,9 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           disabled={commands.busy}
           filterBase={currentBase}
           fixedBase={origin ? { plan_ref: origin.plan_ref } : null}
-          onDiscarded={handleDirectoryDiscarded}
+          activeDraftRef={target.draft_ref || null}
+          activeDraftDiscardBlocked={discardBlocked}
+          onDiscardActiveDraft={openDiscard}
         />
       )}
       {pageOwnsRead && (
@@ -907,14 +889,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
             <div className="tt-tools">
               {!data.scenario_ref && (
                 <>
-                  <U.Button
-                    icon="trash-2"
-                    className="btn danger"
-                    disabled={data.status !== 'editing' || actions.blocked}
-                    onClick={async () => {
-                      if (await guard()) setModal('discard');
-                    }}
-                  >
+                  <U.Button icon="trash-2" className="btn danger" disabled={discardBlocked} onClick={openDiscard}>
                     放弃草稿
                   </U.Button>
                   {data.base_identity.kind === 'official' && (
@@ -1047,10 +1022,9 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           kind={modal}
           read={read}
           commands={actions}
-          writeState={writeState}
-          guardOwner={guardOwner}
+          modalGuardOwner={modalGuardOwner}
+          editSession={editSession}
           onClose={() => {
-            commands.clearRejection();
             setModal(null);
           }}
           onRecheck={reload}

@@ -3,7 +3,7 @@ import C from './resource-contract.js';
 import APSResourceAPI, { useCounts } from './resource-api.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
-import { Button, Search, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, Search, ErrorBox } from './ResourceControls.jsx';
 import Forms from './ResourceForms.jsx';
 import Tables from './ResourceTables.jsx';
 import ResourceTableFilterModel from './ResourceTableFilterModel.js';
@@ -14,7 +14,6 @@ import ResourceMetrics from './ResourceMetrics.jsx';
 import OperatorMachinePermissions from './OperatorMachinePermissions.jsx';
 import MachineDowntimePanel from './MachineDowntimePanel.jsx';
 import OperatorCalendarPanel from './OperatorCalendarPanel.jsx';
-import { useWriteBasis } from './shared/session/write-basis.js';
 import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 import { failure, object, ref48, isDate, equal } from './shared/contract/kit.js';
 
@@ -168,7 +167,7 @@ const scopeFor = (node) => ({
   ...(C.nodes[node] && C.nodes[node].category ? { category: C.nodes[node].category } : {}),
   column_filters: {},
 });
-// 记进浏览位置的查看范围：只取浏览位置的键，不计读快照票（snapshot_ref）。
+// 记进浏览位置的查看范围：只取浏览位置的键。
 const readScope = (scope) =>
   Object.fromEntries(readScopeKeys.filter((key) => scope[key] !== undefined).map((key) => [key, scope[key]]));
 function Toolbar({
@@ -346,32 +345,25 @@ function ResourceWorkspace({
     () =>
       request.externalRevision === externalRevision
         ? request.scope
-        : {
-            ...(lastScope.current && lastScope.current.request === request ? lastScope.current.scope : request.scope),
-            snapshot_ref: undefined,
-          },
+        : lastScope.current && lastScope.current.request === request
+          ? lastScope.current.scope
+          : request.scope,
     [request, externalRevision],
   );
   // 列表读取：result 只属于当前请求（读取中与读取失败时为空），生效范围、写入依据、页面快照、翻页与行内操作都只认它；
   // 同一类资料翻页、筛选、刷新与写后重读期间，表格与统计继续画上一次结果（shown，表格标 aria-busy、行内操作与翻页锁住），不整块卸载。
   const list = useQuery(
-    (signal) => api.listPage(config.kind, requestScope, signal),
+    (signal) => api.list(config.kind, requestScope, signal),
     [node, requestScope, revision, externalRevision],
     { enabled: basic, keep: node },
   );
   const effectiveScope = React.useMemo(
-    () =>
-      list.result
-        ? { ...requestScope, page: list.result.data.page.number, snapshot_ref: list.result.meta.snapshot_ref }
-        : requestScope,
+    () => (list.result ? { ...requestScope, page: list.result.data.page.number } : requestScope),
     [requestScope, list.result],
   );
   React.useLayoutEffect(() => {
     if (list.result) lastScope.current = { request, scope: effectiveScope };
   }, [request, effectiveScope, list.result]);
-  // 写入依据的两个持有者共用本页命令会话的登记表：新增依据归列表读取，既有记录（含人员设备授权）归按记录编号的详情读取。
-  // 表单和子窗重读到的新资料都发布给对应的持有者，各入口都从持有者的现值取票。
-  const listBasis = useWriteBasis(command.ledger, list.result);
   const detail = useQuery(
     async (signal) => {
       const result = await api.detail(dialog.kind, dialog.ref, signal);
@@ -386,7 +378,22 @@ function ResourceWorkspace({
     [dialog && dialog.ref, dialog && dialog.kind],
     { enabled: !!(dialog && dialog.ref) },
   );
-  const detailBasis = useWriteBasis(command.ledger, detail.result);
+  const detailKey = dialog?.ref ? `${dialog.kind}:${dialog.ref}` : null;
+  const [detailState, setDetailState] = React.useState({ key: null, result: null, failed: false });
+  React.useEffect(() => {
+    setDetailState({ key: detailKey, result: detail.result, failed: Boolean(detail.error) });
+  }, [detailKey, detail.result, detail.error]);
+  const detailResult = detailState.key === detailKey ? detailState.result : detail.result;
+  const detailLoadFailed = detailState.key === detailKey ? detailState.failed : Boolean(detail.error);
+  const publishDetail = React.useCallback(
+    (fresh) => {
+      setDetailState({ key: detailKey, result: fresh, failed: false });
+    },
+    [detailKey],
+  );
+  const failDetail = React.useCallback(() => {
+    setDetailState((prev) => ({ ...prev, key: detailKey, failed: true }));
+  }, [detailKey]);
   const data = list.result && list.result.data,
     shown = list.shown && list.shown.data;
   const returnTo = target.context && target.context.return_to;
@@ -418,7 +425,7 @@ function ResourceWorkspace({
     setRequest({ scope, externalRevision });
   }
   function refresh() {
-    setRequestScope({ ...effectiveScope, snapshot_ref: undefined });
+    setRequestScope({ ...effectiveScope });
     setRevision((value) => value + 1);
   }
   // 点产能链上的资料类别：换类别，或在当前类别上回到默认范围（清掉筛选、排序与勾选）。当前类别已是默认范围、没有排序和勾选时，
@@ -434,21 +441,21 @@ function ResourceWorkspace({
     setNotice(null);
     setEntryLocation(null);
   }
-  // 用户改查看范围：新范围与当前生效范围（不计读快照票）不同，才改了侧栏记忆键、登记解锁；同值提交（重复搜索、同值筛选、点当前页）只重读。
+  // 用户改查看范围：新范围与当前生效范围不同，才改了侧栏记忆键、登记解锁；同值提交（重复搜索、同值筛选、点当前页）只重读。
   function changeScope(next) {
     if (!equal(readScope(next), savedScope)) unlockSidebar();
     setRequestScope(next);
   }
   function filter(patch) {
     if (blocked) return;
-    changeScope({ ...effectiveScope, ...patch, page: 1, snapshot_ref: undefined });
+    changeScope({ ...effectiveScope, ...patch, page: 1 });
   }
   function columnFilter(key, rule) {
     if (blocked) return;
     const column_filters = { ...effectiveScope.column_filters };
     if (rule === null || (rule.mode === 'exclude' && !rule.values.length)) delete column_filters[key];
     else column_filters[key] = rule;
-    changeScope({ ...effectiveScope, column_filters, page: 1, snapshot_ref: undefined });
+    changeScope({ ...effectiveScope, column_filters, page: 1 });
   }
   // 排序标记（sort_active）也记在浏览位置里：只改它（如在默认列上点排序）同样解锁。
   function sortColumn(sort, direction) {
@@ -502,22 +509,18 @@ function ResourceWorkspace({
     if (savedDetail) unlockSidebar();
     setDialog(null);
   }
-  // 表单的“刷新最新资料”：既有记录重读详情，新增直接走宿主同一个 list.reloadAndWait，
-  // 一次更新可见列表、清除宿主 list.error 并发布最新 create_context。
+  // 表单的“刷新最新资料”：既有记录重读详情。
   function readLatest(signal) {
-    if (dialog.ref) return api.detail(dialog.kind, dialog.ref, signal);
-    const nextScope = { ...effectiveScope, snapshot_ref: undefined };
-    setRequestScope(nextScope);
-    return list.reloadAndWait((nextSignal) => api.listPage(dialog.kind, nextScope, nextSignal));
+    return api.detail(dialog.kind, dialog.ref, signal);
   }
   // 写入确收后重读当前可见列表与产能链计数，两者都读到才算刷新完；只读不改用户正在看的范围。
   // 保存窗、个人日历与资料导入窗（经宿主 request.reload）的写后读结算共用它。
   function reloadList() {
-    const currentScope = { ...effectiveScope, snapshot_ref: undefined };
+    const currentScope = { ...effectiveScope };
     setRequestScope(currentScope);
     return Promise.all([
       counts.summary.reloadAndWait(),
-      list.reloadAndWait((signal) => api.listPage(config.kind, currentScope, signal)),
+      list.reloadAndWait((signal) => api.list(config.kind, currentScope, signal)),
     ]);
   }
   // 保存窗口确收后的写后读结算：按这次回执重读当前可见列表与所改记录详情，读到就关窗并在页面上方给保存提示，
@@ -570,11 +573,9 @@ function ResourceWorkspace({
       setNotice(Forms.savedNotice(undefined, 'import', result));
     };
     try {
-      const { snapshot_ref, ...cleanScope } = effectiveScope;
       host[name](config.kind, {
         refs: selected,
-        scope: cleanScope,
-        snapshot_ref,
+        scope: effectiveScope,
         ...extra,
         reload: reloadList,
         onCommitted,
@@ -584,10 +585,9 @@ function ResourceWorkspace({
       setExternalError(error);
     }
   }
-  const editorEntity = detailBasis.current && detailBasis.current.data;
+  const editorEntity = detailResult?.data;
   const windowError = settlement.error || importError;
   const calendarSaved = dialog?.action === 'operator_calendar' && command.phase === 'done';
-  const listInForm = dialog?.action === 'create' && command.phase !== 'done';
   const editorReady = dialog && (dialog.action === 'create' || editorEntity);
   const entityRefs = React.useMemo(() => (shown ? new Set(shown.entities.map((row) => row.ref)) : null), [shown]);
   return (
@@ -645,14 +645,13 @@ function ResourceWorkspace({
                   disabled={blocked}
                   onRefresh={refresh}
                   onCreate={() => open('create')}
-                  createReason={C.missingContext(listBasis.current && listBasis.current.data.create_context)}
+                  createReason={C.missingContext(data)}
                   onExternal={openExternal}
                   host={host}
                   selected={selected}
                   ready={!!data}
                   onClearSelection={() => select([])}
                 />
-                {shown && <Issues issues={list.shown.warnings} />}
                 <Tables
                   key={node}
                   kind={config.kind}
@@ -664,7 +663,7 @@ function ResourceWorkspace({
                   headerDisabled={blocked}
                   loading={list.loading}
                   failed={!!list.error}
-                  error={listInForm || calendarSaved ? null : pageReadError(list.error, windowError)}
+                  error={calendarSaved ? null : pageReadError(list.error, windowError)}
                   scope={effectiveScope}
                   matchingCount={data && data.page.total}
                   onRetry={refresh}
@@ -694,7 +693,7 @@ function ResourceWorkspace({
         <Forms.Detail
           key={dialog.kind + ':' + dialog.ref}
           kind={dialog.kind}
-          result={detailBasis.current}
+          result={detailResult}
           busy={detail.loading}
           error={detail.error}
           onRetry={detail.reload}
@@ -712,7 +711,10 @@ function ResourceWorkspace({
       )}
       {editorReady && dialog.action === 'machine_permissions' && (
         <OperatorMachinePermissions
-          basis={detailBasis}
+          detailResult={detailResult}
+          detailLoadFailed={detailLoadFailed}
+          onDetailRefreshed={publishDetail}
+          onDetailLoadFailed={failDetail}
           command={command}
           onClose={close}
           settlement={settlement}
@@ -754,9 +756,11 @@ function ResourceWorkspace({
             action={dialog.action}
             category={dialog.category}
             stockOnly={!!dialog.stockOnly}
-            basis={dialog.ref ? detailBasis : listBasis}
-            basisRead={listInForm ? list : null}
-            readLatest={readLatest}
+            detailResult={dialog.ref ? detailResult : null}
+            detailLoadFailed={dialog.ref ? detailLoadFailed : false}
+            onDetailRefreshed={dialog.ref ? publishDetail : undefined}
+            onDetailLoadFailed={dialog.ref ? failDetail : undefined}
+            readLatest={dialog.ref ? readLatest : undefined}
             command={command}
             onClose={close}
             settlement={settlement}

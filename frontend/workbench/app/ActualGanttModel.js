@@ -20,8 +20,7 @@ const time = (value) => FieldContract.date(value);
 // Readable file stamp for downloads: 2026-09-21_1646 instead of the raw wire time.
 const number = (value) => WorkbenchFormat.number(value, { digits: 2 });
 const hours = (value) => WorkbenchFormat.hours(value, { digits: 2 });
-const pieceLabel = (task) => (task.piece_id === null ? '共同工序' : '分件 ' + task.piece_id);
-const taskLabel = (task) => task.batch_id + ' · ' + task.sequence + ' ' + task.process_label + ' · ' + pieceLabel(task);
+const taskLabel = (task) => `${task.batch_id} · ${task.sequence} ${task.process_label}`;
 const views = { machine: '设备', operator: '人员', batch: '批次' };
 // 这条工序的报工计不计有效工时：外协工序不填有效工时，与后端 processing_hours_apply 同一口径（来源取这一版排程行冻结的工作）。
 const isExternal = (item) => ArrangementExecutor.isExternal(item.task.source);
@@ -49,6 +48,10 @@ function deadlines(item) {
   const value = item.deviation;
   return { finishLate: value.finish_late, unclosed: value.unclosed };
 }
+function plannedSearchTerm(ref, frozenLabel, labels) {
+  if (!ref) return null;
+  return PlanGanttModel.resourceSearchText(labels.get(ref).business_code, frozenLabel);
+}
 function fieldSearchText(item, labels) {
   const t = item.task,
     e = item.execution;
@@ -56,14 +59,19 @@ function fieldSearchText(item, labels) {
     t.batch_id,
     t.sequence,
     t.process_label,
-    t.piece_id,
     ...ArrangementExecutor.searchWords(t.source, {
       supplier: t.supplier_label,
-      machine: labels.get(t.machine_ref),
-      operator: labels.get(t.operator_ref),
+      machine: plannedSearchTerm(t.machine_ref, t.machine_label, labels),
+      operator: plannedSearchTerm(t.operator_ref, t.operator_label, labels),
     }),
   ];
-  e.reports.forEach((r) => text.push(r.report_no, labels.get(r.actual_machine_ref), labels.get(r.actual_operator_ref)));
+  e.reports.forEach((r) =>
+    text.push(
+      r.report_no,
+      r.actual_machine_ref && labels.get(r.actual_machine_ref).search,
+      r.actual_operator_ref && labels.get(r.actual_operator_ref).search,
+    ),
+  );
   return text
     .map((value) => (value == null ? '' : value))
     .join(' ')
@@ -115,13 +123,15 @@ function anchorKeys(baseline, reports) {
 }
 function prepare(data, asOf) {
   const labels = new Map(),
-    searchLabels = new Map(),
     taskIndex = new Map(),
     facts = [],
     planRange = { start: Infinity, end: -Infinity };
   for (const row of data.resources) {
-    labels.set(row.ref, WorkbenchFormat.resourceLabel(row.business_code, row.label));
-    searchLabels.set(row.ref, PlanGanttModel.resourceSearchText(row.business_code, row.label));
+    labels.set(row.ref, {
+      business_code: row.business_code,
+      display: WorkbenchFormat.resourceLabel(row.business_code, row.label),
+      search: PlanGanttModel.resourceSearchText(row.business_code, row.label),
+    });
   }
   const include = (value) => {
     if (Number.isFinite(value)) {
@@ -189,7 +199,7 @@ function prepare(data, asOf) {
       anchors: anchorKeys(baseline, reports),
       reportIndex: new Map(reports.map((report) => [report.report.report_ref, report])),
       gapReports,
-      search: fieldSearchText(item, searchLabels),
+      search: fieldSearchText(item, labels),
       deadlines: itemDeadlines,
     };
     facts.push(fact);
@@ -217,7 +227,9 @@ function groupPrepared(prepared, mode) {
             ? ArrangementExecutor.terms.supplier
             : ref === 'zero'
               ? '零工时工序（不占' + views[mode] + '）'
-              : labels.get(ref) || views[mode] + '未填写';
+              : ref === 'unbound'
+                ? views[mode] + '未填写'
+                : labels.get(ref).display;
       groups.set(ref, { id: ref, label, members: new Map() });
     }
     const members = groups.get(ref).members,
@@ -429,8 +441,9 @@ function criticalParts(node) {
   return parts;
 }
 // 与 GanttGraph.locations 同一份端点结构，彻底解耦两类连线：
-// - related（工艺路线）：走实时报工整道首尾 in / out（fact.anchors，无报工落原计划条），保持 split: false, segments: null；
-// - critical（所选正式版本关键链）：统一经 criticalParts(node) 定位 0..N-1 历史报工段与本版正时长预约段
+// - related（工艺路线）：走实时报工整道首尾 in / out（fact.anchors，无报工落原计划条），不带段号；
+// - critical（所选正式版本关键链）：统一经 criticalParts(node) 定位 0..N-1 历史报工段与本版正时长预约段，
+//   全部可见段（含单段 0）统一登记到 point.segments，冻结首尾 criticalIn / criticalOut 取自首末段
 //   （本版预约段严格锚定本版预约泳道；目标泳道折叠、范围外或报工撤销无真实行时省略，绝不借原计划行或邻行画假边）；
 //   无正时长预约的已完工执行种子（外协/点事件）与零时长计划点事件沿用既有实绩/点锚契约。
 function graphLocations(model, graph) {
@@ -457,12 +470,9 @@ function graphLocations(model, graph) {
           (point = {
             in: null,
             out: null,
-            split: false,
-            segments: null,
+            segments: new Map(),
             criticalIn: null,
             criticalOut: null,
-            criticalSplit: false,
-            criticalSegments: null,
             boxes: [],
           }),
         );
@@ -495,11 +505,6 @@ function graphLocations(model, graph) {
       const byReport = reportBoxes.get(ref);
       const byLane = model.laneLocations.get(ref);
       const external = isExternal(model.taskIndex.get(ref).item);
-      const criticalSplit = parts.length > 1;
-      if (criticalSplit) {
-        point.criticalSplit = true;
-        point.criticalSegments = new Map();
-      }
       const lastIndex = parts.length - 1;
       for (const part of parts) {
         let box = null;
@@ -533,12 +538,10 @@ function graphLocations(model, graph) {
             }
           }
         }
-        if (box) {
-          if (criticalSplit) point.criticalSegments.set(part.segIndex, box);
-          if (part.segIndex === 0) point.criticalIn = box;
-          if (part.segIndex === lastIndex) point.criticalOut = box;
-        }
+        if (box) point.segments.set(part.segIndex, box);
       }
+      point.criticalIn = point.segments.get(0) || null;
+      point.criticalOut = point.segments.get(lastIndex) || null;
     } else if (node.basis_kind === 'execution_seed') {
       const byReport = reportBoxes.get(ref);
       if (!byReport) continue;
@@ -568,12 +571,17 @@ function tickLabel(step) {
   ].find(([size]) => step % size === 0);
   return step / unit[0] + ' ' + unit[1];
 }
-// 计划执行主体一句话：外协写这一版冻结的外协供应商，自制写计划设备 / 人员。悬浮说明与批次模式打印的工序行标签共用。
+// 计划执行主体一句话：外协写这一版冻结的外协供应商，自制唯一按 (directory[ref].business_code, task[kind + '_label']) 展示。悬浮说明与批次模式打印的工序行标签共用。
+const plannedSlotLabel = (ref, frozenLabel, labels, fallback) =>
+  !ref ? fallback : WorkbenchFormat.resourceLabel(labels.get(ref).business_code, frozenLabel);
 const plannedResource = (t, labels) =>
   ArrangementExecutor.summary(
     t.source,
     t.supplier_label,
-    '计划资源：' + (labels.get(t.machine_ref) || '设备未填写') + ' / ' + (labels.get(t.operator_ref) || '人员未填写'),
+    '计划资源：' +
+      plannedSlotLabel(t.machine_ref, t.machine_label, labels, '设备未填写') +
+      ' / ' +
+      plannedSlotLabel(t.operator_ref, t.operator_label, labels, '人员未填写'),
   );
 const baseDescriptions = new WeakMap(),
   markTitles = new WeakMap();
@@ -597,12 +605,7 @@ function describeBase(item, labels) {
   if (PointContract.isPoint(t)) result.push('零工时工序，无资源占用。');
   result.push(
     states[e.execution_state] + ' · 已知完成 ' + number(e.known_completed_quantity) + ' 件',
-    '整道实际完工：' +
-      (e.confirmed_finish
-        ? time(e.confirmed_finish)
-        : e.execution_state === 'complete'
-          ? '已标记完工，确认完工时间缺失'
-          : '尚未确认整道完工'),
+    '整道实际完工：' + (e.confirmed_finish ? time(e.confirmed_finish) : '尚未确认整道完工'),
     '剩余数量：' + (e.remaining_quantity === null ? '当前记录无法计算，见资料待补' : number(e.remaining_quantity)),
   );
   const deviation = finishDeviation(item);
@@ -630,9 +633,15 @@ function describe(item, labels, report) {
           ? '本条报工未填写有效工时'
           : hours(report.effective_processing_hours)),
     '实际资源：' +
-      ArrangementExecutor.slot(source, labels.get(report.actual_machine_ref) || '设备未填写') +
+      ArrangementExecutor.slot(
+        source,
+        report.actual_machine_ref ? labels.get(report.actual_machine_ref).display : '设备未填写',
+      ) +
       ' / ' +
-      ArrangementExecutor.slot(source, labels.get(report.actual_operator_ref) || '人员未填写'),
+      ArrangementExecutor.slot(
+        source,
+        report.actual_operator_ref ? labels.get(report.actual_operator_ref).display : '人员未填写',
+      ),
     '备注：' + (report.remark || '未填写'),
   ]);
 }
@@ -686,7 +695,6 @@ const ActualGanttModel = {
   time,
   number,
   hours,
-  pieceLabel,
   taskLabel,
   states,
   views,
@@ -697,7 +705,6 @@ const ActualGanttModel = {
   taskLaneId,
   finishDeviation,
   deadlines,
-  fieldSearchText,
   filter,
   relaxFilters,
   tracks,
@@ -721,7 +728,6 @@ export {
   time,
   number,
   hours,
-  pieceLabel,
   taskLabel,
   states,
   views,
@@ -732,7 +738,6 @@ export {
   taskLaneId,
   finishDeviation,
   deadlines,
-  fieldSearchText,
   filter,
   relaxFilters,
   tracks,

@@ -1,4 +1,4 @@
-import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import RunAdoptionAPI from './RunAdoptionAPI.js';
 import React from './shared/runtime/react.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -108,7 +108,6 @@ function Dialog({
   draft,
   busy,
   submitting,
-  unconfirmed,
   externalLocked = false,
   error,
   canStart,
@@ -117,12 +116,11 @@ function Dialog({
   onClose,
   onPreview,
   onConfirm,
-  onReplay,
   onNavigate,
 }) {
   const valid = preview && preview.validation.can_adopt === true;
   const canConfirm = canStart && valid;
-  const editLocked = busy || unconfirmed || externalLocked;
+  const editLocked = busy || externalLocked;
   const bodyRef = React.useRef(null);
   const feedbackRef = React.useRef(null);
   useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef });
@@ -152,22 +150,15 @@ function Dialog({
               >
                 重新预检
               </Button>
-              <CommandAction
-                pending={unconfirmed}
+              <Button
+                icon="check"
+                className="btn primary"
                 busy={submitting}
-                locked={busy || externalLocked}
-                onReplay={onReplay}
+                disabled={busy || externalLocked || !canConfirm}
+                onClick={onConfirm}
               >
-                <Button
-                  icon="check"
-                  className="btn primary"
-                  busy={submitting}
-                  disabled={busy || externalLocked || !canConfirm}
-                  onClick={onConfirm}
-                >
-                  确认正式采用
-                </Button>
-              </CommandAction>
+                确认正式采用
+              </Button>
             </>
           )}
         </>

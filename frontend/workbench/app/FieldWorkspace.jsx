@@ -1,11 +1,12 @@
 import api from './FieldAPI.js';
-import { Button, CommandAction, ErrorBox, Feedback } from './FieldControls.jsx';
+import { Button, ErrorBox, Feedback } from './FieldControls.jsx';
 import FieldDetail from './FieldDetail.jsx';
 import FieldDraftModel from './FieldDraftModel.js';
 import FieldFiles from './FieldFiles.jsx';
 import FieldFilters from './FieldFilters.jsx';
 import FieldTable from './FieldTable.jsx';
 import { Pager, useFormErrorReveal } from './ResourceControls.jsx';
+import T from './shared/network/transport.js';
 import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
@@ -45,7 +46,7 @@ function focusAfterEditorClose(root, taskRef) {
 function ensureEntry(map, taskRef) {
   let entry = map.get(taskRef);
   if (!entry) {
-    entry = { editor: null, retained: null, taskOutOfScope: false, retiredReports: new Set() };
+    entry = { editor: null, retained: null, taskFilteredOut: false, taskDeleted: false, retiredReports: new Set() };
     map.set(taskRef, entry);
   }
   return entry;
@@ -53,7 +54,7 @@ function ensureEntry(map, taskRef) {
 
 function isEntryInactive(entry) {
   if (!entry) return false;
-  if (entry.taskOutOfScope) return true;
+  if (entry.taskDeleted) return true;
   const reportRef = entry.editor && entry.editor.reportRef;
   return Boolean(reportRef && entry.retiredReports.has(reportRef));
 }
@@ -88,33 +89,31 @@ function statusText(feedback, readState) {
     if (readState === 'error') return '本次报工已保存，现场记录刷新失败。请刷新现场记录。';
     if (readState === 'loading') return '已保存，正在自动刷新最新报工。';
     if (readState === 'checking') return '已保存，正在核对最新数据…';
-    return feedback.continuation || '已保存并刷新最新报工。';
+    return feedback.continuation || '已保存，任务列表已更新。';
   }
   const label =
     feedback.kind === 'reportVoided'
       ? '已撤销报工'
       : feedback.kind === 'fileImported'
         ? feedback.notice
-        : feedback.kind === 'progressCommitted'
-          ? PROGRESS_OUTCOME_LABELS[feedback.action]
-          : '已放弃上次未确认提交的重试';
+        : PROGRESS_OUTCOME_LABELS[feedback.action];
   if (readState === 'error') return label + '，现场记录刷新失败。请刷新现场记录。';
   if (readState === 'loading') return label + '，正在刷新现场记录。';
-  return feedback.kind === 'abandoned' ? label + '，已刷新最新现场记录。' : label + '，已刷新现场记录。';
+  return label + '，任务列表已更新。';
 }
 
 function FieldWorkspace({ onNavigate, initialContext }) {
   const [scope, setScope] = React.useState(() => api.initial(initialContext));
+  const [filterPatch, setFilterPatch] = React.useState({});
   const [querySeq, setQuerySeq] = React.useState(0);
   const scopeRef = React.useRef(scope);
   scopeRef.current = scope;
   const workspaceRef = React.useRef(null);
   const commandFeedbackRef = React.useRef(null);
-  const progressPendingRef = React.useRef(null);
-  const progressReplayRejectedRef = React.useRef(null);
   const focusReturnTaskRef = React.useRef(null);
   const seenListResultRef = React.useRef(null);
   const lastSettledRef = React.useRef(null);
+  const followRequestRef = React.useRef(null);
   const [opened, setOpened] = React.useState(initialContext.task_ref || null),
     [editor, setEditor] = React.useState(null),
     [files, setFiles] = React.useState(false);
@@ -132,12 +131,11 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const drafts = React.useRef(new Map());
   const [, renderDrafts] = React.useReducer((value) => value + 1, 0);
   const [nextDraft, setNextDraft] = React.useState(null);
-  // 最近一次实际发出命令的结构化反馈（确收结果、本笔授权或明确放弃），与后续现场记录读取正交组合。
+  // 最近一次实际发出命令的结构化反馈（确收结果与本笔授权），与后续现场记录读取正交组合。
   const [feedback, setFeedback] = React.useState(null);
-  // 现场进度明确未提交拒绝按动作归属原位展示；主动重放收到明确拒绝且原动作已卸载时在工作区会话区一次性展示终态结论。
+  const [scopeNotice, setScopeNotice] = React.useState(null);
+  // 现场进度明确未提交拒绝按动作归属原位展示。
   const [progressRejection, setProgressRejection] = React.useState(null);
-  const [progressReplayRejected, setProgressReplayRejected] = React.useState(null);
-  const [progressPendingError, setProgressPendingError] = React.useState(null);
   const progressHostRef = React.useRef(null);
   const registerProgressHost = React.useCallback((host) => {
     progressHostRef.current = host;
@@ -151,28 +149,21 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   }, []);
   function clearWorkspaceProgressRejections() {
     setProgressRejection(null);
-    setProgressReplayRejected(null);
   }
   const memory = WorkbenchHandlerMemory.useFormMemory();
   const commandApi = React.useMemo(
     () => ({
       command(kind, action, ref, body) {
         setFeedback(null);
+        setScopeNotice(null);
         setProgressRejection(null);
-        setProgressReplayRejected(null);
         return api.command(kind, action, ref, body);
       },
     }),
     [],
   );
   const session = S.useCommand(commandApi);
-  function abandonCommand(checkTaskRef = opened) {
-    if (!session.isUnconfirmed() || !session.abandon()) return false;
-    reloadAfterCommand({ kind: 'abandoned' }, { checkTaskRef });
-    return true;
-  }
-  const command = { ...session, abandon: () => abandonCommand() };
-  const progressIntent = S.useIntentKey('field-progress');
+  const command = session;
   const [progressBusy, setProgressBusy] = React.useState(false);
   const [progressDraft, setProgressDraft] = React.useState(null);
   const progressRunningRef = React.useRef(false);
@@ -183,9 +174,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       aliveRef.current = false;
     };
   }, []);
-  const progressLocked = progressBusy || progressIntent.unconfirmed;
-  const progressPending = progressIntent.unconfirmed ? progressIntent.frozen() : null;
-  const progressPendingExpired = progressIntent.replayExpired();
+  const progressLocked = progressBusy;
   const progressDraftDirty = Boolean(
     progressDraft &&
       !progressLocked &&
@@ -198,7 +187,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     subjectGuardDirty(editorInactive, Boolean(currentDraft && currentDraft.retained && currentDraft.retained.dirty), {
       done: command.phase === 'done',
       busy: command.busy,
-      unconfirmed: command.unconfirmed,
     });
   const otherDraftsDirty = Array.from(drafts.current.values()).some(
     (value) =>
@@ -211,9 +199,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     dirty: currentGuardDirty,
     message: command.busy
       ? '当前报工正在保存中，结果尚未确认；离开可能导致无法及时核对结果，确认离开吗？'
-      : command.unconfirmed
-        ? '上次报工提交结果尚未确认，离开或切换将放弃原提交核对，请先核对最新报工。'
-        : '当前报工有未保存草稿，离开页面会丢弃这些内容。',
+      : '当前报工有未保存草稿，离开页面会丢弃这些内容。',
   });
   const otherDraftsGuardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: otherDraftsDirty,
@@ -222,9 +208,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const progressGuardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: progressLocked || progressDraftDirty,
     message: progressLocked
-      ? progressPendingExpired
-        ? '上次现场进度提交尚未确认且已超过 24 小时，离开前请先刷新核对或放弃本次未确认操作。'
-        : '上次现场进度提交结果尚未确认，离开前请先重试并核对结果或放弃本次重试。'
+      ? '当前现场进度正在保存中，离开前请稍候。'
       : '当前现场进度填写有未保存内容，离开或切换会丢弃这些输入。',
   });
   const dirtyStateRef = React.useRef({
@@ -275,12 +259,20 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       const prev = drafts.current.get(taskRef);
       const activeReportRef =
         editor && editor.taskRef === taskRef ? editor.reportRef : prev && prev.editor && prev.editor.reportRef;
-      const nextOutOfScope =
-        patch.taskOutOfScope !== undefined ? Boolean(patch.taskOutOfScope) : Boolean(prev && prev.taskOutOfScope);
+      const nextFilteredOut =
+        patch.taskFilteredOut !== undefined ? Boolean(patch.taskFilteredOut) : Boolean(prev && prev.taskFilteredOut);
+      const nextDeleted =
+        patch.taskDeleted !== undefined ? Boolean(patch.taskDeleted) : Boolean(prev && prev.taskDeleted);
       const shouldRetireReport = Boolean(patch.reportRetired && activeReportRef);
       const alreadyRetired = Boolean(prev && activeReportRef && prev.retiredReports.has(activeReportRef));
-      if (!prev && !nextOutOfScope && !shouldRetireReport) return;
-      if (prev && prev.taskOutOfScope === nextOutOfScope && (!shouldRetireReport || alreadyRetired)) return;
+      if (!prev && !nextFilteredOut && !nextDeleted && !shouldRetireReport) return;
+      if (
+        prev &&
+        prev.taskFilteredOut === nextFilteredOut &&
+        prev.taskDeleted === nextDeleted &&
+        (!shouldRetireReport || alreadyRetired)
+      )
+        return;
       let nextRetired = prev ? prev.retiredReports : new Set();
       if (shouldRetireReport && !alreadyRetired) {
         nextRetired = new Set(nextRetired);
@@ -289,7 +281,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       drafts.current.set(taskRef, {
         editor: prev ? prev.editor : editor && editor.taskRef === taskRef ? editor : null,
         retained: prev ? prev.retained : null,
-        taskOutOfScope: nextOutOfScope,
+        taskFilteredOut: nextFilteredOut,
+        taskDeleted: nextDeleted,
         retiredReports: nextRetired,
       });
       renderDrafts();
@@ -298,6 +291,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   );
   function startEditor(nextEditor) {
     return runAfterProgressDraftGuard(() => {
+      setScopeNotice(null);
       clearWorkspaceProgressRejections();
       focusReturnTaskRef.current = null;
       const entry = ensureEntry(drafts.current, nextEditor.taskRef);
@@ -318,7 +312,9 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     pendingOpRef.current = null;
     focusReturnTaskRef.current = null;
     session.reset();
+    setFilterPatch({});
     setFeedback(null);
+    setScopeNotice(null);
     setProgressDraft(null);
     clearWorkspaceProgressRejections();
     setOpened(nextOpened);
@@ -336,6 +332,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const read = useQuery(
     async (signal) => {
       const requestScope = scopeRef.current;
+      const explicitFollow = requestScope === followRequestRef.current;
+      followRequestRef.current = null;
       const fresh = await api.list(requestScope, signal);
       if (signal.aborted) return fresh;
       const freshPlanRef = fresh.data && fresh.data.plan ? fresh.data.plan.plan_ref : null;
@@ -347,7 +345,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           const leave = await WorkbenchGuards.confirmLeave({ owners: dirtyStateRef.current.owners });
           if (signal.aborted) return fresh;
           if (!leave) {
-            // 用户选择留下保草稿：按原版读归档读票，留在原版的这条历史条目里；不是页内主动固定，不发布 plan_pinned。
+            // 用户选择留下保草稿：按原版读该版归档记录，留在原版的这条历史条目里；不是页内主动固定，不发布 plan_pinned。
             const heldScope = {
               ...prev.data.scope,
               plan_ref: prevPlanRef,
@@ -356,7 +354,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
               check_task_ref: openedRef.current || undefined,
               page: openedRef.current ? undefined : prev.data.page.number,
               size: prev.data.page.size,
-              snapshot_ref: undefined,
             };
             setScope(heldScope);
             const archived = await api.list(heldScope, signal);
@@ -374,6 +371,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           fresh.data &&
           fresh.data.tasks.find((task) => task.operation_ref === prevTask.operation_ref);
         resetVersionSession(matched ? matched.task_ref : null);
+      } else if (explicitFollow) {
+        setFilterPatch({});
       }
       lastSettledRef.current = fresh;
       return fresh;
@@ -381,9 +380,16 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     [querySeq],
     { keep: scope.plan_ref || null },
   );
-  const data = read.result && read.result.data,
-    snapshot = read.result && read.result.meta.snapshot_ref;
+  const data = read.result && read.result.data;
   const shownData = read.shown && read.shown.data;
+  const listReadSeqRef = React.useRef(0);
+  const countedListResultRef = React.useRef(null);
+  if (read.result && read.result !== countedListResultRef.current) {
+    countedListResultRef.current = read.result;
+    listReadSeqRef.current += 1;
+  }
+  const listReadSeq = listReadSeqRef.current;
+  const listReady = Boolean(shownData);
   React.useEffect(() => {
     if (!data || read.loading || read.error) return;
     setScope((current) => (current.page === data.page.number ? current : { ...current, page: data.page.number }));
@@ -393,10 +399,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       if (matched) setOpened(matched.task_ref);
     }
   }, [data, read.loading, read.error]);
-  const readPlan = React.useRef(scope.plan_ref);
-  if (data && !read.loading && !read.error) {
-    readPlan.current = data.scope.plan_ref;
-  }
   const captionPlan = !read.loading && !read.error && data && data.plan;
   const captionStatus =
     captionPlan &&
@@ -420,8 +422,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   );
   const selectedTask = data && data.tasks.find((task) => task.task_ref === opened);
   const displayTask = shownData && shownData.tasks.find((task) => task.task_ref === opened);
-  // 筛选器与翻页的范围：跟随当前正式计划进入时（scope.plan_ref 为空）不把本次读到的 plan_ref 反写进筛选器；
-  // 看某一版时保留 plan_ref。按依赖稳定引用，避免打开/收起工序行重置 FieldFilters 未提交输入。
+  // 筛选器与翻页的范围：跟随当前正式计划进入时（scope.plan_ref 为空）不把本次读到的 plan_ref 反写进筛选器；看某一版时保留 plan_ref。
   const viewScope = React.useMemo(() => {
     if (!data) return scope;
     if (scope.plan_ref) return data.scope;
@@ -456,34 +457,21 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       (!opened || !!selectedTask),
   );
   const blocked = command.busy || !!editor || files || !!nextDraft || command.phase === 'done' || progressLocked;
-  const baseRowBlocked = command.busy || files || !!nextDraft || command.phase === 'done' || progressBusy;
-  const rowBlocked = baseRowBlocked || progressIntent.unconfirmed;
-  const canCollapsePending = progressIntent.unconfirmed && !baseRowBlocked && !read.loading;
-  const isRowDisabled = (ref) => (rowBlocked || read.loading) && !(canCollapsePending && opened === ref);
-  const refreshBlocked =
-    command.busy || command.unconfirmed || files || !!nextDraft || command.phase === 'done' || progressLocked;
+  const rowBlocked = command.busy || files || !!nextDraft || command.phase === 'done' || progressBusy;
+  const refreshBlocked = command.busy || files || !!nextDraft || command.phase === 'done' || progressLocked;
   async function openTask(ref) {
-    if (isRowDisabled(ref)) return;
-    if (progressIntent.unconfirmed) {
-      setProgressDraft(null);
-      setOpened(null);
-      return;
-    }
+    if (rowBlocked || read.loading) return;
     const next = opened === ref ? null : ref,
       saved = next && drafts.current.get(next);
-    if (session.isUnconfirmed()) {
-      if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwner })) || !aliveRef.current) return;
-      if (!abandonCommand(next)) return;
-    } else {
-      if (
-        progressDraftDirty &&
-        (!(await WorkbenchGuards.confirmLeave({ owner: progressGuardOwner })) || !aliveRef.current)
-      )
-        return;
-      if (!session.reset()) return;
-      setFeedback(null);
-    }
+    if (
+      progressDraftDirty &&
+      (!(await WorkbenchGuards.confirmLeave({ owner: progressGuardOwner })) || !aliveRef.current)
+    )
+      return;
+    if (!session.reset()) return;
+    setFeedback(null);
     setProgressDraft(null);
+    setScopeNotice(null);
     clearWorkspaceProgressRejections();
     setOpened(next);
     setEditor(saved ? saved.editor : null);
@@ -495,26 +483,36 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       check_task_ref: checkTaskRef || undefined,
       task_ref: undefined,
       operation_ref: undefined,
-      snapshot_ref: undefined,
     }));
+  }
+  function autoSyncTask(targetTaskRef) {
+    return runAfterProgressDraftGuard(() => {
+      clearWorkspaceProgressRejections();
+      reloadScope({ checkTaskRef: targetTaskRef });
+    });
   }
   function reloadAfterCommand(nextFeedback, options) {
     setFeedback(nextFeedback);
     reloadScope(options);
   }
+  const updateFilterPatch = React.useCallback((key, value) => {
+    setFilterPatch((current) => (current[key] === value ? current : { ...current, [key]: value }));
+  }, []);
   // 用户主动切换筛选、翻页或改每页条数会清空上次命令反馈（含旧成功提示、授权与进度拒绝错误）；同次读取失败后的重读保留该次结果。
-  function navigateScope(nextScope) {
+  function navigateScope(nextScope, { resetFilterPatch = false } = {}) {
     if (blocked) return;
     const drilled = Boolean(scope.plan_ref) && !pinned;
     return runAfterProgressDraftGuard(() => {
       if (!drilled) unlockSidebar();
+      if (resetFilterPatch) setFilterPatch({});
       setFeedback(null);
+      setScopeNotice(null);
       clearWorkspaceProgressRejections();
       applyScope(nextScope);
       setOpened(null);
     });
   }
-  function filter(next) {
+  function filter(next, resetFilterPatch) {
     const clean = {
       ...next,
       task_ref: undefined,
@@ -522,10 +520,23 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       check_task_ref: undefined,
       page: 1,
       size: scope.size,
-      snapshot_ref: undefined,
     };
     if (!scope.plan_ref) delete clean.plan_ref;
-    return navigateScope(clean);
+    return navigateScope(clean, { resetFilterPatch });
+  }
+  function submitFilter() {
+    const next = { ...viewScope, ...filterPatch };
+    for (const key of ['query', 'plan_finish_date_from', 'plan_finish_date_to']) {
+      if (next[key] === '') delete next[key];
+    }
+    return filter(next, true);
+  }
+  function clearFilter() {
+    return filter(scope.plan_ref ? { plan_ref: scope.plan_ref } : {}, true);
+  }
+  function changeFilterState(state) {
+    const currentState = viewScope.state || 'all';
+    return filter({ ...viewScope, state }, state !== currentState);
   }
   function switchVersion(nextScope) {
     if (refreshBlocked || read.loading) return;
@@ -541,7 +552,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         check_task_ref: undefined,
         page: 1,
         size: scope.size,
-        snapshot_ref: undefined,
       });
     };
     if (!dirtyStateRef.current.hasDirty) {
@@ -557,40 +567,31 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     if (refreshBlocked || read.loading) return;
     return runAfterProgressDraftGuard(() => {
       unlockSidebar();
+      setScopeNotice(null);
       clearWorkspaceProgressRejections();
       setPinned(false);
       const { plan_ref: _planRef, ...followScope } = data ? data.scope : scope;
-      applyScope({
+      const next = {
         ...followScope,
         check_task_ref: opened || undefined,
         task_ref: undefined,
         operation_ref: undefined,
         page: opened ? undefined : scope.page,
         size: scope.size,
-        snapshot_ref: undefined,
-      });
+      };
+      followRequestRef.current = next;
+      applyScope(next);
     });
   }
-  function refresh() {
+  function refresh(onAccepted) {
     if (refreshBlocked) return;
     return runAfterProgressDraftGuard(() => {
+      if (onAccepted) onAccepted();
+      setScopeNotice(null);
       clearWorkspaceProgressRejections();
       if (!read.error) setFeedback(null);
       reloadScope({ keepPage: true });
     });
-  }
-  async function refreshSnapshot(frozenScope, signal) {
-    const next = {
-      ...frozenScope,
-      plan_ref: frozenScope.plan_ref || readPlan.current,
-      page: 1,
-      check_task_ref: undefined,
-      task_ref: undefined,
-      operation_ref: undefined,
-      snapshot_ref: undefined,
-    };
-    const fresh = await api.list(next, signal);
-    return fresh.meta.snapshot_ref;
   }
   const checkedOutOfScope = Boolean(
     opened && data && data.checked_task && data.checked_task.task_ref === opened && !data.checked_task.in_scope,
@@ -604,9 +605,11 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       const entry = drafts.current.get(task.task_ref);
       if (!entry) continue;
       let entryChanged = false;
-      let nextOutOfScope = entry.taskOutOfScope;
-      if (nextOutOfScope) {
-        nextOutOfScope = false;
+      let nextFilteredOut = entry.taskFilteredOut;
+      let nextDeleted = entry.taskDeleted;
+      if (nextFilteredOut || nextDeleted) {
+        nextFilteredOut = false;
+        nextDeleted = false;
         entryChanged = true;
       }
       let nextRetired = entry.retiredReports;
@@ -619,7 +622,12 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         }
       }
       if (entryChanged) {
-        drafts.current.set(task.task_ref, { ...entry, taskOutOfScope: nextOutOfScope, retiredReports: nextRetired });
+        drafts.current.set(task.task_ref, {
+          ...entry,
+          taskFilteredOut: nextFilteredOut,
+          taskDeleted: nextDeleted,
+          retiredReports: nextRetired,
+        });
         changed = true;
       }
     }
@@ -630,29 +638,58 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     ) {
       const checkedRef = viewData.checked_task.task_ref;
       const entry = ensureEntry(drafts.current, checkedRef);
-      if (!entry.taskOutOfScope) {
-        drafts.current.set(checkedRef, { ...entry, taskOutOfScope: true });
+      const nextFilteredOut = viewData.checked_task.exists_in_plan === true;
+      const nextDeleted = !nextFilteredOut;
+      if (entry.taskFilteredOut !== nextFilteredOut || entry.taskDeleted !== nextDeleted) {
+        drafts.current.set(checkedRef, { ...entry, taskFilteredOut: nextFilteredOut, taskDeleted: nextDeleted });
         changed = true;
       }
     }
     if (changed) renderDrafts();
   }, [read.result, read.loading, read.error]);
-  const openedOutOfScope = Boolean(
-    checkedOutOfScope || (opened && drafts.current.get(opened) && drafts.current.get(opened).taskOutOfScope),
+  const checkedFilteredOut = Boolean(checkedOutOfScope && data.checked_task.exists_in_plan === true);
+  const checkedDeleted = Boolean(checkedOutOfScope && data.checked_task.exists_in_plan !== true);
+  const openedEntry = opened ? drafts.current.get(opened) : null;
+  const openedDeleted = Boolean(checkedDeleted || (openedEntry && openedEntry.taskDeleted));
+  const openedFilteredOut = Boolean(
+    !openedDeleted && (checkedFilteredOut || (openedEntry && openedEntry.taskFilteredOut)),
   );
-  const editorOutOfScope = Boolean(
+  const editorEntry = editor ? drafts.current.get(editor.taskRef) : null;
+  const editorCheckedOut = Boolean(
+    editor && data && data.checked_task && data.checked_task.task_ref === editor.taskRef && !data.checked_task.in_scope,
+  );
+  const editorDeleted = Boolean(
     editor &&
-      ((drafts.current.get(editor.taskRef) && drafts.current.get(editor.taskRef).taskOutOfScope) ||
-        (data && data.checked_task && data.checked_task.task_ref === editor.taskRef && !data.checked_task.in_scope)),
+      ((editorEntry && editorEntry.taskDeleted) || (editorCheckedOut && data.checked_task.exists_in_plan !== true)),
   );
+  const editorFilteredOut = Boolean(
+    editor &&
+      !editorDeleted &&
+      ((editorEntry && editorEntry.taskFilteredOut) || (editorCheckedOut && data.checked_task.exists_in_plan === true)),
+  );
+  function locateFilteredEditorTask() {
+    if (!editor || command.busy) return;
+    const targetRef = editor.taskRef;
+    setFilterPatch({});
+    setScopeNotice(null);
+    setOpened(targetRef);
+    applyScope((current) => ({
+      ...(current.plan_ref ? { plan_ref: current.plan_ref } : {}),
+      size: current.size,
+      check_task_ref: targetRef,
+      task_ref: undefined,
+      operation_ref: undefined,
+      page: undefined,
+    }));
+  }
   async function closeEditor() {
     if (command.busy || !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
-    if (!session.reset() && !abandonCommand()) return;
+    if (!session.reset()) return;
     const closedTaskRef = editor ? editor.taskRef : opened;
     if (editor) drafts.current.delete(editor.taskRef);
     focusReturnTaskRef.current = closedTaskRef;
     setEditor(null);
-    if (openedOutOfScope) setOpened(null);
+    if (openedDeleted || openedFilteredOut) setOpened(null);
   }
   React.useEffect(() => {
     if (editor || !focusReturnTaskRef.current) return;
@@ -661,23 +698,24 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     }
   }, [editor, opened, data, read.loading, refreshBlocked]);
   // 单条报工与撤销确收（详情内嵌编辑器的结算流）：收起编辑器、用这次冻结提交的经办人记一次本机记忆（留空的没有可记的），
-  // 再按回执重读列表，已开详情随新读票重读；「保存并继续」的下一条等新详情读回后由 continueReady 核对再开。
+  // 再按回执重读列表，已开详情随 listReadSeq 递增重读；「保存并继续」的下一条等新详情读回并确认刚保存的新报工已落位后再开。
   // 文件导入由 FieldFiles 的写后读结算收口，不经这里。
   function done() {
     const meta = session.meta,
       intent = session.intent,
       receipt = session.result;
     if (!session.reset()) return;
-    if (intent.input.declared_operator) memory.confirmed(intent.input.declared_operator);
+    const operator = intent.input.declared_operator || meta?.handler;
+    if (operator) memory.confirmed(operator);
     if (editor) drafts.current.delete(editor.taskRef);
-    setNextDraft(meta && meta.continueAfter ? meta : null);
+    setNextDraft(meta?.continueAfter ? { ...meta, createdReportRef: receipt.data.rows[0].report_ref } : null);
     setEditor(null);
     reloadAfterCommand(classifyCommandOutcome(intent, receipt));
   }
   React.useEffect(() => {
     if (session.phase === 'done' && !files) done();
   }, [session.phase, files]);
-  // 报工文件导入确收后的写后读：按回执丢掉旧读票重读现场记录（展开的工序带去核对），读回后 FieldFiles 关窗并交回导入提示。
+  // 报工文件导入确收后的写后读：重读现场记录（展开的工序带去核对），读回后 FieldFiles 关窗并交回导入提示。
   function reloadAfterImport() {
     reloadScope();
     return read.reloadAndWait();
@@ -696,7 +734,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       );
       return;
     }
-    const reason = FieldDraftModel.continuation(nextDraft.previousContext, task, nextDraft);
+    const reason = FieldDraftModel.continuation(task, nextDraft);
     setNextDraft(null);
     setFeedback((current) =>
       current && current.kind === 'reportSaved'
@@ -707,11 +745,14 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   }
   React.useEffect(() => {
     if (checkedOutOfScope && !editor) {
+      if (!nextDraft) {
+        setScopeNotice(checkedDeleted ? '所选任务已不在当前计划中。' : '所选任务状态已变化，已不再符合当前筛选范围。');
+      }
       setProgressDraft(null);
       clearWorkspaceProgressRejections();
       setOpened(null);
     }
-  }, [checkedOutOfScope, editor]);
+  }, [checkedOutOfScope, checkedDeleted, editor, nextDraft]);
   React.useEffect(() => {
     if (!nextDraft || read.loading) return;
     if (read.error) {
@@ -743,11 +784,17 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const returnTarget = initialContext.return_to;
   const detailTaskRef = displayTask
     ? displayTask.task_ref
-    : opened && editor && editor.taskRef === opened && (read.loading || read.error) && !editorOutOfScope
+    : opened &&
+        editor &&
+        editor.taskRef === opened &&
+        (read.loading || read.error) &&
+        !editorDeleted &&
+        !editorFilteredOut
       ? opened
       : null;
   const detailEntry = detailTaskRef ? drafts.current.get(detailTaskRef) : null;
-  const detailOutOfScope = Boolean(detailEntry && detailEntry.taskOutOfScope);
+  const detailDeleted = Boolean(detailEntry && detailEntry.taskDeleted);
+  const detailFilteredOut = Boolean(!detailDeleted && detailEntry && detailEntry.taskFilteredOut);
   const detailReportRetired = Boolean(
     detailEntry &&
       editor &&
@@ -761,83 +808,43 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     },
     [detailTaskRef, updateTaskStatus],
   );
-  const progressReplayDisabled = progressBusy || command.busy || read.loading;
-  async function executeProgress(entry, { replay = false } = {}) {
+  async function submitProgress(payload, meta) {
+    if (progressRunningRef.current || progressBusy || command.busy || !!editor || files || !!nextDraft || read.loading)
+      return;
     progressRunningRef.current = true;
     setProgressBusy(true);
     setFeedback(null);
     clearWorkspaceProgressRejections();
-    setProgressPendingError(null);
-    const { action, operationRef, input, pauseRef } = entry.payload;
+    const requestKey = T.requestKey('field-progress');
+    const { action, operationRef, input, pauseRef } = payload;
     try {
-      if (action === 'finish_estimate') await api.finishEstimate(operationRef, input, entry.requestKey);
-      else if (action === 'register_pause') await api.registerPause(operationRef, input, entry.requestKey);
-      else await api.cancelPause(operationRef, pauseRef, entry.requestKey);
-      progressIntent.settle(null);
+      if (action === 'finish_estimate') await api.finishEstimate(operationRef, input, requestKey);
+      else if (action === 'register_pause') await api.registerPause(operationRef, input, requestKey);
+      else await api.cancelPause(operationRef, pauseRef, requestKey);
       if (!aliveRef.current) return;
-      if (entry.meta.handler) memory.confirmed(entry.meta.handler);
+      if (meta.handler) memory.confirmed(meta.handler);
       setProgressDraft(null);
       reloadAfterCommand({ kind: 'progressCommitted', action }, { keepPage: true });
     } catch (problem) {
-      progressIntent.settle(problem);
       if (aliveRef.current) {
-        if (!problem.confirmedUncommitted) {
-          setProgressPendingError(problem);
-        } else {
-          const rejection = {
-            operationRef,
-            action,
-            ...(pauseRef !== undefined ? { pauseRef } : {}),
-            error: problem,
-          };
-          if (!replay || sameProgressAction(progressHostRef.current, rejection)) {
-            setProgressRejection(rejection);
-          } else {
-            setProgressReplayRejected({ label: entry.meta.label, error: problem });
-          }
-        }
+        setProgressRejection({
+          operationRef,
+          action,
+          ...(pauseRef !== undefined ? { pauseRef } : {}),
+          error: problem,
+        });
       }
     } finally {
       progressRunningRef.current = false;
       if (aliveRef.current) setProgressBusy(false);
     }
   }
-  async function submitProgress(payload, meta) {
-    if (
-      progressRunningRef.current ||
-      progressBusy ||
-      progressIntent.isUnconfirmed() ||
-      command.busy ||
-      !!editor ||
-      files ||
-      !!nextDraft ||
-      read.loading
-    )
-      return;
-    const entry = progressIntent.acquire(null, payload, meta);
-    await executeProgress(entry);
-  }
-  async function replayProgress() {
-    if (progressRunningRef.current || progressReplayDisabled || !progressIntent.isUnconfirmed()) return;
-    await progressIntent.runReplay(
-      (entry) => executeProgress(entry, { replay: true }),
-      (problem) => setProgressPendingError(problem),
-    );
-  }
-  function abandonProgress() {
-    if (progressRunningRef.current || progressBusy || !progressIntent.isUnconfirmed()) return;
-    progressIntent.abandon();
-    setProgressPendingError(null);
-    clearWorkspaceProgressRejections();
-    setProgressDraft(null);
-    reloadAfterCommand({ kind: 'abandoned' }, { keepPage: true });
-  }
   const readState = read.loading ? 'loading' : read.error ? 'error' : nextDraft ? 'checking' : 'ready';
   const statusMessage = statusText(feedback, readState);
   const savedGrants =
     feedback && (feedback.kind === 'reportSaved' || feedback.kind === 'fileImported') ? feedback.grants : null;
   const progress = {
-    busy: progressBusy && !progressPending,
+    busy: progressBusy,
     locked: progressLocked,
     draft: progressDraft,
     rejectionFor(action) {
@@ -857,18 +864,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     scopeRef: commandFeedbackRef,
     feedbackRef: commandFeedbackRef,
     active: workspaceOwnsCommandFeedback,
-  });
-  useFormErrorReveal({
-    error: progressPendingError,
-    scopeRef: progressPendingRef,
-    feedbackRef: progressPendingRef,
-    active: Boolean(progressPending),
-  });
-  useFormErrorReveal({
-    error: progressReplayRejected ? progressReplayRejected.error : null,
-    scopeRef: progressReplayRejectedRef,
-    feedbackRef: progressReplayRejectedRef,
-    active: !progressPending && Boolean(progressReplayRejected),
   });
   return (
     <section ref={workspaceRef} className="plana field-workspace" data-field-workspace aria-label="现场记录">
@@ -912,7 +907,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
             data-field-refresh=""
             aria-label="刷新现场记录"
             disabled={refreshBlocked || read.loading}
-            onClick={refresh}
+            onClick={() => refresh()}
           />
           <Button
             transfer="import"
@@ -928,72 +923,15 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           </Button>
         </div>
       </div>
-      {workspaceOwnsCommandFeedback && (
-        <>
-          <Feedback ref={commandFeedbackRef} command={command} />
-          {command.unconfirmed && (
-            <div className="field-note" role="status">
-              <CommandAction
-                pending={command.unconfirmed}
-                busy={command.busy}
-                locked={Boolean(command.refreshing)}
-                onReplay={command.replay}
-              />
-            </div>
-          )}
-        </>
-      )}
-      {progressPending && (
-        <div ref={progressPendingRef} className="field-note" role="status" data-field-progress-pending>
-          <span>
-            {progressPendingExpired
-              ? '上次「' +
-                progressPending.meta.label +
-                '」已超过 24 小时，不能直接重发，请先刷新页面核对最新结果或放弃本次未确认操作。'
-              : '上次「' + progressPending.meta.label + '」提交结果尚未确认，请点「重试并核对结果」。'}
-          </span>
-          <ErrorBox error={progressPendingError} />
-          {progressPendingExpired ? (
-            <Button
-              icon="refresh-cw"
-              className="btn primary"
-              data-field-action="progress-refresh"
-              disabled={progressReplayDisabled}
-              onClick={() => reloadScope({ keepPage: true })}
-            >
-              刷新核对最新结果
-            </Button>
-          ) : (
-            <Button
-              icon="refresh-cw"
-              className="btn primary"
-              data-field-action="progress-replay"
-              busy={progressBusy}
-              disabled={progressReplayDisabled}
-              onClick={replayProgress}
-            >
-              重试并核对结果
-            </Button>
-          )}
-          <Button
-            className="btn danger"
-            data-field-action="progress-abandon"
-            disabled={progressBusy}
-            onClick={abandonProgress}
-          >
-            {progressPendingExpired ? '放弃本次未确认操作' : '放弃本次重试'}
-          </Button>
-        </div>
-      )}
-      {!progressPending && progressReplayRejected && (
-        <div ref={progressReplayRejectedRef} className="field-note" role="status" data-field-progress-replay-rejected>
-          <span>上次「{progressReplayRejected.label}」已被拒绝，未写入。</span>
-          <ErrorBox error={progressReplayRejected.error} />
-        </div>
-      )}
+      {workspaceOwnsCommandFeedback && <Feedback ref={commandFeedbackRef} command={command} />}
       {statusMessage && (
         <p className="field-note field-save-status" role="status">
           {statusMessage}
+        </p>
+      )}
+      {scopeNotice && (
+        <p className="field-note" data-field-scope-notice>
+          <output>{scopeNotice}</output>
         </p>
       )}
       {savedGrants && savedGrants.length > 0 && (
@@ -1005,20 +943,35 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       )}
       <FieldFilters
         scope={viewScope}
-        onChange={filter}
+        draft={filterPatch}
+        onDraftChange={updateFilterPatch}
+        onSubmit={submitFilter}
+        onClear={clearFilter}
+        onStateChange={changeFilterState}
         disabled={blocked || read.loading}
         summary={shownData && shownData.summary}
       />
       {!(files && session.phase === 'done') && <ErrorBox error={read.error} />}
-      {editorOutOfScope && editor && !detailTaskRef && (
+      {editorFilteredOut && editor && !detailTaskRef && (
         <div className="field-note field-error" role="alert">
-          <p>当前正在编辑的任务已不在当前筛选范围内，暂存编辑无法在当前列表继续。</p>
+          <p>正在编辑的任务状态已变化，已不在当前筛选范围内；您的暂存报工草稿已保留。</p>
+          <Button className="btn primary" onClick={locateFilteredEditorTask} disabled={command.busy}>
+            保留草稿并定位该任务
+          </Button>
+          <Button onClick={closeEditor} disabled={command.busy}>
+            放弃暂存草稿
+          </Button>
+        </div>
+      )}
+      {editorDeleted && editor && !detailTaskRef && (
+        <div className="field-note field-error" role="alert">
+          <p>当前正在编辑的任务已不在当前计划中，暂存编辑无法继续。</p>
           <Button onClick={closeEditor} disabled={command.busy}>
             取消暂存编辑
           </Button>
         </div>
       )}
-      {!editorOutOfScope && editor && !detailTaskRef && (
+      {!editorFilteredOut && !editorDeleted && editor && !detailTaskRef && (
         <div className="field-note" role="status">
           <span>当前有暂存报工编辑。</span>
           <Button onClick={closeEditor} disabled={command.busy}>
@@ -1050,12 +1003,12 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         loading={read.loading}
         loaded={!!shownData}
         filtered={filtered}
-        onClear={() => filter(scope.plan_ref ? { plan_ref: scope.plan_ref } : {})}
+        onClear={clearFilter}
         error={read.error}
-        onRetry={refresh}
+        onRetry={() => refresh()}
         opened={opened}
         disabled={rowBlocked || read.loading}
-        canCollapseOpened={canCollapsePending}
+        canCollapseOpened={false}
         onOpen={openTask}
       />
       <Pager
@@ -1066,32 +1019,33 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         sizeLabel="现场每页数量"
         disabled={blocked || !data}
         busy={read.loading}
-        onPage={(page) =>
-          navigateScope({ ...viewScope, check_task_ref: undefined, size: scope.size, page, snapshot_ref: snapshot })
-        }
-        onSize={(size) =>
-          navigateScope({ ...viewScope, check_task_ref: undefined, size, page: 1, snapshot_ref: snapshot })
-        }
+        onPage={(page) => navigateScope({ ...viewScope, check_task_ref: undefined, size: scope.size, page })}
+        onSize={(size) => navigateScope({ ...viewScope, check_task_ref: undefined, size, page: 1 })}
       />
-      {/* 详情的读票跟屏上列表同源：同一版本的刷新进行中沿用上一次读回的票，已开详情不断开；换版本、读取失败时随列表撤下。 */}
+      {/* 详情由屏上列表就绪态、来源版本戳与 listReadSeq 驱动：同一版本同戳刷新进行中已开详情不断开，列表读回新的一份后随 listReadSeq 递增重读；异戳或筛出转由宿主整页重读对齐。 */}
       {detailTaskRef && (
         <FieldDetail
           key={detailTaskRef}
           taskRef={detailTaskRef}
           scope={shownData ? shownData.scope : effectiveScope}
           returnContext={pageContext}
-          snapshot={read.shown && read.shown.meta.snapshot_ref}
+          listReady={listReady}
+          listReadSeq={listReadSeq}
+          listSourceStamp={read.shown ? read.shown.meta.source_stamp : null}
           listFailed={!!read.error}
+          listError={read.error}
           command={command}
           editor={editor}
           retained={detailEntry ? detailEntry.retained : undefined}
-          guardOwner={guardOwner}
-          taskOutOfScope={detailOutOfScope}
+          taskFilteredOut={detailFilteredOut}
+          taskDeleted={detailDeleted}
           reportRetired={detailReportRetired}
           onTaskStatus={onDetailTaskStatus}
+          onLocateFilteredTask={locateFilteredEditorTask}
           onDraft={retainDraft}
           nextDraft={nextDraft}
           onContinueReady={continueReady}
+          onAutoSync={autoSyncTask}
           onRefresh={refresh}
           isCurrentOfficial={Boolean(plan && plan.is_current_official)}
           refreshing={read.loading}
@@ -1104,9 +1058,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       {files && (
         <FieldFiles
           scope={effectiveScope}
-          snapshot={snapshot}
           isHistoricalPlan={isHistoricalPlan}
-          onRefreshSnapshot={refreshSnapshot}
           command={command}
           reload={reloadAfterImport}
           onImported={deliverImport}

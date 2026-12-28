@@ -308,7 +308,7 @@ function ResourceTables({
                         className="mini danger"
                         icon="trash-2"
                         reasonDisplay="tooltip"
-                        reason={disabled ? '正在处理，请稍候。' : C.listBlocked(entity.write_context, kind, 'delete')}
+                        reason={disabled ? '正在处理，请稍候。' : C.listBlocked(entity, kind, 'delete')}
                         onClick={() => onDelete(entity.ref)}
                       >
                         删除
