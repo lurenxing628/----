@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Sequence, Tuple
 
+from scripts.workbench.node_runtime import anchor_node_env
 from tools import (
     scan_dead_path_literals,
     scan_import_cycles,
@@ -80,9 +82,28 @@ FORMAL_FULL_TEST_PYTEST_ARGS = [
     "-q",
     "--tb=short",
     "-ra",
+    "--color=no",
     "-p",
     "no:cacheprovider",
 ]
+PYTEST_XDIST_ARGS: Tuple[str, ...] = ("-p", "xdist", "-n", "auto", "--dist", "loadscope")
+_GIT_REPOSITORY_LOCAL_ENV_KEYS: Tuple[str, ...] = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
 QUALITY_GATE_PYRIGHT_GATE_CONFIG = "pyrightconfig.gate.json"
 QUALITY_GATE_PYRIGHT_TOOLS_CONFIG = "pyrightconfig.tools.json"
 
@@ -154,6 +175,34 @@ SILENT_FALLBACK_EXTERNAL_IO_CALLS = frozenset(
 )
 SILENT_FALLBACK_PURE_VALUE_CALLS = frozenset({"int", "isinstance", "len", "str"})
 SILENT_FALLBACK_PURE_VALUE_METHODS = frozenset({"strip"})
+
+
+_PASSED_SUMMARY_RE = re.compile(r"\b(\d+)\s+passed\b[^\n]*\bin\s+\d+(?:\.\d+)?s\b", re.IGNORECASE)
+
+
+def xdist_available() -> bool:
+    return importlib.util.find_spec("xdist") is not None
+
+
+def build_gate_env(*, strip_git_local_env: bool = False) -> Dict[str, str]:
+    env = anchor_node_env(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.pop("APS_SKIP_QUALITY_GATE", None)
+    env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_PLUGINS", None)
+    if strip_git_local_env:
+        for key in _GIT_REPOSITORY_LOCAL_ENV_KEYS:
+            env.pop(key, None)
+    return env
+
+
+def extract_passed_test_count(output: str) -> int:
+    """从 pytest 尾段汇总提取实际通过的用例数，杜绝 --collect-only 或 -k 空跑假绿。"""
+    tail = "\n".join(str(output or "").splitlines()[-10:])
+    matches = _PASSED_SUMMARY_RE.findall(tail)
+    return int(matches[-1]) if matches else 0
 
 
 class QualityGateError(RuntimeError):
@@ -353,6 +402,7 @@ def solver_go_gate_spec(*, mode: str = "full", include_gatecheck_tests: bool = F
             "solver_go/go.sum",
             "solver_go/**/testdata/**",
             "core/infrastructure/wire_codec.py",
+            "core/models/wire_objectives_gen.py",
         ),
         tool_file_scopes=(
             "tools/run_solver_go_gate.py",
@@ -397,7 +447,6 @@ def debt_ledger_sync_spec() -> GateCheckSpec:
             "tools/quality_gate_entries.py",
             "tools/quality_gate_shared.py",
             "tools/architecture_scan_cache.py",
-            "tools/test_registry.py",
             "tools/long_gate_schema.py",
             "tools/long_gate_paths.py",
             "scripts/run_quality_gate.py",
@@ -547,6 +596,7 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
                 "core/models/objective.py",
                 "core/models/enums.py",
                 "core/services/workbench/facts/execution_projection.py",
+                "core/services/workbench/history/export.py",
                 "core/services/report/plan_labels.py",
                 "core/services/workbench/report/columns.py",
             ),

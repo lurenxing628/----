@@ -20,13 +20,13 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 if __name__ == "__main__":  # 按文件路径运行时让仓库根下的 tools 包可导入
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from scripts.workbench.build import active_style_names
 from tools.long_gate_paths import resolve_repo_root
 from tools.over_defense_comments import JsToken, js_code_tokens
 
@@ -38,9 +38,6 @@ APP_REL_DIR = "frontend/workbench/app"
 STYLES_REL_DIR = "frontend/workbench/app/styles"
 INDEX_CSS_REL = "frontend/workbench/app/styles/index.css"
 
-_INDEX_IMPORT_RE = re.compile(r'@import\s+(?:url\(\s*)?["\'](?:\./)?([^"\')]+)["\']\s*\)?\s*;')
-_STYLE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.css\Z")
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 _CUSTOM_PROP_RE = re.compile(r"--[A-Za-z0-9_-]+\Z")
 _ZERO_DURATION_RE = re.compile(r"^[+-]?(?:0+(?:\.0+)?|\.0+)m?s\Z")
 _MINIMAL_DURATION_RE = re.compile(r"^\+?0*\.010*ms\Z")
@@ -877,1452 +874,327 @@ def _parse_rule_list(
     return pos
 
 
-# --- JS/JSX 自定义属性真实写入追踪（复用 tools.over_defense_comments.js_code_tokens） ------------------
+# --- JS/JSX 受控自定义属性写入提取（复用 tools.over_defense_comments.js_code_tokens） ------------------
 
 
-_JS_OTHER_SPLIT_RE = re.compile(
-    r"===|!==|>>>=|<<=|>>=|\*\*=|&&=|\|\|=|\?\?=|>>>|=>|==|!=|<=|>=|<<|>>|\*\*|\+\+|--|&&|\|\||\?\?|[+\-*/%&|^]=|."
-)
+_JS_OTHER_SPLIT_RE = re.compile(r"===|!==|==|!=|<=|>=|=>|&&|\|\||\?\?|.")
 _JS_DECL_KW = frozenset({"const", "let", "var"})
-_JS_ASSIGN_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="})
-_JS_LOGIC_OPS = frozenset({"&&", "||", "??"})
-_JS_CMP_OPS = frozenset(
-    {"===", "!==", "==", "!=", "<=", ">=", ">", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^"}
-)
-_JS_CONT_PREV = _JS_ASSIGN_OPS | _JS_LOGIC_OPS | frozenset({"+", "-", "?", ":", "=>", "!", ",", "<"})
-_JS_CONT_NEXT = _JS_LOGIC_OPS | frozenset({"?", ":", "+", "===", "!==", "==", "!=", "<=", ">=", "=>"})
-_JS_CLOSE_TO_OPEN = {")": "(", "]": "[", "}": "{"}
-_JS_EXPR_PREFIX_KW = frozenset({"return", "throw", "new", "typeof", "void", "await", "yield"})
-_JS_PRIMITIVE_DEFINED_KW = frozenset({"null", "true", "false"})
-
-_FLOW_NORMAL = "normal"
-_FLOW_RETURN = "return"
-_FLOW_THROW = "throw"
-_FLOW_BREAK = "break"
-_FLOW_CONTINUE = "continue"
-
-_MAX_SYNTH_STR_LEN = 64
-_MAX_SNAP_DEPTH = 3
+_JS_CONTROL_KW = frozenset({"if", "while", "for", "with", "switch", "catch"})
+_JS_OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_JS_CONT_PREV = frozenset({"=", "?", ":", "&&", "||", "??", "+", "-", "!", "=>", "(", "[", "{"})
+_JS_CONT_NEXT = frozenset({"?", ":", "&&", "||", "??", ".", "?."})
 
 
-def _combine_exits(left: str, right: str) -> str:
-    """合并两条均确定退出的分支状态；保留可被外层循环消费的 break/continue。"""
-    if left == _FLOW_BREAK or right == _FLOW_BREAK:
-        return _FLOW_BREAK
-    if left == _FLOW_CONTINUE or right == _FLOW_CONTINUE:
-        return _FLOW_CONTINUE
-    return left if left == right else _FLOW_RETURN
-
-
-@dataclass(frozen=True)
-class _JsNode:
-    kind: str
-    value: str
-    line: int
-    children: Tuple[_JsNode, ...] = ()
-    raw_kind: str = ""
-
-    def is_group(self, ch: str) -> bool:
-        return self.kind == "group" and self.value == ch
-
-    def is_op(self, op: str) -> bool:
-        return self.kind == "other" and self.value == op
-
-    def is_member(self) -> bool:
-        return self.kind == "punct" and self.value in (".", "?.")
-
-
-def _static_prop_prefix(val: str) -> Optional[str]:
-    return val if val.startswith("--") and len(val) > 2 and _CUSTOM_PROP_RE.match(val) is not None else None
-
-
-def _collect_js_literals(nodes: Sequence[_JsNode]) -> FrozenSet[str]:
-    """收集源码中静态出现的字符串字面量，供有限不动点快照完整保留长字面量。"""
-    out: Set[str] = set()
-    stack: List[Sequence[_JsNode]] = [nodes]
-    while stack:
-        seq = stack.pop()
-        for node in seq:
-            if node.kind in ("str", "tpl_static", "tpl_head"):
-                out.add(node.value)
-            if node.children:
-                stack.append(node.children)
-    return frozenset(out)
-
-
-def _group_js_tokens(tokens: Sequence[JsToken]) -> Tuple[_JsNode, ...]:
-    """将共享词法流按 () / [] / {} 一次分组，并拆分粘连运算符。"""
-    stack: List[Tuple[str, int, str, List[_JsNode]]] = [("", 0, "", [])]
+def _normalize_js_tokens(tokens: Sequence[JsToken]) -> List[JsToken]:
+    out: List[JsToken] = []
     for tok in tokens:
-        if tok.kind in ("punct", "other") and tok.value in ("(", "[", "{"):
-            stack.append((tok.value, tok.line, tok.kind, []))
-        elif tok.kind in ("punct", "other") and tok.value in _JS_CLOSE_TO_OPEN:
-            wanted = _JS_CLOSE_TO_OPEN[tok.value]
-            hit = next((i for i in range(len(stack) - 1, 0, -1) if stack[i][0] == wanted), None)
-            while hit is not None and len(stack) > hit:
-                ch, ln, rk, items = stack.pop()
-                stack[-1][3].append(_JsNode("group", ch, ln, tuple(items), rk))
-        elif tok.kind == "other" and len(tok.value) > 1 and not tok.value[0].isdigit() and tok.value[0] != ".":
-            stack[-1][3].extend(_JsNode("other", p, tok.line) for p in _JS_OTHER_SPLIT_RE.findall(tok.value))
+        if tok.kind == "other" and len(tok.value) > 1:
+            for part in _JS_OTHER_SPLIT_RE.findall(tok.value):
+                out.append(JsToken("other", part, tok.line))
         else:
-            stack[-1][3].append(_JsNode(tok.kind, tok.value, tok.line))
-    while len(stack) > 1:
-        ch, ln, rk, items = stack.pop()
-        stack[-1][3].append(_JsNode("group", ch, ln, tuple(items), rk))
-    return tuple(stack[0][3])
+            out.append(tok)
+    return out
 
 
-def _split_where(nodes: Sequence[_JsNode], pred: Callable[[int, _JsNode], bool]) -> List[List[_JsNode]]:
-    parts: List[List[_JsNode]] = []
-    start = 0
-    for idx, node in enumerate(nodes):
-        if pred(idx, node):
-            parts.append(list(nodes[start:idx]))
-            start = idx + 1
-    parts.append(list(nodes[start:]))
-    return parts
+def _is_tok(tokens: Sequence[JsToken], idx: int, kind: str, value: str) -> bool:
+    return 0 <= idx < len(tokens) and tokens[idx].kind == kind and tokens[idx].value == value
 
 
-def _split_commas(nodes: Sequence[_JsNode]) -> List[List[_JsNode]]:
-    return _split_where(nodes, lambda _i, n: n.is_op(","))
+def _matching_js_close(tokens: Sequence[JsToken], open_idx: int) -> int:
+    open_val = tokens[open_idx].value
+    close_val = _JS_OPEN_TO_CLOSE[open_val]
+    depth = 1
+    i = open_idx + 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.kind in ("punct", "other"):
+            if tok.value == open_val:
+                depth += 1
+            elif tok.value == close_val:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return n
 
 
-@dataclass(frozen=True)
-class _Key:
-    strings: FrozenSet[str] = frozenset()
-    prefixes: FrozenSet[str] = frozenset()
-    unknown_str: bool = False
-    obj_exact: FrozenSet[str] = frozenset()
-    obj_prefixes: FrozenSet[str] = frozenset()
-    elem: Optional[_Key] = None
-    first: Optional[_Key] = None
-    funcs: Tuple[_JsFunction, ...] = ()
-    props: Tuple[Tuple[str, _Key], ...] = ()
-    has_unknown_props: bool = True
-    may_be_undefined: bool = False
-
-    def is_pure_undefined(self) -> bool:
-        return (
-            self.may_be_undefined
-            and not self.has_unknown_props
-            and not self.strings
-            and not self.prefixes
-            and not self.unknown_str
-            and not self.obj_exact
-            and not self.obj_prefixes
-            and self.elem is None
-            and self.first is None
-            and not self.funcs
-            and not self.props
-        )
-
-    def without_undefined(self) -> _Key:
-        if not self.may_be_undefined:
-            return self
-        return _Key(
-            strings=self.strings,
-            prefixes=self.prefixes,
-            unknown_str=self.unknown_str,
-            obj_exact=self.obj_exact,
-            obj_prefixes=self.obj_prefixes,
-            elem=self.elem,
-            first=self.first,
-            funcs=self.funcs,
-            props=self.props,
-            has_unknown_props=self.has_unknown_props,
-            may_be_undefined=False,
-        )
-
-    def prop(self, name: str) -> _Key:
-        for prop_name, prop_val in self.props:
-            if prop_name == name:
-                return prop_val
-        return _EMPTY_KEY if self.has_unknown_props else _UNDEFINED_KEY
-
-    def with_prop(self, name: str, value: _Key) -> _Key:
-        prop_map = dict(self.props)
-        prop_map[name] = value
-        obj_exact = set(self.obj_exact)
-        if _CUSTOM_PROP_RE.match(name) is not None:
-            obj_exact.add(name)
-        return _Key(
-            strings=self.strings,
-            prefixes=self.prefixes,
-            unknown_str=self.unknown_str,
-            obj_exact=frozenset(obj_exact),
-            obj_prefixes=self.obj_prefixes,
-            elem=self.elem,
-            first=self.first,
-            funcs=self.funcs,
-            props=tuple(sorted(prop_map.items())),
-            has_unknown_props=self.has_unknown_props,
-            may_be_undefined=self.may_be_undefined,
-        )
-
-    def merge(self, other: _Key) -> _Key:
-        if self is other:
-            return self
-        self_pure_undef = self.is_pure_undefined()
-        other_pure_undef = other.is_pure_undefined()
-        one_unknown = (bool(self.strings) and not other.strings and not other.prefixes and not other_pure_undef) or (
-            bool(other.strings) and not self.strings and not self.prefixes and not self_pure_undef
-        )
-        seen = {id(fn) for fn in self.funcs}
-        merged_props: Tuple[Tuple[str, _Key], ...]
-        if self.props or other.props:
-            self_map = dict(self.props)
-            other_map = dict(other.props)
-            items: List[Tuple[str, _Key]] = []
-            for key in sorted(set(self_map) | set(other_map)):
-                left_v = self_map[key] if key in self_map else self.prop(key)
-                right_v = other_map[key] if key in other_map else other.prop(key)
-                items.append((key, left_v.merge(right_v)))
-            merged_props = tuple(items)
-        else:
-            merged_props = ()
-        return _Key(
-            strings=self.strings | other.strings,
-            prefixes=self.prefixes | other.prefixes,
-            unknown_str=self.unknown_str or other.unknown_str or one_unknown,
-            obj_exact=self.obj_exact | other.obj_exact,
-            obj_prefixes=self.obj_prefixes | other.obj_prefixes,
-            elem=self.elem.merge(other.elem) if self.elem and other.elem else (self.elem or other.elem),
-            first=self.first.merge(other.first) if self.first and other.first else (self.first or other.first),
-            funcs=self.funcs + tuple(fn for fn in other.funcs if id(fn) not in seen),
-            props=merged_props,
-            has_unknown_props=self.has_unknown_props or other.has_unknown_props,
-            may_be_undefined=self.may_be_undefined or other.may_be_undefined,
-        )
+def _lookup_scope(scopes: Sequence[Dict[str, Set[str]]], name: str) -> Set[str]:
+    for scope in reversed(scopes):
+        if name in scope:
+            return scope[name]
+    return set()
 
 
-_EMPTY_KEY = _Key()
-_UNDEFINED_KEY = _Key(has_unknown_props=False, may_be_undefined=True)
-_DEFINED_KEY = _Key(has_unknown_props=False)
-
-
-def _merge_keys(values: Sequence[_Key]) -> _Key:
-    acc = values[0] if values else _EMPTY_KEY
-    for item in values[1:]:
-        acc = acc.merge(item)
-    return acc
-
-
-def _assign_obj(base: _Key, patch: _Key) -> _Key:
-    """按后覆盖前语义合并对象属性（供对象展开 {...a, ...b} 与 Object.assign 共用）。"""
-    prop_map = dict(base.props)
-    if patch.has_unknown_props:
-        patch_keys = {k for k, _ in patch.props}
-        for k in list(prop_map):
-            if k not in patch_keys:
-                prop_map[k] = prop_map[k].merge(_EMPTY_KEY)
-    for k, v in patch.props:
-        if v.is_pure_undefined() or not v.may_be_undefined or k not in prop_map:
-            prop_map[k] = v
-        else:
-            prop_map[k] = prop_map[k].merge(v.without_undefined())
-    return _Key(
-        obj_exact=base.obj_exact | patch.obj_exact,
-        obj_prefixes=base.obj_prefixes | patch.obj_prefixes,
-        props=tuple(sorted(prop_map.items())),
-        has_unknown_props=base.has_unknown_props or patch.has_unknown_props,
-    )
-
-
-def _concat_keys(left: _Key, right: _Key) -> _Key:
-    prefixes, strings, unknown = set(left.prefixes), set(), left.unknown_str
-    if left.strings:
-        if right.strings and not right.unknown_str and len(left.strings) * len(right.strings) <= 64:
-            strings = {a + b for a in left.strings for b in right.strings}
-        else:
-            prefixes.update(p for a in left.strings for p in (_static_prop_prefix(a),) if p is not None)
-            unknown = True
-    return _Key(strings=frozenset(strings), prefixes=frozenset(prefixes), unknown_str=unknown, has_unknown_props=False)
-
-
-class _Scope:
-    __slots__ = ("parent", "is_function", "bindings")
-
-    def __init__(self, parent: Optional[_Scope] = None, *, is_function: bool = False) -> None:
-        self.parent, self.is_function, self.bindings = parent, is_function, {}
-
-    def _fn_scope(self) -> _Scope:
-        cur: _Scope = self
-        while not cur.is_function and cur.parent is not None:
-            cur = cur.parent
-        return cur
-
-    def declare(self, name: str, value: _Key, *, is_var: bool = False) -> None:
-        (self._fn_scope() if is_var else self).bindings[name] = value
-
-    def assign(self, name: str, value: _Key) -> None:
-        cur: Optional[_Scope] = self
-        while cur is not None:
-            if name in cur.bindings:
-                cur.bindings[name] = value
-                return
-            cur = cur.parent
-        self._fn_scope().bindings[name] = value
-
-    def lookup_optional(self, name: str) -> Optional[_Key]:
-        cur: Optional[_Scope] = self
-        while cur is not None:
-            if name in cur.bindings:
-                return cur.bindings[name]
-            cur = cur.parent
-        return None
-
-    def lookup(self, name: str) -> _Key:
-        found = self.lookup_optional(name)
-        return found if found is not None else _EMPTY_KEY
-
-    def chain(self) -> List[_Scope]:
-        out: List[_Scope] = []
-        cur: Optional[_Scope] = self
-        while cur is not None:
-            out.append(cur)
-            cur = cur.parent
-        return out
-
-
-_ChainSnap = List[Dict[str, _Key]]
-
-
-def _snapshot_chain(chain: Sequence[_Scope]) -> _ChainSnap:
-    return [dict(scope.bindings) for scope in chain]
-
-
-def _restore_chain(chain: Sequence[_Scope], snap: _ChainSnap) -> None:
-    for scope, bindings in zip(chain, snap):
-        scope.bindings = dict(bindings)
-
-
-def _merge_snaps(snaps: Sequence[_ChainSnap]) -> _ChainSnap:
-    if len(snaps) == 1:
-        return [dict(bindings) for bindings in snaps[0]]
-    merged: _ChainSnap = []
-    for level_maps in zip(*snaps):
-        keys: Set[str] = set()
-        for mapping in level_maps:
-            keys.update(mapping.keys())
-        level_out: Dict[str, _Key] = {}
-        for key in keys:
-            present = [mapping[key] for mapping in level_maps if key in mapping]
-            level_out[key] = _merge_keys(present)
-        merged.append(level_out)
-    return merged
-
-
-def _merge_into_chain(chain: Sequence[_Scope], snaps: Sequence[_ChainSnap]) -> None:
-    _restore_chain(chain, _merge_snaps(snaps))
-
-
-def _snap_str_set(values: FrozenSet[str], literals: FrozenSet[str]) -> Tuple[Tuple[str, ...], bool]:
-    kept: List[str] = []
-    widened = False
-    for text in values:
-        if text in literals or len(text) <= _MAX_SYNTH_STR_LEN:
-            kept.append(text)
-        else:
-            widened = True
-    kept.sort()
-    return tuple(kept), widened
-
-
-def _snap_key(
-    key: _Key,
-    literals: FrozenSet[str],
-    depth: int,
-    found_fns: List[_JsFunction],
-) -> Any:
-    if depth >= _MAX_SNAP_DEPTH:
-        return ("...",)
-    strings, s_wide = _snap_str_set(key.strings, literals)
-    prefixes, p_wide = _snap_str_set(key.prefixes, literals)
-    obj_exact, oe_wide = _snap_str_set(key.obj_exact, literals)
-    obj_prefixes, op_wide = _snap_str_set(key.obj_prefixes, literals)
-    unknown_str = key.unknown_str or s_wide or p_wide
-    has_unknown_props = key.has_unknown_props or oe_wide or op_wide
-    prop_snaps: List[Tuple[str, Any]] = []
-    for prop_name, prop_val in key.props:
-        if prop_name in literals or len(prop_name) <= _MAX_SYNTH_STR_LEN:
-            prop_snaps.append((prop_name, _snap_key(prop_val, literals, depth + 1, found_fns)))
-        else:
-            has_unknown_props = True
-    elem_snap = _snap_key(key.elem, literals, depth + 1, found_fns) if key.elem is not None else None
-    first_snap = _snap_key(key.first, literals, depth + 1, found_fns) if key.first is not None else None
-    func_sites = tuple(sorted({fn.site for fn in key.funcs}))
-    found_fns.extend(key.funcs)
-    return (
-        strings,
-        prefixes,
-        unknown_str,
-        obj_exact,
-        obj_prefixes,
-        elem_snap,
-        first_snap,
-        func_sites,
-        tuple(prop_snaps),
-        has_unknown_props,
-        key.may_be_undefined,
-    )
-
-
-def _snap_scope(
-    scope: _Scope,
-    literals: FrozenSet[str],
-    found_fns: List[_JsFunction],
-) -> Tuple[Tuple[str, Any], ...]:
-    effective: Dict[str, _Key] = {}
-    cur: Optional[_Scope] = scope
-    while cur is not None:
-        for name, val in cur.bindings.items():
-            if name not in effective:
-                effective[name] = val
-        cur = cur.parent
-    return tuple((name, _snap_key(effective[name], literals, 0, found_fns)) for name in sorted(effective))
-
-
-@dataclass
-class _JsFunction:
-    site: int
-    env: _Scope
-    params: Tuple[_JsNode, ...]
-    body: Tuple[_JsNode, ...]
-    is_block: bool
-    called: bool = False
-
-    def snapshot(self, literals: FrozenSet[str]) -> Tuple[Any, ...]:
-        """提取捕获环境的有限抽象快照（工作列表按作用域身份去环，绝不暴露动态对象身份）。"""
-        found_fns: List[_JsFunction] = []
-        direct = _snap_scope(self.env, literals, found_fns)
-        seen_scopes: Set[int] = {id(self.env)}
-        queue: List[_Scope] = []
-        for sub in found_fns:
-            sid = id(sub.env)
-            if sid not in seen_scopes:
-                seen_scopes.add(sid)
-                queue.append(sub.env)
-        indirect: Set[Tuple[Tuple[str, Any], ...]] = set()
-        idx = 0
-        while idx < len(queue):
-            cur_scope = queue[idx]
-            idx += 1
-            sub_fns: List[_JsFunction] = []
-            indirect.add(_snap_scope(cur_scope, literals, sub_fns))
-            for sub in sub_fns:
-                sid = id(sub.env)
-                if sid not in seen_scopes:
-                    seen_scopes.add(sid)
-                    queue.append(sub.env)
-        return direct, frozenset(indirect)
-
-
-class _JsWrites:
-    """单一词法作用域绑定求值器：追踪表达式、函数调用与三类 CSS 自定义属性写入出口。"""
-
-    def __init__(self, exact: Set[str], prefixes: Set[str]) -> None:
-        self.exact, self.prefixes = exact, prefixes
-        self._active_calls: Set[int] = set()
-        self._pending_fns: List[_JsFunction] = []
-        self._break_snaps: List[Tuple[List[_Scope], List[_ChainSnap]]] = []
-
-    def run(self, nodes: Sequence[_JsNode]) -> None:
-        literals = _collect_js_literals(nodes)
-        self._exec_stmts(nodes, _Scope(is_function=True), None)
-        analyzed: Set[Tuple[int, Tuple[Any, ...]]] = set()
-        idx = 0
-        while idx < len(self._pending_fns):
-            fn = self._pending_fns[idx]
-            idx += 1
-            if fn.called:
-                continue
-            state = (fn.site, fn.snapshot(literals))
-            if state not in analyzed:
-                analyzed.add(state)
-                self._call_fn(fn, None)
-
-    def _reg_fn(
-        self, site: int, env: _Scope, params: Tuple[_JsNode, ...], body: Tuple[_JsNode, ...], is_block: bool
-    ) -> _JsFunction:
-        fn = _JsFunction(site, env, params, body, is_block)
-        self._pending_fns.append(fn)
-        return fn
-
-    def _call_fn(self, fn: _JsFunction, args: Optional[Sequence[_Key]]) -> _Key:
-        fn.called = True
-        if fn.site in self._active_calls:
-            return _EMPTY_KEY
-        self._active_calls.add(fn.site)
-        saved_breaks = self._break_snaps
-        self._break_snaps = []
-        try:
-            call_scope = _Scope(parent=fn.env, is_function=True)
-            if args is None:
-                self._bind_list(fn.params, lambda _i, _rest: _EMPTY_KEY, call_scope)
-            else:
-                self._bind_list(
-                    fn.params,
-                    lambda i, rest: (
-                        _Key(
-                            elem=_merge_keys(args[i:]) if args[i:] else None,
-                            first=args[i] if i < len(args) else None,
-                            has_unknown_props=False,
-                        )
-                        if rest
-                        else (args[i] if i < len(args) else _UNDEFINED_KEY)
-                    ),
-                    call_scope,
-                )
-            if not fn.is_block:
-                return self._eval_expr(fn.body, call_scope)
-            returns: List[_Key] = []
-            exit_kind = self._exec_stmts(fn.body, call_scope, returns)
-            if exit_kind == _FLOW_NORMAL:
-                returns.append(_UNDEFINED_KEY)
-            return _merge_keys(returns) if returns else _EMPTY_KEY
-        finally:
-            self._break_snaps = saved_breaks
-            self._active_calls.discard(fn.site)
-
-    def _resolve_default(self, val: _Key, default_nodes: Optional[Sequence[_JsNode]], scope: _Scope) -> _Key:
-        """统一默认值规则：仅在确定缺失或显式 undefined 时求值默认表达式，未知对象不造假默认。"""
-        if default_nodes is None or not val.may_be_undefined:
-            return val
-        default_v = self._eval_expr(default_nodes, scope)
-        if val.is_pure_undefined():
-            return default_v
-        return val.without_undefined().merge(default_v)
-
-    def _bind_list(
-        self,
-        nodes: Sequence[_JsNode],
-        val_at: Callable[[int, bool], _Key],
-        scope: _Scope,
-        *,
-        assign: bool = False,
-        is_var: bool = False,
-    ) -> None:
-        for idx, seg in enumerate(_split_commas(nodes)):
-            if not seg:
-                continue
-            is_rest = seg[0].kind == "punct" and seg[0].value == "..."
-            pos = 1 if is_rest else 0
-            if pos >= len(seg):
-                continue
-            default_nodes = seg[pos + 2 :] if pos + 2 <= len(seg) and seg[pos + 1].is_op("=") else None
-            val = val_at(idx, is_rest)
-            bound = self._resolve_default(val, default_nodes, scope)
-            self._bind_pattern(seg[pos], bound, scope, assign=assign, is_var=is_var)
-
-    def _bind_pattern(
-        self, node: _JsNode, value: _Key, scope: _Scope, *, assign: bool = False, is_var: bool = False
-    ) -> None:
-        """统一处理声明解构、形参解构、for-of/in 绑定与赋值解构；绝不将其当作样式对象字面量。"""
-        if node.kind == "ident":
-            scope.assign(node.value, value) if assign else scope.declare(node.value, value, is_var=is_var)
-        elif node.is_group("(") and len(node.children) == 1:
-            self._bind_pattern(node.children[0], value, scope, assign=assign, is_var=is_var)
-        elif node.is_group("["):
-            known_empty = not value.has_unknown_props and value.first is None and value.elem is None
-            first_v = (
-                value.first
-                if value.first is not None
-                else (value.elem if value.elem is not None else (_UNDEFINED_KEY if known_empty else _EMPTY_KEY))
-            )
-            other_v = _UNDEFINED_KEY if known_empty else _EMPTY_KEY
-            self._bind_list(
-                node.children,
-                lambda i, rest: value if rest else (first_v if i == 0 else other_v),
-                scope,
-                assign=assign,
-                is_var=is_var,
-            )
-        elif node.is_group("{"):
-            consumed: Set[str] = set()
-            for seg in _split_commas(node.children):
-                if not seg:
+def _extract_object_custom_props(tokens: Sequence[JsToken], open_idx: int, close_idx: int) -> Tuple[Set[str], Set[str]]:
+    """提取对象字面量顶层显式 `--*` 键（含 `['--x']:`）及顶层展开标识符 `...ident`。"""
+    props: Set[str] = set()
+    spreads: Set[str] = set()
+    i = open_idx + 1
+    at_entry_start = True
+    while i < close_idx:
+        tok = tokens[i]
+        if at_entry_start:
+            if tok.kind == "punct" and tok.value == "...":
+                if i + 1 < close_idx and tokens[i + 1].kind == "ident":
+                    spreads.add(tokens[i + 1].value)
+                    i += 2
+                    at_entry_start = False
                     continue
-                if seg[0].kind == "punct" and seg[0].value == "...":
-                    if len(seg) >= 2:
-                        rest_props = tuple((k, v) for k, v in value.props if k not in consumed)
-                        rest_val = _Key(
-                            props=rest_props,
-                            has_unknown_props=value.has_unknown_props,
-                            obj_exact=frozenset(k for k in value.obj_exact if k not in consumed),
-                            obj_prefixes=value.obj_prefixes,
-                        )
-                        self._bind_pattern(seg[1], rest_val, scope, assign=assign, is_var=is_var)
-                    continue
-                if seg[0].is_group("["):
-                    kv = self._eval_expr(seg[0].children, scope)
-                    if kv.strings and not kv.unknown_str:
-                        prop_val = _merge_keys([value.prop(k) for k in sorted(kv.strings)])
-                        if len(kv.strings) == 1:
-                            consumed.add(next(iter(kv.strings)))
-                    else:
-                        prop_val = _EMPTY_KEY
-                elif seg[0].kind in ("ident", "str", "other"):
-                    consumed.add(seg[0].value)
-                    prop_val = value.prop(seg[0].value)
-                else:
-                    continue
-                target, eq_pos = (seg[2], 3) if len(seg) >= 3 and seg[1].is_op(":") else (seg[0], 1)
-                default_nodes = seg[eq_pos + 1 :] if eq_pos < len(seg) and seg[eq_pos].is_op("=") else None
-                bound = self._resolve_default(prop_val, default_nodes, scope)
-                self._bind_pattern(target, bound, scope, assign=assign, is_var=is_var)
-
-    def _scan_expr_end(self, nodes: Sequence[_JsNode], start: int, *, stop_on_comma: bool) -> int:
-        pos, limit = start, len(nodes)
-        while pos < limit:
-            node = nodes[pos]
-            if node.is_op(";") or (stop_on_comma and node.is_op(",")):
-                return pos
-            if pos > start and node.kind == "ident" and node.value in ("else", "catch", "finally"):
-                return pos
-            if pos > start and node.line > nodes[pos - 1].line:
-                prev = nodes[pos - 1]
-                prev_cont = (
-                    (prev.kind == "other" and prev.value in _JS_CONT_PREV)
-                    or prev.is_member()
-                    or prev.kind == "jsx_attr"
-                    or (prev.kind == "punct" and prev.value == "...")
-                    or (prev.kind == "ident" and prev.value in ("typeof", "await", "new", "void", "delete", "in", "of"))
-                )
-                cur_cont = (
-                    node.is_member()
-                    or (node.kind == "other" and node.value in _JS_CONT_NEXT)
-                    or node.kind == "jsx_attr"
-                    or (node.is_group("{") and node.raw_kind == "other")
-                )
-                if not prev_cont and not cur_cont:
-                    return pos
-            pos += 1
-        return limit
-
-    def _match_fn(
-        self, nodes: Sequence[_JsNode], pos: int, *, require_name: bool
-    ) -> Optional[Tuple[Optional[str], int, Tuple[_JsNode, ...], Tuple[_JsNode, ...], int]]:
-        limit = len(nodes)
-        cur = (
-            pos + 1
-            if pos + 1 < limit
-            and nodes[pos].kind == "ident"
-            and nodes[pos].value == "async"
-            and nodes[pos + 1].line == nodes[pos].line
-            else pos
-        )
-        if cur >= limit or not (nodes[cur].kind == "ident" and nodes[cur].value == "function"):
-            return None
-        site = id(nodes[cur])
-        cur += 2 if cur + 1 < limit and nodes[cur + 1].is_op("*") else 1
-        name = nodes[cur].value if cur < limit and nodes[cur].kind == "ident" else None
-        cur += int(name is not None)
-        if (require_name and name is None) or cur + 1 >= limit:
-            return None
-        if nodes[cur].is_group("(") and nodes[cur + 1].is_group("{"):
-            return name, site, nodes[cur].children, nodes[cur + 1].children, cur + 2
-        return None
-
-    def _hoist_functions(self, nodes: Sequence[_JsNode], scope: _Scope) -> Dict[int, int]:
-        """在当前块/函数作用域预提升函数声明（含同行 async function），ESM 块级声明不泄漏外层。"""
-        hoisted: Dict[int, int] = {}
-        for idx, node in enumerate(nodes):
-            if node.kind != "ident" or node.value != "function":
-                continue
-            prev = nodes[idx - 1] if idx > 0 else None
-            decl_pos = (
-                idx - 1
-                if prev is not None and prev.kind == "ident" and prev.value == "async" and prev.line == node.line
-                else idx
-            )
-            before_decl = nodes[decl_pos - 1] if decl_pos > 0 else None
-            if before_decl is not None and (
-                (before_decl.kind == "other" and before_decl.value in _JS_CONT_PREV)
-                or before_decl.is_member()
-                or (before_decl.kind == "ident" and before_decl.value in _JS_EXPR_PREFIX_KW)
-            ):
-                continue
-            matched = self._match_fn(nodes, decl_pos, require_name=True)
-            if matched is not None and matched[0] is not None:
-                fn = self._reg_fn(matched[1], scope, matched[2], matched[3], True)
-                scope.declare(matched[0], _Key(funcs=(fn,), has_unknown_props=False))
-                hoisted[decl_pos] = matched[4]
-        return hoisted
-
-    def _exec_stmts(self, nodes: Sequence[_JsNode], scope: _Scope, returns: Optional[List[_Key]]) -> str:
-        hoisted = self._hoist_functions(nodes, scope)
-        pos = 0
-        while pos < len(nodes):
-            pos, exit_kind = self._exec_stmt(nodes, pos, scope, returns, hoisted)
-            if exit_kind != _FLOW_NORMAL:
-                return exit_kind
-        return _FLOW_NORMAL
-
-    def _exec_stmt(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]], hoisted: Dict[int, int]
-    ) -> Tuple[int, str]:
-        limit = len(nodes)
-        while pos < limit and nodes[pos].is_op(";"):
-            pos += 1
-        if pos >= limit:
-            return limit, _FLOW_NORMAL
-        if pos in hoisted:
-            return hoisted[pos], _FLOW_NORMAL
-        node = nodes[pos]
-        if node.is_group("{") and node.raw_kind == "punct":
-            return pos + 1, self._exec_stmts(node.children, _Scope(parent=scope), returns)
-        if node.kind == "ident":
-            kw = node.value
-            if kw == "export" and pos + 1 < limit and nodes[pos + 1].is_group("{"):
-                cur = pos + 2
-                if (
-                    cur + 1 < limit
-                    and nodes[cur].kind == "ident"
-                    and nodes[cur].value == "from"
-                    and nodes[cur + 1].kind == "str"
-                ):
-                    cur += 2
-                return (cur + 1 if cur < limit and nodes[cur].is_op(";") else cur), _FLOW_NORMAL
-            if (kw == "import" and (pos + 1 >= limit or not nodes[pos + 1].is_group("("))) or (
-                kw == "export" and pos + 1 < limit and nodes[pos + 1].is_op("*")
-            ):
-                cur = pos + 1
-                while cur < limit and not nodes[cur].is_op(";"):
-                    if nodes[cur].kind == "str":
-                        return (cur + 2 if cur + 1 < limit and nodes[cur + 1].is_op(";") else cur + 1), _FLOW_NORMAL
-                    cur += 1
-                return min(cur + 1, limit), _FLOW_NORMAL
-            if kw == "case" or (kw == "default" and pos + 1 < limit and nodes[pos + 1].is_op(":")):
-                return next((i + 1 for i in range(pos + 1, limit) if nodes[i].is_op(":")), limit), _FLOW_NORMAL
-            if kw in ("export", "default"):
-                return pos + 1, _FLOW_NORMAL
-            if kw in ("break", "continue"):
-                nxt = pos + 1
-                if nxt < limit and nodes[nxt].kind == "ident" and nodes[nxt].line == node.line:
-                    nxt += 1
-                if nxt < limit and nodes[nxt].is_op(";"):
-                    nxt += 1
-                if kw == "break" and self._break_snaps:
-                    brk_chain, brk_list = self._break_snaps[-1]
-                    brk_list.append(_snapshot_chain(brk_chain))
-                return nxt, (_FLOW_BREAK if kw == "break" else _FLOW_CONTINUE)
-            if kw == "try":
-                return self._exec_try(nodes, pos, scope, returns, hoisted)
-            if kw == "catch":
-                cur, c_scope = pos + 1, _Scope(parent=scope)
-                if cur < limit and nodes[cur].is_group("("):
-                    self._bind_list(nodes[cur].children, lambda _i, _r: _EMPTY_KEY, c_scope)
-                    cur += 1
-                if cur < limit and nodes[cur].is_group("{"):
-                    return cur + 1, self._exec_stmts(nodes[cur].children, c_scope, returns)
-                return cur, _FLOW_NORMAL
-            if kw == "finally":
-                return pos + 1, _FLOW_NORMAL
-            matched_fn = self._match_fn(nodes, pos, require_name=True)
-            if matched_fn is not None and matched_fn[0] is not None:
-                fn = self._reg_fn(matched_fn[1], scope, matched_fn[2], matched_fn[3], True)
-                scope.declare(matched_fn[0], _Key(funcs=(fn,), has_unknown_props=False))
-                return matched_fn[4], _FLOW_NORMAL
-            if kw in _JS_DECL_KW:
-                return self._exec_decl(nodes, pos, scope), _FLOW_NORMAL
-            if kw in ("return", "throw"):
-                nxt = pos + 1
-                if nxt < limit and (kw == "throw" or nodes[nxt].line == node.line) and not nodes[nxt].is_op(";"):
-                    end = self._scan_expr_end(nodes, nxt, stop_on_comma=False)
-                    val = self._eval_expr(nodes[nxt:end], scope)
-                    if kw == "return" and returns is not None:
-                        returns.append(val)
-                    end_pos = end + 1 if end < limit and nodes[end].is_op(";") else end
-                    return end_pos, (_FLOW_RETURN if kw == "return" else _FLOW_THROW)
-                if kw == "return" and returns is not None:
-                    returns.append(_UNDEFINED_KEY)
-                end_pos = nxt + 1 if nxt < limit and nodes[nxt].is_op(";") else nxt
-                return end_pos, (_FLOW_RETURN if kw == "return" else _FLOW_THROW)
-            if kw == "if" and pos + 1 < limit and nodes[pos + 1].is_group("("):
-                return self._exec_if(nodes, pos, scope, returns, hoisted)
-            if kw == "for" and pos + 1 < limit and nodes[pos + 1].is_group("("):
-                return self._exec_for(nodes, pos, scope, returns, hoisted)
-            if kw == "while" and pos + 1 < limit and nodes[pos + 1].is_group("("):
-                return self._exec_while(nodes, pos, scope, returns, hoisted)
-            if kw == "do":
-                return self._exec_do(nodes, pos, scope, returns, hoisted)
-            if kw == "switch" and pos + 1 < limit and nodes[pos + 1].is_group("("):
-                return self._exec_switch(nodes, pos, scope, returns)
-            if kw == "class":
-                cur = next((i for i in range(pos + 1, limit) if nodes[i].is_group("{")), limit)
-                if cur < limit:
-                    body = nodes[cur].children
-                    for i in range(len(body) - 1):
-                        if body[i].is_group("(") and body[i + 1].is_group("{"):
-                            self._reg_fn(id(body[i + 1]), scope, body[i].children, body[i + 1].children, True)
-                    return cur + 1, _FLOW_NORMAL
-                return limit, _FLOW_NORMAL
-        end = self._scan_expr_end(nodes, pos, stop_on_comma=False)
-        if end == pos:
-            return pos + 1, _FLOW_NORMAL
-        self._eval_expr(nodes[pos:end], scope)
-        return (end + 1 if end < limit and nodes[end].is_op(";") else end), _FLOW_NORMAL
-
-    def _exec_decl(self, nodes: Sequence[_JsNode], pos: int, scope: _Scope) -> int:
-        is_var, cur, limit = nodes[pos].value == "var", pos + 1, len(nodes)
-        while cur < limit and (nodes[cur].kind == "ident" or nodes[cur].is_group("{") or nodes[cur].is_group("[")):
-            target, cur = nodes[cur], cur + 1
-            if cur < limit and nodes[cur].is_op("="):
-                rhs_end = self._scan_expr_end(nodes, cur + 1, stop_on_comma=True)
-                self._bind_pattern(target, self._eval_expr(nodes[cur + 1 : rhs_end], scope), scope, is_var=is_var)
-                cur = rhs_end
-            else:
-                self._bind_pattern(target, _UNDEFINED_KEY, scope, is_var=is_var)
-            if cur < limit and nodes[cur].is_op(","):
-                cur += 1
-                continue
-            break
-        return cur + 1 if cur < limit and nodes[cur].is_op(";") else cur
-
-    def _exec_if(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]], hoisted: Dict[int, int]
-    ) -> Tuple[int, str]:
-        self._eval_expr(nodes[pos + 1].children, scope)
-        chain = scope.chain()
-        before = _snapshot_chain(chain)
-        after_then, then_exit = self._exec_stmt(nodes, pos + 2, scope, returns, hoisted)
-        then_snap = _snapshot_chain(chain)
-        if after_then < len(nodes) and nodes[after_then].kind == "ident" and nodes[after_then].value == "else":
-            _restore_chain(chain, before)
-            end_pos, else_exit = self._exec_stmt(nodes, after_then + 1, scope, returns, hoisted)
-            else_snap = _snapshot_chain(chain)
-        else:
-            end_pos, else_exit, else_snap = after_then, _FLOW_NORMAL, before
-        then_live = then_exit == _FLOW_NORMAL
-        else_live = else_exit == _FLOW_NORMAL
-        if then_live and else_live:
-            _merge_into_chain(chain, (then_snap, else_snap))
-            return end_pos, _FLOW_NORMAL
-        if then_live:
-            _restore_chain(chain, then_snap)
-            return end_pos, _FLOW_NORMAL
-        if else_live:
-            _restore_chain(chain, else_snap)
-            return end_pos, _FLOW_NORMAL
-        _merge_into_chain(chain, (then_snap, else_snap))
-        return end_pos, _combine_exits(then_exit, else_exit)
-
-    def _exec_for(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]], hoisted: Dict[int, int]
-    ) -> Tuple[int, str]:
-        header, loop_scope = nodes[pos + 1].children, _Scope(parent=scope)
-        chain = scope.chain()
-        before = _snapshot_chain(chain)
-        of_in = next((i for i, n in enumerate(header) if n.kind == "ident" and n.value in ("of", "in")), None)
-        if of_in is not None:
-            lhs, rhs_v = header[:of_in], self._eval_expr(header[of_in + 1 :], scope)
-            has_kw = bool(lhs and lhs[0].kind == "ident" and lhs[0].value in _JS_DECL_KW)
-            if len(lhs) > int(has_kw):
-                iter_v = (
-                    (rhs_v.elem or _EMPTY_KEY)
-                    if header[of_in].value == "of"
-                    else _Key(strings=rhs_v.obj_exact, prefixes=rhs_v.obj_prefixes, has_unknown_props=False)
-                )
-                self._bind_pattern(
-                    lhs[int(has_kw)], iter_v, loop_scope, assign=not has_kw, is_var=has_kw and lhs[0].value == "var"
-                )
-            brk_snaps: List[_ChainSnap] = []
-            self._break_snaps.append((chain, brk_snaps))
-            try:
-                end_pos, body_exit = self._exec_stmt(nodes, pos + 2, loop_scope, returns, hoisted)
-            finally:
-                self._break_snaps.pop()
-            snaps: List[_ChainSnap] = [before, *brk_snaps]
-            if body_exit not in (_FLOW_RETURN, _FLOW_THROW):
-                snaps.append(_snapshot_chain(chain))
-            _merge_into_chain(chain, snaps)
-            return end_pos, _FLOW_NORMAL
-        parts = _split_where(header, lambda _i, n: n.is_op(";"))
-        if parts and parts[0]:
-            self._exec_stmts(parts[0], loop_scope, None)
-        if len(parts) >= 2 and parts[1]:
-            self._eval_expr(parts[1], loop_scope)
-        after_init = _snapshot_chain(chain)
-        brk_snaps = []
-        self._break_snaps.append((chain, brk_snaps))
-        try:
-            end_pos, body_exit = self._exec_stmt(nodes, pos + 2, loop_scope, returns, hoisted)
-            if len(parts) >= 3 and parts[2] and body_exit in (_FLOW_NORMAL, _FLOW_CONTINUE):
-                self._eval_expr(parts[2], loop_scope)
-        finally:
-            self._break_snaps.pop()
-        snaps = [after_init, *brk_snaps]
-        if body_exit not in (_FLOW_RETURN, _FLOW_THROW):
-            snaps.append(_snapshot_chain(chain))
-        _merge_into_chain(chain, snaps)
-        return end_pos, _FLOW_NORMAL
-
-    def _exec_while(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]], hoisted: Dict[int, int]
-    ) -> Tuple[int, str]:
-        self._eval_expr(nodes[pos + 1].children, scope)
-        chain = scope.chain()
-        before = _snapshot_chain(chain)
-        brk_snaps: List[_ChainSnap] = []
-        self._break_snaps.append((chain, brk_snaps))
-        try:
-            end_pos, body_exit = self._exec_stmt(nodes, pos + 2, scope, returns, hoisted)
-        finally:
-            self._break_snaps.pop()
-        snaps: List[_ChainSnap] = [before, *brk_snaps]
-        if body_exit not in (_FLOW_RETURN, _FLOW_THROW):
-            snaps.append(_snapshot_chain(chain))
-        _merge_into_chain(chain, snaps)
-        return end_pos, _FLOW_NORMAL
-
-    def _exec_do(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]], hoisted: Dict[int, int]
-    ) -> Tuple[int, str]:
-        limit = len(nodes)
-        chain = scope.chain()
-        brk_snaps: List[_ChainSnap] = []
-        self._break_snaps.append((chain, brk_snaps))
-        try:
-            after_body, body_exit = self._exec_stmt(nodes, pos + 1, scope, returns, hoisted)
-        finally:
-            self._break_snaps.pop()
-        end_pos = after_body
-        if (
-            after_body < limit
-            and nodes[after_body].kind == "ident"
-            and nodes[after_body].value == "while"
-            and after_body + 1 < limit
-            and nodes[after_body + 1].is_group("(")
-        ):
-            if body_exit in (_FLOW_NORMAL, _FLOW_CONTINUE):
-                self._eval_expr(nodes[after_body + 1].children, scope)
-            end_pos = after_body + 2
-            if end_pos < limit and nodes[end_pos].is_op(";"):
-                end_pos += 1
-        if body_exit in (_FLOW_RETURN, _FLOW_THROW) and not brk_snaps:
-            return end_pos, body_exit
-        snaps: List[_ChainSnap] = list(brk_snaps)
-        if body_exit not in (_FLOW_RETURN, _FLOW_THROW):
-            snaps.append(_snapshot_chain(chain))
-        if snaps:
-            _merge_into_chain(chain, snaps)
-        return end_pos, _FLOW_NORMAL
-
-    def _exec_switch(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]]
-    ) -> Tuple[int, str]:
-        self._eval_expr(nodes[pos + 1].children, scope)
-        if pos + 2 >= len(nodes) or not nodes[pos + 2].is_group("{"):
-            return pos + 2, _FLOW_NORMAL
-        body = nodes[pos + 2].children
-        clauses: List[Tuple[bool, List[_JsNode], List[_JsNode]]] = []
-        i, n = 0, len(body)
-        while i < n:
-            cur = body[i]
-            if cur.kind == "ident" and cur.value == "case":
-                q_depth = 0
-                j = i + 1
-                while j < n:
-                    if body[j].is_op("?"):
-                        q_depth += 1
-                    elif body[j].is_op(":"):
-                        if q_depth == 0:
-                            break
-                        q_depth -= 1
-                    j += 1
-                clauses.append((False, list(body[i + 1 : j]), []))
-                i = min(j + 1, n)
-                continue
-            if cur.kind == "ident" and cur.value == "default" and i + 1 < n and body[i + 1].is_op(":"):
-                clauses.append((True, [], []))
+            elif tok.kind == "str" and _CUSTOM_PROP_RE.match(tok.value) and _is_tok(tokens, i + 1, "other", ":"):
+                props.add(tok.value)
                 i += 2
+                at_entry_start = False
                 continue
-            if clauses:
-                clauses[-1][2].append(cur)
-            i += 1
-        sw_scope = _Scope(parent=scope)
-        chain = sw_scope.chain()
-        before = _snapshot_chain(chain)
-        has_default = any(is_def for is_def, _, _ in clauses)
-        fallthrough: Optional[_ChainSnap] = None
-        exit_snaps: List[_ChainSnap] = []
-        non_break_exits: List[str] = []
-        for _is_def, test_nodes, stmt_nodes in clauses:
-            if test_nodes:
-                _restore_chain(chain, before)
-                self._eval_expr(test_nodes, sw_scope)
-            if fallthrough is not None:
-                _merge_into_chain(chain, (before, fallthrough))
-            else:
-                _restore_chain(chain, before)
-            brk_snaps: List[_ChainSnap] = []
-            self._break_snaps.append((chain, brk_snaps))
-            try:
-                clause_exit = self._exec_stmts(stmt_nodes, sw_scope, returns)
-            finally:
-                self._break_snaps.pop()
-            clause_snap = _snapshot_chain(chain)
-            exit_snaps.extend(brk_snaps)
-            if clause_exit == _FLOW_NORMAL:
-                fallthrough = clause_snap
-            elif clause_exit == _FLOW_BREAK:
-                if not brk_snaps:
-                    exit_snaps.append(clause_snap)
-                fallthrough = None
-            else:
-                non_break_exits.append(clause_exit)
-                fallthrough = None
-        if fallthrough is not None:
-            exit_snaps.append(fallthrough)
-        if not has_default:
-            exit_snaps.append(before)
-        if exit_snaps:
-            _merge_into_chain(chain, exit_snaps)
-            return pos + 3, _FLOW_NORMAL
-        merged_exit = non_break_exits[0] if non_break_exits else _FLOW_NORMAL
-        for item in non_break_exits[1:]:
-            merged_exit = _combine_exits(merged_exit, item)
-        return pos + 3, merged_exit
-
-    def _exec_try(
-        self, nodes: Sequence[_JsNode], pos: int, scope: _Scope, returns: Optional[List[_Key]], hoisted: Dict[int, int]
-    ) -> Tuple[int, str]:
-        limit = len(nodes)
-        chain = scope.chain()
-        before = _snapshot_chain(chain)
-        cur, try_exit = self._exec_stmt(nodes, pos + 1, scope, returns, hoisted)
-        try_snap = _snapshot_chain(chain)
-        tc_exit = try_exit
-        if cur < limit and nodes[cur].kind == "ident" and nodes[cur].value == "catch":
-            _merge_into_chain(chain, (before, try_snap))
-            cur += 1
-            c_scope = _Scope(parent=scope)
-            if cur < limit and nodes[cur].is_group("("):
-                self._bind_list(nodes[cur].children, lambda _i, _r: _EMPTY_KEY, c_scope)
-                cur += 1
-            if cur < limit and nodes[cur].is_group("{"):
-                catch_exit = self._exec_stmts(nodes[cur].children, c_scope, returns)
-                cur += 1
-            else:
-                catch_exit = _FLOW_NORMAL
-            catch_snap = _snapshot_chain(chain)
-            try_live = try_exit == _FLOW_NORMAL
-            catch_live = catch_exit == _FLOW_NORMAL
-            if try_live and catch_live:
-                _merge_into_chain(chain, (try_snap, catch_snap))
-                tc_exit = _FLOW_NORMAL
-            elif try_live:
-                _restore_chain(chain, try_snap)
-                tc_exit = _FLOW_NORMAL
-            elif catch_live:
-                _restore_chain(chain, catch_snap)
-                tc_exit = _FLOW_NORMAL
-            else:
-                _merge_into_chain(chain, (try_snap, catch_snap))
-                tc_exit = _combine_exits(try_exit, catch_exit)
-        if cur < limit and nodes[cur].kind == "ident" and nodes[cur].value == "finally":
-            cur, fin_exit = self._exec_stmt(nodes, cur + 1, scope, returns, hoisted)
-            return cur, (fin_exit if fin_exit != _FLOW_NORMAL else tc_exit)
-        return cur, tc_exit
-
-    def _eval_expr(self, nodes: Sequence[_JsNode], scope: _Scope) -> _Key:
-        while len(nodes) == 1 and nodes[0].is_group("("):
-            nodes = nodes[0].children
-        if not nodes:
-            return _EMPTY_KEY
-        comma_parts = _split_commas(nodes)
-        if len(comma_parts) > 1:
-            return [self._eval_expr(p, scope) for p in comma_parts][-1]
-        a_pos = 1 if nodes[0].kind == "ident" and nodes[0].value == "async" else 0
-        if (
-            a_pos + 2 < len(nodes)
-            and nodes[a_pos + 1].is_op("=>")
-            and (nodes[a_pos].kind == "ident" or nodes[a_pos].is_group("("))
-        ):
-            params: Tuple[_JsNode, ...] = (nodes[a_pos],) if nodes[a_pos].kind == "ident" else nodes[a_pos].children
-            body = tuple(nodes[a_pos + 2 :])
-            is_blk = len(body) == 1 and body[0].is_group("{") and body[0].raw_kind == "punct"
-            fn = self._reg_fn(id(nodes[a_pos + 1]), scope, params, body[0].children if is_blk else body, is_blk)
-            return _Key(funcs=(fn,), has_unknown_props=False)
-        for idx, node in enumerate(nodes):
-            if idx > 0 and node.kind == "other" and node.value in _JS_ASSIGN_OPS:
-                return self._eval_assign(nodes[:idx], node.value, nodes[idx + 1 :], scope)
-        q_idx, nested = -1, 0
-        for idx, node in enumerate(nodes):
-            if node.is_op("?"):
-                q_idx, nested = (idx, nested) if q_idx < 0 else (q_idx, nested + 1)
-            elif q_idx >= 0 and node.is_op(":"):
-                if nested == 0:
-                    self._eval_expr(nodes[:q_idx], scope)
-                    return self._eval_expr(nodes[q_idx + 1 : idx], scope).merge(
-                        self._eval_expr(nodes[idx + 1 :], scope)
-                    )
-                nested -= 1
-        logical = _split_where(nodes, lambda _i, n: n.kind == "other" and n.value in _JS_LOGIC_OPS)
-        if len(logical) > 1:
-            return _merge_keys([self._eval_expr(p, scope) for p in logical])
-        cmp_parts = _split_where(
-            nodes,
-            lambda i, n: (
-                i > 0
-                and nodes[i - 1].kind not in ("other", "jsx_attr")
-                and (
-                    (n.kind == "other" and (n.value in _JS_CMP_OPS or n.value == "<"))
-                    or (n.kind == "ident" and n.value in ("in", "instanceof"))
-                )
-            ),
-        )
-        if len(cmp_parts) > 1:
-            for p in cmp_parts:
-                self._eval_expr(p, scope)
-            return _DEFINED_KEY
-        plus_parts = _split_where(
-            nodes, lambda i, n: i > 0 and n.is_op("+") and nodes[i - 1].kind not in ("other", "jsx_attr")
-        )
-        if len(plus_parts) > 1:
-            acc = self._eval_expr(plus_parts[0], scope)
-            for p in plus_parts[1:]:
-                acc = _concat_keys(acc, self._eval_expr(p, scope))
-            return acc
-        first = nodes[0]
-        if first.kind == "ident" and first.value == "await":
-            return self._eval_expr(nodes[1:], scope)
-        if first.kind == "ident" and first.value == "void":
-            self._eval_expr(nodes[1:], scope)
-            return _UNDEFINED_KEY
-        if (first.kind == "other" and first.value in ("!", "~", "+", "-", "++", "--")) or (
-            first.kind == "ident" and first.value in ("typeof", "delete", "new")
-        ):
-            self._eval_expr(nodes[1:], scope)
-            return _DEFINED_KEY if first.value != "new" else _EMPTY_KEY
-        return self._eval_postfix(nodes, scope)
-
-    def _eval_assign(self, lhs: Sequence[_JsNode], op: str, rhs: Sequence[_JsNode], scope: _Scope) -> _Key:
-        rhs_v = self._eval_expr(rhs, scope)
-        while len(lhs) == 1 and lhs[0].is_group("("):
-            lhs = lhs[0].children
-        if len(lhs) == 1 and lhs[0].kind == "ident":
-            name = lhs[0].value
-            val = (
-                rhs_v
-                if op == "="
-                else _concat_keys(scope.lookup(name), rhs_v)
-                if op == "+="
-                else scope.lookup(name).merge(rhs_v)
-                if op in ("??=", "||=", "&&=")
-                else _DEFINED_KEY
-            )
-            if op in ("=", "+=", "??=", "||=", "&&="):
-                scope.assign(name, val)
-            return val
-        if op == "=" and len(lhs) == 1 and (lhs[0].is_group("{") or lhs[0].is_group("[")):
-            self._bind_pattern(lhs[0], rhs_v, scope, assign=True)
-            return rhs_v
-        if op == "=" and len(lhs) == 3 and lhs[0].kind == "ident" and lhs[1].is_member() and lhs[2].kind == "ident":
-            existing = scope.lookup_optional(lhs[0].value)
-            if existing is not None:
-                scope.assign(lhs[0].value, existing.with_prop(lhs[2].value, rhs_v))
-                return rhs_v
-        self._eval_expr(lhs, scope)
-        return rhs_v
-
-    def _eval_postfix(self, nodes: Sequence[_JsNode], scope: _Scope) -> _Key:
-        first, pos, n, val, root_ident = nodes[0], 1, len(nodes), _EMPTY_KEY, None
-        if first.is_op("<"):
-            while pos < n:
-                cur = nodes[pos]
-                if cur.kind == "jsx_attr" and pos + 1 < n and nodes[pos + 1].is_group("{"):
-                    av = self._eval_expr(nodes[pos + 1].children, scope)
-                    if cur.value == "style":
-                        self.exact.update(av.obj_exact)
-                        self.prefixes.update(av.obj_prefixes)
-                    pos += 2
-                elif cur.is_group("{") and cur.raw_kind == "other":
-                    inner = cur.children
-                    self._eval_expr(
-                        inner[1:] if inner and inner[0].kind == "punct" and inner[0].value == "..." else inner, scope
-                    )
-                    pos += 1
-                else:
-                    pos += 1
-            return _EMPTY_KEY
-        if first.is_op("`"):
-            if pos < n and nodes[pos].kind == "tpl_static":
-                val, pos = _Key(strings=frozenset((nodes[pos].value,)), has_unknown_props=False), pos + 1
-            elif pos < n and nodes[pos].kind == "tpl_head":
-                prefix = _static_prop_prefix(nodes[pos].value)
-                val, pos = (
-                    (
-                        _Key(prefixes=frozenset((prefix,)), unknown_str=True, has_unknown_props=False)
-                        if prefix is not None
-                        else _Key(unknown_str=True, has_unknown_props=False)
-                    ),
-                    pos + 1,
-                )
-                while pos < n and nodes[pos].is_group("{") and nodes[pos].raw_kind == "other":
-                    self._eval_expr(nodes[pos].children, scope)
-                    pos += 1
-        elif first.kind == "str":
-            val = _Key(strings=frozenset((first.value,)), has_unknown_props=False)
-        elif first.kind == "other" and first.value and (first.value[0].isdigit() or first.value[0] == "."):
-            val = _DEFINED_KEY
-        elif first.kind == "ident" and first.value in ("function", "async"):
-            matched = self._match_fn(nodes, 0, require_name=False)
-            if matched is not None:
-                fn = self._reg_fn(matched[1], scope, matched[2], matched[3], True)
-                val, pos = _Key(funcs=(fn,), has_unknown_props=False), matched[4]
-            else:
-                root_ident, val = first.value, scope.lookup(first.value)
-        elif first.is_group("{") and first.raw_kind == "punct":
-            val = self._eval_obj(first.children, scope)
-        elif first.is_group("["):
-            val = self._eval_arr(first.children, scope)
-        elif first.is_group("("):
-            val = self._eval_expr(first.children, scope)
-        elif first.kind == "ident":
-            root_ident = first.value
-            found = scope.lookup_optional(first.value)
-            if found is not None:
-                val = found
-            elif first.value == "undefined":
-                val = _UNDEFINED_KEY
-            elif first.value in _JS_PRIMITIVE_DEFINED_KW:
-                val = _DEFINED_KEY
-            else:
-                val = _EMPTY_KEY
-        while pos < n:
-            cur = nodes[pos]
-            if cur.is_member() and pos + 1 < n and nodes[pos + 1].kind == "ident":
-                method = nodes[pos + 1].value
-                c_idx = (
-                    pos + 3
-                    if pos + 2 < n and nodes[pos + 2].kind == "punct" and nodes[pos + 2].value == "?."
-                    else pos + 2
-                )
-                if c_idx < n and nodes[c_idx].is_group("("):
-                    val, root_ident, pos = (
-                        self._eval_method(root_ident, val, method, nodes[c_idx].children, scope),
-                        None,
-                        c_idx + 1,
-                    )
-                else:
-                    val, root_ident, pos = val.prop(method), None, pos + 2
+            elif (
+                tok.kind == "punct"
+                and tok.value == "["
+                and i + 3 < close_idx
+                and tokens[i + 1].kind == "str"
+                and _CUSTOM_PROP_RE.match(tokens[i + 1].value)
+                and _is_tok(tokens, i + 2, "punct", "]")
+                and _is_tok(tokens, i + 3, "other", ":")
+            ):
+                props.add(tokens[i + 1].value)
+                i += 4
+                at_entry_start = False
                 continue
-            if cur.kind == "punct" and cur.value == "?." and pos + 1 < n and nodes[pos + 1].is_group("("):
-                pos, cur = pos + 1, nodes[pos + 1]
-            if cur.is_group("("):
-                arg_vals = [self._eval_expr(seg, scope) for seg in _split_commas(cur.children) if seg]
-                val = _merge_keys([self._call_fn(fn, arg_vals) for fn in val.funcs]) if val.funcs else _EMPTY_KEY
-            elif cur.is_group("["):
-                idx_v = self._eval_expr(cur.children, scope)
-                is_zero = len(cur.children) == 1 and cur.children[0].is_op("0")
-                if idx_v.strings and not idx_v.unknown_str:
-                    val = _merge_keys([val.prop(k) for k in sorted(idx_v.strings)])
-                elif is_zero and (val.first is not None or val.elem is not None):
-                    val = val.first if val.first is not None else (val.elem or _EMPTY_KEY)
-                elif val.elem is not None:
-                    val = val.elem
-                else:
-                    val = _EMPTY_KEY
-            root_ident, pos = None, pos + 1
-        return val
-
-    def _eval_obj(self, children: Sequence[_JsNode], scope: _Scope) -> _Key:
-        acc = _Key(has_unknown_props=False)
-        for seg in _split_commas(children):
-            if not seg:
-                continue
-            first = seg[0]
-            if first.kind == "punct" and first.value == "...":
-                acc = _assign_obj(acc, self._eval_expr(seg[1:], scope))
-                continue
-            if len(seg) >= 3 and seg[-2].is_group("(") and seg[-1].is_group("{"):
-                head = seg[:-2]
-                if len(head) >= 2 and head[0].kind == "ident" and head[0].value == "async":
-                    head = head[1:]
-                if len(head) >= 2 and head[0].is_op("*"):
-                    head = head[1:]
-                if len(head) >= 2 and head[0].kind == "ident" and head[0].value in ("get", "set"):
-                    head = head[1:]
-                if len(head) == 1:
-                    fn = self._reg_fn(id(seg[-1]), scope, seg[-2].children, seg[-1].children, True)
-                    fn_val = _Key(funcs=(fn,), has_unknown_props=False)
-                    if head[0].is_group("["):
-                        kv = self._eval_expr(head[0].children, scope)
-                        if kv.strings and not kv.unknown_str:
-                            if len(kv.strings) == 1:
-                                acc = acc.with_prop(next(iter(kv.strings)), fn_val)
-                            else:
-                                for k in sorted(kv.strings):
-                                    acc = acc.with_prop(k, acc.prop(k).merge(fn_val))
-                        else:
-                            acc = _assign_obj(acc, _EMPTY_KEY)
-                    elif head[0].kind in ("ident", "str", "other"):
-                        acc = acc.with_prop(head[0].value, fn_val)
-                    continue
-            if first.is_group("[") and len(seg) >= 3 and seg[1].is_op(":"):
-                kv, val = self._eval_expr(first.children, scope), self._eval_expr(seg[2:], scope)
-                if "style" in kv.strings:
-                    self.exact.update(val.obj_exact)
-                    self.prefixes.update(val.obj_prefixes)
-                if kv.strings and not kv.unknown_str:
-                    if len(kv.strings) == 1:
-                        acc = acc.with_prop(next(iter(kv.strings)), val)
-                    else:
-                        for k in sorted(kv.strings):
-                            acc = acc.with_prop(k, acc.prop(k).merge(val))
-                    if kv.prefixes:
-                        acc = _Key(
-                            obj_exact=acc.obj_exact,
-                            obj_prefixes=acc.obj_prefixes | kv.prefixes,
-                            props=acc.props,
-                            has_unknown_props=acc.has_unknown_props,
-                        )
-                else:
-                    acc = _Key(
-                        obj_exact=acc.obj_exact | frozenset(s for s in kv.strings if _CUSTOM_PROP_RE.match(s)),
-                        obj_prefixes=acc.obj_prefixes | kv.prefixes,
-                        props=acc.props,
-                        has_unknown_props=True,
-                    )
-            elif len(seg) >= 3 and seg[1].is_op(":") and first.kind in ("ident", "str", "other"):
-                val = self._eval_expr(seg[2:], scope)
-                acc = acc.with_prop(first.value, val)
-                if first.kind in ("ident", "str") and first.value == "style":
-                    self.exact.update(val.obj_exact)
-                    self.prefixes.update(val.obj_prefixes)
-            elif len(seg) == 1 and first.kind == "ident":
-                val = scope.lookup(first.value)
-                acc = acc.with_prop(first.value, val)
-                if first.value == "style":
-                    self.exact.update(val.obj_exact)
-                    self.prefixes.update(val.obj_prefixes)
-        return acc
-
-    def _eval_arr(self, children: Sequence[_JsNode], scope: _Scope) -> _Key:
-        items, first_val = [], None
-        for idx, seg in enumerate(_split_commas(children)):
-            if not seg:
-                continue
-            if seg[0].kind == "punct" and seg[0].value == "...":
-                sp = self._eval_expr(seg[1:], scope)
-                item = sp.elem or _EMPTY_KEY
-                if idx == 0:
-                    first_val = sp.first if sp.first is not None else item
-            else:
-                item = self._eval_expr(seg, scope)
-                if idx == 0:
-                    first_val = item
-            items.append(item)
-        return _Key(elem=_merge_keys(items) if items else None, first=first_val, has_unknown_props=False)
-
-    def _eval_method(
-        self, root_ident: Optional[str], recv: _Key, method: str, arg_nodes: Sequence[_JsNode], scope: _Scope
-    ) -> _Key:
-        raw_args = [seg for seg in _split_commas(arg_nodes) if seg]
-        args = [self._eval_expr(seg, scope) for seg in raw_args]
-        if method == "setProperty":
-            if args:
-                self.exact.update(s for s in args[0].strings if _CUSTOM_PROP_RE.match(s) is not None)
-                self.prefixes.update(args[0].prefixes)
-            return _EMPTY_KEY
-        if root_ident == "Object":
-            if method == "freeze":
-                return args[0] if args else _EMPTY_KEY
-            if method == "assign":
-                merged = args[0] if args else _EMPTY_KEY
-                for patch in args[1:]:
-                    merged = _assign_obj(merged, patch)
-                if raw_args and len(raw_args[0]) == 1 and raw_args[0][0].kind == "ident":
-                    scope.assign(raw_args[0][0].value, merged)
-                return merged
-            if method in ("keys", "entries") and args:
-                ki = _Key(strings=args[0].obj_exact, prefixes=args[0].obj_prefixes, has_unknown_props=False)
-                item = _Key(elem=ki, first=ki, has_unknown_props=False) if method == "entries" else ki
-                return _Key(elem=item, first=item, has_unknown_props=False)
-            if method == "fromEntries" and args and args[0].elem and args[0].elem.first:
-                fv = args[0].elem.first
-                return _Key(
-                    obj_exact=frozenset(s for s in fv.strings if _CUSTOM_PROP_RE.match(s) is not None),
-                    obj_prefixes=fv.prefixes,
-                )
-            return _EMPTY_KEY
-        prop_val = recv.prop(method)
-        if prop_val.funcs:
-            return _merge_keys([self._call_fn(fn, args) for fn in prop_val.funcs])
-        elem = recv.elem if recv.elem is not None else _EMPTY_KEY
-        if method == "forEach" and args and args[0].funcs:
-            for fn in args[0].funcs:
-                self._call_fn(fn, (elem, _DEFINED_KEY, recv))
-            return _UNDEFINED_KEY
-        if method in ("map", "flatMap") and args and args[0].funcs:
-            mapped = _merge_keys([self._call_fn(fn, (elem, _DEFINED_KEY, recv)) for fn in args[0].funcs])
-            if method == "flatMap" and mapped.elem is not None:
-                mapped = mapped.elem
-            return _Key(elem=mapped, first=mapped, has_unknown_props=False)
-        if method == "filter":
-            for fn in args[0].funcs if args else ():
-                self._call_fn(fn, (elem, _DEFINED_KEY, recv))
-            return recv
-        if method == "slice":
-            return recv
-        return _EMPTY_KEY
+            at_entry_start = False
+        if tok.kind in ("punct", "other") and tok.value in _JS_OPEN_TO_CLOSE:
+            i = _matching_js_close(tokens, i) + 1
+            continue
+        if tok.kind == "other" and tok.value == ",":
+            at_entry_start = True
+        i += 1
+    return props, spreads
 
 
-def _has_css_var_write_candidate(tokens: Sequence[JsToken]) -> bool:
-    """快速词法预筛：同时具备 style/setProperty 候选与 '-' 开头字符串/模板时才展开深解析。"""
-    has_target, has_dash = False, False
-    for tok in tokens:
-        if not has_target and (
-            (tok.kind == "jsx_attr" and tok.value == "style")
-            or (tok.kind == "ident" and tok.value in ("style", "setProperty"))
-            or (tok.kind == "str" and tok.value == "style")
-        ):
-            has_target = True
-        if not has_dash and tok.kind in ("str", "tpl_static", "tpl_head") and tok.value.startswith("-"):
-            has_dash = True
-        if has_target and has_dash:
-            return True
-    return False
-
-
-def _extract_file_js_written_vars(tokens: Sequence[JsToken], exact: Set[str], prefixes: Set[str]) -> None:
-    """从单个 JS/JSX 文件的共享词法流提取三类真实写入证据（.setProperty / JSX style / 对象 style:）。"""
-    if not _has_css_var_write_candidate(tokens):
+def _extract_style_expr(
+    tokens: Sequence[JsToken],
+    start: int,
+    end: int,
+    scopes: Sequence[Dict[str, Set[str]]],
+    out: Set[str],
+) -> None:
+    """解析受控样式对象表达式：直接对象字面量、三元/逻辑分支对象与同文件单跳 `const` 标识符。"""
+    while start < end and _is_tok(tokens, start, "punct", "(") and _matching_js_close(tokens, start) == end - 1:
+        start += 1
+        end -= 1
+    if start >= end:
         return
-    _JsWrites(exact, prefixes).run(_group_js_tokens(tokens))
+    # 扫描顶层三元 `? ... : ...` 或逻辑 `&&` / `||` / `??`
+    q_idx: Optional[int] = None
+    colon_idx: Optional[int] = None
+    ternary_depth = 0
+    logic_idx: Optional[int] = None
+    logic_op = ""
+    i = start
+    while i < end:
+        tok = tokens[i]
+        if tok.kind in ("punct", "other") and tok.value in _JS_OPEN_TO_CLOSE:
+            i = _matching_js_close(tokens, i) + 1
+            continue
+        if tok.kind == "other":
+            if tok.value == "?":
+                if q_idx is None:
+                    q_idx = i
+                else:
+                    ternary_depth += 1
+            elif tok.value == ":" and q_idx is not None:
+                if ternary_depth == 0:
+                    colon_idx = i
+                    break
+                ternary_depth -= 1
+            elif q_idx is None and logic_idx is None and tok.value in ("&&", "||", "??"):
+                logic_idx = i
+                logic_op = tok.value
+        i += 1
+    if q_idx is not None and colon_idx is not None:
+        _extract_style_expr(tokens, q_idx + 1, colon_idx, scopes, out)
+        _extract_style_expr(tokens, colon_idx + 1, end, scopes, out)
+        return
+    if logic_idx is not None:
+        if logic_op in ("||", "??"):
+            _extract_style_expr(tokens, start, logic_idx, scopes, out)
+        _extract_style_expr(tokens, logic_idx + 1, end, scopes, out)
+        return
+    if (
+        tokens[start].kind in ("punct", "other")
+        and tokens[start].value == "{"
+        and _matching_js_close(tokens, start) == end - 1
+    ):
+        props, spreads = _extract_object_custom_props(tokens, start, end - 1)
+        out.update(props)
+        for name in spreads:
+            out.update(_lookup_scope(scopes, name))
+        return
+    if end == start + 1 and tokens[start].kind == "ident":
+        out.update(_lookup_scope(scopes, tokens[start].value))
 
 
-def _collect_js_written_vars(app_dir: Path) -> Tuple[Set[str], Set[str]]:
-    """收集前端生产 JS/JSX 写入的 CSS 自定义属性字面量与动态前缀。"""
+def _scan_decl_rhs_end(tokens: Sequence[JsToken], start: int) -> int:
+    n = len(tokens)
+    i = start
+    prev: Optional[JsToken] = None
+    while i < n:
+        tok = tokens[i]
+        if (
+            prev is not None
+            and tok.line > prev.line
+            and prev.value not in _JS_CONT_PREV
+            and tok.value not in _JS_CONT_NEXT
+        ):
+            return i
+        if tok.kind == "other" and tok.value in (";", ","):
+            return i
+        if tok.kind in ("punct", "other") and tok.value == "}":
+            return i
+        if tok.kind in ("punct", "other") and tok.value in _JS_OPEN_TO_CLOSE:
+            close_idx = _matching_js_close(tokens, i)
+            prev = tokens[close_idx] if close_idx < n else tok
+            i = close_idx + 1
+            continue
+        prev = tok
+        i += 1
+    return n
+
+
+def _is_empty_js_string_arg(tokens: Sequence[JsToken], start: int, end: int) -> bool:
+    """判断 setProperty 第 2 参数是否为确定的空字符串字面量（'' / "" / ``）或空参。"""
+    if start >= end:
+        return True
+    if end == start + 1:
+        return tokens[start].kind == "str" and tokens[start].value == ""
+    return (
+        end == start + 2
+        and _is_tok(tokens, start, "other", "`")
+        and tokens[start + 1].kind == "tpl_static"
+        and tokens[start + 1].value == ""
+    )
+
+
+def _find_top_level_comma(tokens: Sequence[JsToken], start: int, end: int) -> int:
+    i = start
+    while i < end:
+        tok = tokens[i]
+        if tok.kind in ("punct", "other") and tok.value in _JS_OPEN_TO_CLOSE:
+            i = _matching_js_close(tokens, i) + 1
+            continue
+        if tok.kind == "other" and tok.value == ",":
+            return i
+        i += 1
+    return end
+
+
+def _extract_file_js_written_vars(text: str, exact: Set[str]) -> None:
+    """从单个 JS/JSX 源码提取三类受控自定义属性写入（.setProperty / JSX style / 非解构 style:）。"""
+    if "--" not in text or ("style" not in text and "setProperty" not in text):
+        return
+    tokens = _normalize_js_tokens(js_code_tokens(text))
+    n = len(tokens)
+    scopes: List[Dict[str, Set[str]]] = [{}]
+    brace_destructuring: List[bool] = [False]
+    paren_params: List[bool] = []
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        # 形态 1：成员调用 .setProperty('--literal', value[, priority]) / ?.setProperty(...)
+        # 排除缺第 2 参数或第 2 参数为确定空串字面量的清理调用。
+        if (
+            tok.kind == "punct"
+            and tok.value in (".", "?.")
+            and i + 4 < n
+            and tokens[i + 1].kind == "ident"
+            and tokens[i + 1].value == "setProperty"
+            and _is_tok(tokens, i + 2, "punct", "(")
+            and tokens[i + 3].kind == "str"
+            and _CUSTOM_PROP_RE.match(tokens[i + 3].value) is not None
+            and (tokens[i + 4].value in (",", ")"))
+        ):
+            close_idx = _matching_js_close(tokens, i + 2)
+            if tokens[i + 4].value == ",":
+                arg2_end = _find_top_level_comma(tokens, i + 5, close_idx)
+                if not _is_empty_js_string_arg(tokens, i + 5, arg2_end):
+                    exact.add(tokens[i + 3].value)
+            i = close_idx + 1
+            continue
+        # 形态 2：JSX style={...}
+        if tok.kind == "jsx_attr" and tok.value == "style" and i + 1 < n and tokens[i + 1].value == "{":
+            close_idx = _matching_js_close(tokens, i + 1)
+            _extract_style_expr(tokens, i + 2, close_idx, scopes, exact)
+            i = close_idx + 1
+            continue
+        # 同文件单跳绑定：const/let/var name = <obj_or_ternary_expr>
+        if (
+            tok.kind == "ident"
+            and tok.value in _JS_DECL_KW
+            and i + 2 < n
+            and tokens[i + 1].kind == "ident"
+            and _is_tok(tokens, i + 2, "other", "=")
+        ):
+            rhs_end = _scan_decl_rhs_end(tokens, i + 3)
+            bound_props: Set[str] = set()
+            _extract_style_expr(tokens, i + 3, rhs_end, scopes, bound_props)
+            if bound_props:
+                scopes[-1][tokens[i + 1].value] = bound_props
+            else:
+                scopes[-1].pop(tokens[i + 1].value, None)
+        # 形态 3：非解构对象属性 style: { '--x': ... }
+        if (
+            not brace_destructuring[-1]
+            and tok.kind == "ident"
+            and tok.value == "style"
+            and _is_tok(tokens, i + 1, "other", ":")
+            and i + 2 < n
+            and tokens[i + 2].kind in ("punct", "other")
+            and tokens[i + 2].value == "{"
+        ):
+            close_idx = _matching_js_close(tokens, i + 2)
+            _extract_style_expr(tokens, i + 2, close_idx + 1, scopes, exact)
+            i = close_idx + 1
+            continue
+        if tok.kind == "punct" and tok.value == "(":
+            close_p = _matching_js_close(tokens, i)
+            prev_is_ctrl = i > 0 and tokens[i - 1].kind == "ident" and tokens[i - 1].value in _JS_CONTROL_KW
+            is_params = close_p + 1 < n and (
+                _is_tok(tokens, close_p + 1, "other", "=>")
+                or (_is_tok(tokens, close_p + 1, "punct", "{") and not prev_is_ctrl)
+            )
+            paren_params.append(is_params)
+        elif tok.kind == "punct" and tok.value == ")":
+            if paren_params:
+                paren_params.pop()
+        elif tok.kind in ("punct", "other") and tok.value == "{":
+            close_b = _matching_js_close(tokens, i)
+            in_params = bool(paren_params and paren_params[-1])
+            prev_is_decl = i > 0 and tokens[i - 1].kind == "ident" and tokens[i - 1].value in _JS_DECL_KW
+            after_is_assign = close_b + 1 < n and _is_tok(tokens, close_b + 1, "other", "=")
+            brace_destructuring.append(brace_destructuring[-1] or in_params or prev_is_decl or after_is_assign)
+            scopes.append({})
+        elif tok.kind in ("punct", "other") and tok.value == "}":
+            if len(brace_destructuring) > 1:
+                brace_destructuring.pop()
+            if len(scopes) > 1:
+                scopes.pop()
+        i += 1
+
+
+def _collect_js_written_vars(app_dir: Path) -> Set[str]:
+    """收集前端生产 JS/JSX 写入的 CSS 自定义属性字面量。"""
     exact: Set[str] = set()
-    prefixes: Set[str] = set()
-    if not app_dir.is_dir():
-        return exact, prefixes
     for path in sorted(p for p in app_dir.rglob("*") if p.is_file() and p.suffix in (".js", ".jsx")):
-        tokens = js_code_tokens(path.read_text(encoding="utf-8"))
-        _extract_file_js_written_vars(tokens, exact, prefixes)
-    return exact, prefixes
+        _extract_file_js_written_vars(path.read_text(encoding="utf-8"), exact)
+    return exact
 
 
 # --- 活跃样式清单与主入口 -----------------------------------------------------------------------------
 
 
 def load_active_style_rel_paths(repo_root: str) -> List[str]:
-    """按 scripts/workbench/build.py 同口径解析 styles/index.css 的活跃 CSS 相对路径列表。"""
+    """复用 scripts/workbench/build.py 的 styles/index.css 活跃样式表解析清单。"""
     root = Path(os.path.abspath(repo_root))
     styles_dir = root / STYLES_REL_DIR
-    index_file = styles_dir / "index.css"
-    if not index_file.is_file():
-        raise ValueError(f"缺少活跃样式入口：{INDEX_CSS_REL}")
-    raw = index_file.read_text(encoding="utf-8")
-    imported = _INDEX_IMPORT_RE.findall(_CSS_COMMENT_RE.sub("", raw))
-    if (
-        not imported
-        or any(name == "index.css" or _STYLE_NAME_RE.match(name) is None for name in imported)
-        or len(imported) != len(set(imported))
-    ):
-        raise ValueError(f"{INDEX_CSS_REL} 的 @import 清单必须为显式且唯一的 CSS 文件名")
+    imported = active_style_names(styles_dir)
     rel_paths: List[str] = []
     for name in imported:
         style_path = styles_dir / name
@@ -2345,14 +1217,12 @@ def scan(repo_root: str) -> Dict[str, Any]:
             tokens = _tokenize_css(handle.read())
         _parse_rule_list(rel_path, tokens, 0, (), defined_vars, var_refs, findings, stop_on_rbrace=False)
 
-    js_exact_vars, js_var_prefixes = _collect_js_written_vars(Path(root) / APP_REL_DIR)
+    js_exact_vars = _collect_js_written_vars(Path(root) / APP_REL_DIR)
 
     for ref in var_refs:
         if ref.has_fallback:
             continue
         if ref.var_name in defined_vars or ref.var_name in js_exact_vars:
-            continue
-        if any(ref.var_name.startswith(prefix) for prefix in js_var_prefixes):
             continue
         findings.append(
             Finding(

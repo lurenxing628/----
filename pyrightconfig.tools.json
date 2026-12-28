@@ -74,8 +74,6 @@
     "tools/dead_code_usage/values.py",
     "tools/dead_code_usage/walker.py",
     "tools/scan_py38plus_syntax.py",
-    "tools/test_registry.py",
-    "tools/test_registry_data.py",
     "tests/conftest.py",
     "tests/app_runtime/test_frontend_offline_static_assets.py",
     "scripts/workbench/asset_sources.py",

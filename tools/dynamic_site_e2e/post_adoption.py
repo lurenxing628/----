@@ -96,7 +96,7 @@ def _dispatch_outsourcing(
         }
         preview = client.post(BASE + "/outsourcing/receipts/preview", {"input": payload})["data"]
         require(preview["can_confirm"] is True, f"外协发出预览不允许提交：{preview}")
-        receipt = client.command(BASE + "/outsourcing/receipts", preview["write_context"], preview["input"])
+        receipt = client.command_preview(BASE + "/outsourcing/receipts", preview["preview_ref"])
         require(
             receipt["result"] == "committed" and receipt["data"]["confirmedState"] == "in_transit",
             f"外协发出没有提交为 in_transit：{receipt}",
@@ -189,33 +189,47 @@ def _verify_reports_and_calibration(
             f"/reports/downtime 与 5 条有效停机无冲突事实不一致：{dt_rows}",
         )
 
-        # 4. /analytics?topic=records：核 4 条报工与精确工时
+        # 4. /analytics?topic=records：核 5 条报工（含第 5 笔开放尾单）与精确工时
         records_doc = client.get(BASE + "/analytics?" + urlencode({"topic": "records", "size": 50}))
         record_rows = records_doc["rows"]
         require(
-            records_doc["page"]["total"] == len(record_rows) == len(changes.facts) == 4,
-            f"/analytics?topic=records 报工条数不是 4：{records_doc['page']}",
+            records_doc["page"]["total"] == len(record_rows) == len(changes.facts) == 5,
+            f"/analytics?topic=records 报工条数不是 5：{records_doc['page']}",
         )
         actual_records = {
             row["report_ref"]: (
                 row["operation_ref"],
                 row["completed_quantity"],
-                Decimal(str(row["effective_processing_hours"])),
+                None if row["effective_processing_hours"] is None else Decimal(str(row["effective_processing_hours"])),
+                row["actual_end"],
             )
             for row in record_rows
         }
         expected_records = {
-            fact.report_ref: (fact.operation_ref, fact.quantity, fact.effective_hours) for fact in changes.facts
+            fact.report_ref: (
+                fact.operation_ref,
+                fact.quantity,
+                fact.effective_hours,
+                None if fact.actual_end is None else fact.actual_end.isoformat(),
+            )
+            for fact in changes.facts
         }
         require(
             actual_records == expected_records,
-            f"/analytics?topic=records 明细与 4 笔报工不一致：{actual_records} != {expected_records}",
+            f"/analytics?topic=records 明细与 5 笔报工不一致：{actual_records} != {expected_records}",
+        )
+        open_tail = changes.open_tail_fact
+        open_tail_row = next(row for row in record_rows if row["report_ref"] == open_tail.report_ref)
+        require(
+            open_tail_row["actual_end"] is None and open_tail_row["event_time"] == open_tail.actual_start.isoformat(),
+            f"/analytics?topic=records 开放尾单时间口径不符：{open_tail_row}",
         )
 
         # 5. /calibration?status=has_samples：核 1.99 / 1.19 两条有效完工样本及详情
         cal_query = {"status": "has_samples", "size": 50}
         cal_doc = client.document(BASE + "/calibration?" + urlencode(cal_query))
-        cal_token = cal_doc["meta"]["snapshot_ref"]
+        cal_as_of = cal_doc["meta"]["as_of"]
+        cal_stamp = cal_doc["meta"]["source_stamp"]
         cal_items = cal_doc["data"]["items"]
         expected_cal_facts = {
             fact.report_ref: fact for fact in changes.facts if fact.kind in ("complete", "other_machine")
@@ -237,7 +251,7 @@ def _verify_reports_and_calibration(
                 + "/calibration/"
                 + item["suggestion_ref"]
                 + "?"
-                + urlencode({**cal_query, "snapshot_ref": cal_token})
+                + urlencode({**cal_query, "as_of": cal_as_of, "source_stamp": cal_stamp})
             )
             eligible_samples = [sample for sample in detail["samples"] if sample["eligible"] is True]
             require(len(eligible_samples) == 1, f"校准详情有效样本数不是 1：{detail['samples']}")
@@ -256,7 +270,7 @@ def _verify_reports_and_calibration(
 
         facts.append(f"超期{len(overdue_rows)} 利用率{len(util_counts)}资源 停机0冲突")
         facts.append(
-            "复盘报工4条 校准有效样本2（{}h/{}h）".format(
+            "复盘报工5条 校准有效样本2（{}h/{}h）".format(
                 changes.fact("complete").effective_hours, changes.fact("other_machine").effective_hours
             )
         )
@@ -322,13 +336,17 @@ def _downtime_and_withdraw(
     with summary.step("C4.4", "撤出批次 + 多表面 1→0 与底盘扣减核验") as facts:
         detail = client.get(BASE + "/entities/batch/" + batch_ref)
         require(
-            detail["write_context"]["capabilities"]["batch.withdraw"] is True,
-            f"批次 {batch_id} 不允许撤出：{detail['write_context']}",
+            detail["capabilities"]["batch.withdraw"] is True,
+            f"批次 {batch_id} 不允许撤出：{detail['blocked_reasons']}",
         )
-        receipt = client.command(
+        receipt = client.command_plain(
             BASE + "/entities/batch/" + batch_ref + "/withdraw",
-            detail["write_context"],
-            {"declared_operator": DECLARED, "reason": "[动态现场闭环] 撤出批次验证停机冲突隔离"},
+            {
+                "expected_batch_revision": detail["revision"],
+                "expected_plan_version": detail["plan_membership"]["version"],
+                "declared_operator": DECLARED,
+                "reason": "[动态现场闭环] 撤出批次验证停机冲突隔离",
+            },
         )
         require(receipt["result"] == "committed", f"撤出批次未提交：{receipt}")
 

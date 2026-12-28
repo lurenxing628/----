@@ -22,12 +22,12 @@ from .model import CodeRoles, FunctionRecord, UsageEvidence, rel_join
 from .scope import CLASS, COMPREHENSION, FUNCTION, MODULE, Scope, build_scopes
 from .source_ast import (
     Span2D,
-    char_to_utf16_col,
     identifier_span_utf16,
     is_always_true_test,
     parse_source,
     runtime_if_branches,
-    utf16_col,
+    scip_occ_span,
+    scip_position_encoding,
 )
 
 SCIP_INDEX = os.path.join(".codestable", "checkup", "latest", "scip", "index.scip")
@@ -274,42 +274,6 @@ def _git_head(repo_root: str) -> str:
     if proc.returncode != 0:
         raise ScipUsageError("git_head_failed", "无法读取当前 git HEAD。", [proc.stderr.strip()])
     return proc.stdout.strip()
-
-
-def _position_encoding(doc: Dict) -> str:
-    raw = doc.get("position_encoding")
-    if raw is None:
-        raw = doc.get("positionEncoding")
-    if raw in (1, "UTF8CodeUnitOffsetFromLineStart"):
-        return "utf8"
-    if raw in (3, "UTF32CodeUnitOffsetFromLineStart"):
-        return "utf32"
-    return "utf16"
-
-
-def _col_to_utf16(lines: Sequence[str], line_no: int, col: int, encoding: str) -> Optional[int]:
-    if encoding == "utf16":
-        return col
-    if line_no < 1 or line_no > len(lines):
-        return None
-    if encoding == "utf8":
-        return utf16_col(lines[line_no - 1], col)
-    return char_to_utf16_col(lines[line_no - 1], col)
-
-
-def _occ_span(occ: Dict, encoding: str, lines: Sequence[str]) -> Optional[Span2D]:
-    rng = occ.get("range")
-    if not rng or len(rng) not in (3, 4):
-        return None
-    if len(rng) == 3:
-        start_line, start_raw, end_line, end_raw = int(rng[0]) + 1, int(rng[1]), int(rng[0]) + 1, int(rng[2])
-    else:
-        start_line, start_raw, end_line, end_raw = int(rng[0]) + 1, int(rng[1]), int(rng[2]) + 1, int(rng[3])
-    start_col = _col_to_utf16(lines, start_line, start_raw, encoding)
-    end_col = _col_to_utf16(lines, end_line, end_raw, encoding)
-    if start_col is None or end_col is None:
-        return None
-    return (start_line, start_col), (end_line, end_col)
 
 
 def _is_attr_chain(node: ast.expr) -> bool:
@@ -2188,7 +2152,7 @@ def _register_doc_definitions(
     seen_defs: Dict[_SymbolKey, Set[Tuple[str, Span2D]]],
     allowed_keys: Optional[Set[_SymbolKey]] = None,
 ) -> None:
-    encoding = _position_encoding(doc)
+    encoding = scip_position_encoding(doc)
     for occ in doc.get("occurrences") or ():
         symbol = str(occ.get("symbol") or "")
         if not symbol:
@@ -2196,7 +2160,7 @@ def _register_doc_definitions(
         sym_key = _symbol_key(path, symbol)
         if allowed_keys is not None and sym_key not in allowed_keys:
             continue
-        span = _occ_span(occ, encoding, layout.lines)
+        span = scip_occ_span(occ, encoding, layout.lines)
         if span is None:
             continue
         entry = layout.defs_by_span.get(span)
@@ -2319,7 +2283,7 @@ def _collect_references(
         layout = layout_cache.get(path)
         if layout is None:
             continue
-        encoding = _position_encoding(doc)
+        encoding = scip_position_encoding(doc)
         for occ in doc.get("occurrences") or ():
             if _roles(occ) & DEFINITION_ROLE:
                 continue
@@ -2327,7 +2291,7 @@ def _collect_references(
             candidates = defs_by_symbol.get(_symbol_key(path, symbol))
             if not candidates:
                 continue
-            span = _occ_span(occ, encoding, layout.lines)
+            span = scip_occ_span(occ, encoding, layout.lines)
             if span is None or span in layout.defs_by_span:
                 continue
             site = layout.ref_sites.get(span)

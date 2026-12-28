@@ -12,14 +12,22 @@ from .frames import Frame, LoopExits, Snapshot, TryFinallyFrame
 from .model import CALLBACK, DECORATOR
 from .program import (
     ATTR,
+    CACHED_PROPERTY,
     CLASSMETHOD,
     GENERATED_INIT,
+    GETTER,
     METHOD,
     STATIC,
     ClassInfo,
     FunctionInfo,
 )
-from .protocols import BINARY_OPERATORS, EXTERNAL_CALLBACKS, SUBSCRIPT_MEMBERS, TRUTH
+from .protocols import (
+    BINARY_OPERATORS,
+    EXTERNAL_CALLBACK_PROPERTIES,
+    EXTERNAL_CALLBACKS,
+    SUBSCRIPT_MEMBERS,
+    TRUTH,
+)
 from .solver import class_attr_key, field_default_key, field_factory_key, field_key, param_key, return_key
 from .source_ast import OVERLOAD_EXTERNAL_SYMBOLS, is_always_true_test, iter_signature_annotations, runtime_if_branches
 from .type_hints import annotation_values, type_comment_values
@@ -760,7 +768,7 @@ def _class_def(w: Walker, node: ast.AST) -> None:
 
 
 def _invoke_class_callbacks(w: Walker, cls: ClassInfo) -> None:
-    """类的混合 MRO 上有登记的外部基类时，经唯一成员提供者调用回调方法。"""
+    """类的混合 MRO 上有登记的外部基类时，经唯一成员提供者调用回调方法或读取回调 property。"""
     seen_ext = set()
     for mro in cls.mros:
         for ext_base in mro:
@@ -768,11 +776,16 @@ def _invoke_class_callbacks(w: Walker, cls: ClassInfo) -> None:
                 continue
             seen_ext.add(ext_base)
             callback_names = EXTERNAL_CALLBACKS.get(ext_base)
-            if not callback_names:
-                continue
-            for name in sorted(callback_names):
-                for member in w.program.resolve_members(cls.cid, name):
-                    w.invoke_member(CALLBACK, member, Inst(cls.cid), cls.node, detail=ext_base)
+            if callback_names:
+                for name in sorted(callback_names):
+                    for member in w.program.resolve_members(cls.cid, name):
+                        w.invoke_member(CALLBACK, member, Inst(cls.cid), cls.node, detail=ext_base)
+            property_names = EXTERNAL_CALLBACK_PROPERTIES.get(ext_base)
+            if property_names:
+                for name in sorted(property_names):
+                    for member in w.program.resolve_members(cls.cid, name):
+                        if member.kind in (GETTER, CACHED_PROPERTY) and member.getter is not None:
+                            w.call_member(CALLBACK, member.getter, Inst(cls.cid), cls.node, detail=ext_base)
 
 
 def _raise(w: Walker, node: ast.AST) -> None:

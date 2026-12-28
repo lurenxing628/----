@@ -3,9 +3,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-LONG_GATE_CACHE_DIR_REL = os.path.join("evidence", "QualityGate", "long_gate").replace("\\", "/")
-LONG_GATE_RESULTS_DIR_NAME = "results"
-LONG_GATE_LOGS_DIR_NAME = "logs"
 LEDGER_REL = "开发文档/技术债务治理台账.md"
 
 

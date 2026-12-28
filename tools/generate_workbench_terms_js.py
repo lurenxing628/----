@@ -15,10 +15,27 @@ from pathlib import Path
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from core.models import workbench_outsourcing, workbench_terms
-from core.models.enums import RETENTION_REASON_VALUES
+from core.models.enums import (
+    BATCH_PRIORITY_LABELS,
+    BATCH_STATUS_LABELS,
+    MACHINE_DOWNTIME_REASON_LABELS,
+    MERGE_MODE_LABELS,
+    OP_TYPE_CATEGORY_LABELS,
+    READY_STATUS_LABELS,
+    RETENTION_REASON_VALUES,
+    SKILL_LEVEL_LABELS,
+    SOURCE_TYPE_LABELS,
+    YES_NO_LABELS,
+)
 from core.models.objective import OBJECTIVE_SPECS
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL
 from core.services.workbench.facts.execution_projection import DATA_QUALITY_TEXT, EXECUTION_STATE_TEXT
+from core.services.workbench.history.export import (
+    HISTORY_FIELD_LABELS,
+    HISTORY_PAIR_STATE_LABELS,
+    HISTORY_SCORE_FIELD_LABELS,
+    HISTORY_TIME_BASIS_LABELS,
+)
 from core.services.workbench.report.columns import DEFAULT_REPORT_TOPIC, REPORT_TOPICS
 from scripts.workbench.node_runtime import select_node_runtime
 from tools.long_gate_paths import resolve_repo_root
@@ -100,6 +117,19 @@ def _explicit_exports() -> List[Tuple[str, str]]:
         ("OBJECTIVE_LABELS", {key: spec.candidate_label for key, spec in OBJECTIVE_SPECS.items()}),
         ("EXECUTION_STATE_TEXT", EXECUTION_STATE_TEXT),
         ("DATA_QUALITY_TEXT", DATA_QUALITY_TEXT),
+        ("BATCH_PRIORITY_LABELS", BATCH_PRIORITY_LABELS),
+        ("READY_STATUS_LABELS", READY_STATUS_LABELS),
+        ("BATCH_STATUS_LABELS", BATCH_STATUS_LABELS),
+        ("SOURCE_TYPE_LABELS", SOURCE_TYPE_LABELS),
+        ("MERGE_MODE_LABELS", MERGE_MODE_LABELS),
+        ("YES_NO_LABELS", YES_NO_LABELS),
+        ("SKILL_LEVEL_LABELS", SKILL_LEVEL_LABELS),
+        ("OP_TYPE_CATEGORY_LABELS", OP_TYPE_CATEGORY_LABELS),
+        ("MACHINE_DOWNTIME_REASON_LABELS", MACHINE_DOWNTIME_REASON_LABELS),
+        ("HISTORY_PAIR_STATE_LABELS", HISTORY_PAIR_STATE_LABELS),
+        ("HISTORY_TIME_BASIS_LABELS", HISTORY_TIME_BASIS_LABELS),
+        ("HISTORY_FIELD_LABELS", HISTORY_FIELD_LABELS),
+        ("HISTORY_SCORE_FIELD_LABELS", HISTORY_SCORE_FIELD_LABELS),
     )
 
     exports: List[Tuple[str, str]] = [(name, _freeze_mapping(mapping)) for name, mapping in mapping_specs]

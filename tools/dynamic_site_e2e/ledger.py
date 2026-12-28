@@ -26,7 +26,7 @@ from .readouts import SOURCE_KINDS, norm_cell
 from .report import Summary
 
 _EPOCH = datetime(1970, 1, 1)
-#: Schedule 42 列中除自增 id、内部 op_id、写入时间戳 created_at 外的全部 39 个可映射业务列。
+#: Schedule 41 列中除自增 id、内部 op_id、写入时间戳 created_at 外的全部 38 个可映射业务列。
 _SCHEDULE_BUSINESS_COLUMNS: Tuple[str, ...] = (
     "version",
     "task_ref",
@@ -34,7 +34,6 @@ _SCHEDULE_BUSINESS_COLUMNS: Tuple[str, ...] = (
     "op_code",
     "batch_id",
     "batch_priority",
-    "piece_id",
     "seq",
     "op_type_name",
     "op_type_ref",
@@ -51,7 +50,6 @@ _SCHEDULE_BUSINESS_COLUMNS: Tuple[str, ...] = (
     "remaining_quantity",
     "batch_quantity",
     "quantity_basis",
-    "quantity_reason",
     "machine_id",
     "machine_ref",
     "machine_label",
@@ -66,6 +64,7 @@ _SCHEDULE_BUSINESS_COLUMNS: Tuple[str, ...] = (
     "entry_report_ref",
     "exit_report_ref",
     "pause_ref",
+    "continuation_report_ref",
     "first_actual_start_us",
 )
 
@@ -103,8 +102,13 @@ def _v3_schedule_rows(
     blueprint: Mapping[str, Any],
     changes: FieldChanges,
 ) -> int:
-    """Reconcile all 39 business columns of every v3 ``Schedule`` row (including withdrawn batch) against pre-withdrawal
+    """Reconcile all 38 business columns of every v3 ``Schedule`` row (including withdrawn batch) against pre-withdrawal
     snapshots, blueprint standards, and field facts."""
+    ddl_cols = [row[1] for row in conn.execute("PRAGMA table_info(Schedule)").fetchall()]
+    require(
+        len(ddl_cols) == 41 and set(ddl_cols) - {"id", "op_id", "created_at"} == set(_SCHEDULE_BUSINESS_COLUMNS),
+        f"Schedule DDL 列集与对账白名单不一致：{len(ddl_cols)} 列",
+    )
     v3_doc = v3["document"]["data"]
     v3_tasks = v3_doc["tasks"]
     cand_by_op = {row["operation_ref"]: row for row in v3["candidate"]["workspace"]["data"]["tasks"]}
@@ -114,7 +118,8 @@ def _v3_schedule_rows(
     batch_part = {b["business_code"]: b["part_code"] for b in blueprint["batches"]}
     batch_part[changes.urgent["business_code"]] = changes.urgent["part_code"]
     part_ops = {(p["business_code"], op["seq"]): op for p in blueprint["parts"] for op in p["operations"]}
-    fact_by_op = {fact.operation_ref: fact for fact in changes.facts}
+    closed_by_op = {fact.operation_ref: fact for fact in changes.closed_facts}
+    open_tail = changes.open_tail_fact
 
     expected_by_op: Dict[str, Tuple[Any, ...]] = {}
     for task in v3_tasks:
@@ -129,36 +134,45 @@ def _v3_schedule_rows(
             unit_us: Optional[int] = admit_work_us(bp_op["unit_hours"], field="unit_hours", label="单件工时")
         else:
             setup_us, unit_us = None, None
-        fact = fact_by_op.get(op_ref)
+        fact = closed_by_op.get(op_ref)
         if fact is None:
-            basis_kind, entry_ref, exit_ref, pause_ref, first_actual_us = "planned", None, None, None, None
+            basis_kind, entry_ref, exit_ref, pause_ref, continuation_ref, first_actual_us = (
+                "planned",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         elif fact.kind in ("complete", "other_machine"):
             basis_kind = "execution_seed"
             entry_ref = fact.report_ref
             exit_ref = fact.report_ref
             pause_ref = None
+            continuation_ref = None
             first_actual_us = None
         elif fact.kind == "continuation":
             basis_kind = "planned"
             entry_ref = None
             exit_ref = None
             pause_ref = None
+            continuation_ref = open_tail.report_ref
             first_actual_us = _microseconds(fact.actual_start)
         else:
             basis_kind = "planned"
             entry_ref = None
             exit_ref = None
             pause_ref = changes.pause_ref
+            continuation_ref = None
             first_actual_us = _microseconds(fact.actual_start)
         m_ref, o_ref, s_ref = task["machine_ref"], task["operator_ref"], task["supplier_ref"]
         expected_by_op[op_ref] = (
             3,
             task["task_ref"],
             op_ref,
-            operation_code(task["batch_id"], task["sequence"], task["piece_id"]),
+            operation_code(task["batch_id"], task["sequence"]),
             task["batch_id"],
             batch_priority[task["batch_id"]],
-            task["piece_id"],
             task["sequence"],
             task["process_label"],
             cand["process_type_ref"],
@@ -175,7 +189,6 @@ def _v3_schedule_rows(
             task["remaining_quantity"],
             task["batch_quantity"],
             task["quantity_basis"],
-            task["quantity_reason"],
             None if m_ref is None else res_code["machine", m_ref],
             m_ref,
             task["machine_label"],
@@ -190,6 +203,7 @@ def _v3_schedule_rows(
             entry_ref,
             exit_ref,
             pause_ref,
+            continuation_ref,
             first_actual_us,
         )
 
@@ -297,7 +311,7 @@ def _frozen_segments(conn: sqlite3.Connection, seed: Mapping[str, Any], changes:
             operator_labels[fact.operator_ref],
             fact.report_ref,
         )
-        for fact in changes.facts
+        for fact in changes.closed_facts
     )
     counts: List[int] = []
     for version in (1, 2, 3):
@@ -338,23 +352,23 @@ def _external_contexts(
 ) -> int:
     """BatchExternalContexts merged rows match the blueprint's 12 merged group instances (27 members)."""
     rows = conn.execute(
-        "SELECT o.batch_id, o.piece_id, r.ref, c.group_ref, c.merge_mode "
+        "SELECT o.batch_id, r.ref, c.group_ref, c.merge_mode "
         "FROM BatchExternalContexts c "
         "JOIN BatchOperations o ON o.id = c.operation_id "
         "JOIN WorkbenchPlanSourceRefs r ON r.source_key = CAST(o.id AS TEXT) AND r.active = 1"
     ).fetchall()
-    db_groups: Dict[Tuple[str, Optional[str], str], Set[str]] = defaultdict(set)
-    for batch_id, piece_id, op_ref, group_ref, merge_mode in rows:
+    db_groups: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+    for batch_id, op_ref, group_ref, merge_mode in rows:
         if merge_mode == "merged":
             require(group_ref is not None, f"合并外协上下文缺少 group_ref：{op_ref}")
-            db_groups[batch_id, piece_id, group_ref].add(op_ref)
+            db_groups[batch_id, group_ref].add(op_ref)
         else:
             require(group_ref is None, f"单道外协上下文不应带 group_ref：{op_ref} ({merge_mode})")
-    expected_groups: Dict[Tuple[str, Optional[str], str], Set[str]] = defaultdict(set)
-    for (batch_id, piece_id, op_ref), gkey in merged_external_groups.items():
-        expected_groups[batch_id, piece_id, gkey].add(op_ref)
-    db_partition = {(b, p, frozenset(ops)) for (b, p, _), ops in db_groups.items()}
-    exp_partition = {(b, p, frozenset(ops)) for (b, p, _), ops in expected_groups.items()}
+    expected_groups: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+    for (batch_id, op_ref), gkey in merged_external_groups.items():
+        expected_groups[batch_id, gkey].add(op_ref)
+    db_partition = {(b, frozenset(ops)) for (b, _), ops in db_groups.items()}
+    exp_partition = {(b, frozenset(ops)) for (b, _), ops in expected_groups.items()}
     require(
         db_partition == exp_partition,
         f"BatchExternalContexts 合并外协组与蓝图不一致：库 {len(db_partition)} 组 / 蓝图 {len(exp_partition)} 组",
@@ -363,7 +377,8 @@ def _external_contexts(
 
 
 def _reports(conn: sqlite3.Connection, changes: FieldChanges, v1_plan_ref: str) -> int:
-    """The four reports as submitted, reconciling ``report_ref`` and exact Decimal ``effective_processing_hours``."""
+    """The five reports as submitted (four closed plus one open continuation tail), reconciling ``report_ref``
+    and exact Decimal ``effective_processing_hours``."""
     raw_rows = conn.execute(
         "SELECT report_ref, operation_ref, recorded_against_task_ref, recorded_against_plan_ref, completed_quantity,"
         " effective_processing_hours, actual_start, actual_end, actual_machine_ref, actual_operator_ref"
@@ -376,7 +391,7 @@ def _reports(conn: sqlite3.Connection, changes: FieldChanges, v1_plan_ref: str) 
             r[2],
             r[3],
             r[4],
-            Decimal(r[5]),
+            None if r[5] is None else Decimal(r[5]),
             r[6],
             r[7],
             r[8],
@@ -393,13 +408,13 @@ def _reports(conn: sqlite3.Connection, changes: FieldChanges, v1_plan_ref: str) 
             fact.quantity,
             fact.effective_hours,
             fact.actual_start.isoformat(),
-            fact.actual_end.isoformat(),
+            None if fact.actual_end is None else fact.actual_end.isoformat(),
             fact.machine_ref,
             fact.operator_ref,
         )
         for fact in changes.facts
     )
-    require(actual == expected, f"报工台账与提交的 4 笔报工（含 report_ref 与两位小数工时）对不上：{actual}")
+    require(actual == expected, f"报工台账与提交的 5 笔报工（含开放尾单、report_ref 与两位小数工时）对不上：{actual}")
     wip = changes.fact("continuation")
     paused = changes.fact("paused")
     estimates = conn.execute("SELECT operation_ref, estimated_finish_at FROM OperationFinishEstimates").fetchall()
@@ -594,7 +609,6 @@ def _decision_process_model(
                     label["batch_label"],
                     label["sequence"],
                     label["process_label"],
-                    label["piece_id"],
                 )
             )
         for index, member in enumerate(sc["complete_batch_refs"], 1):
@@ -604,7 +618,6 @@ def _decision_process_model(
                     SCOPE_MEMBER_KIND_LABELS["complete_batch"],
                     index,
                     batch_labels[member],
-                    None,
                     None,
                     None,
                 )
@@ -644,15 +657,16 @@ def reconcile_ledger(
             reports = _reports(conn, changes, v1["plan"]["plan_ref"])
             active_dts = _downtimes_and_active_clearance(conn, blueprint, downtimes, closure["withdrawal"]["batch_id"])
             _outsourcing_and_withdrawal(conn, closure["outsourcing"], closure["withdrawal"])
-            runs = conn.execute("SELECT run_ref, state FROM WorkbenchRunJobs ORDER BY accepted_at").fetchall()
+            runs = conn.execute("SELECT run_ref, state, run_seq FROM WorkbenchRunJobs ORDER BY run_seq").fetchall()
             require(
-                [ref for ref, _state in runs] == [v1["run"]["run_ref"], v3["run"]["run_ref"]]
-                and all(state in ("complete", "partial") for _ref, state in runs),
+                [ref for ref, _state, _seq in runs] == [v1["run"]["run_ref"], v3["run"]["run_ref"]]
+                and [seq for _ref, _state, seq in runs] == [1, 2]
+                and all(state in ("complete", "partial") for _ref, state, _seq in runs),
                 f"排产运行记录不符：{runs}",
             )
             scope_members = _decision_process_model(conn, v3["run"]["run_ref"], readout)
         facts.append(
-            "排程行 {}(v3全39列{}行) 件数 {}".format(
+            "排程行 {}(v3全38列{}行) 件数 {}".format(
                 "/".join(map(str, counts)), v3_full_rows, "/".join(map(str, version_pieces))
             )
         )

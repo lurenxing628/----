@@ -18,7 +18,7 @@ from .site_targets import ShiftCalendar, SiteIndex, cascade_target
 def _draft(client: SampleClient, plan_ref: str) -> str:
     value = {"base": {"plan_ref": plan_ref}}
     preview = client.post(BASE + "/trial/drafts/preview", value)["data"]
-    return client.command(BASE + "/trial/drafts", preview["write_context"], value)["data"]["draft_ref"]
+    return client.command_preview(BASE + "/trial/drafts", preview["preview_ref"])["data"]["draft_ref"]
 
 
 def _row(draft: Dict[str, Any], operation_ref: str) -> Dict[str, Any]:
@@ -32,10 +32,11 @@ def _drag(
     the re-read draft and how many successors moved."""
     row = _row(draft, operation_ref)
     require(row["edit_context"]["can_change"] is True, "试调行不可拖动：{}".format(row["edit_context"]))
-    receipt = client.command(
+    receipt = client.command_plain(
         path + "/change",
-        draft["write_context"],
         {
+            "expected_draft_revision": draft["revision"],
+            "expected_plan_version": draft["baseline"]["version"],
             "task_ref": row["task_ref"],
             "machine_ref": row["machine_ref"],
             "operator_ref": row["operator_ref"],
@@ -97,17 +98,22 @@ def adopt_trial(
         )
         facts.append("草稿校验 {}".format(draft["validation"]["constraints_status"]))
     with summary.step("C1", "保存方案 + 采用预览 + 发布 v2") as facts:
-        saved = client.command(path + "/save", draft["write_context"], {"name": "动态现场闭环 · 余段续做与拖动顺延"})[
-            "data"
-        ]
+        saved = client.command_plain(
+            path + "/save",
+            {
+                "expected_draft_revision": draft["revision"],
+                "expected_plan_version": draft["baseline"]["version"],
+                "name": "动态现场闭环 · 余段续做与拖动顺延",
+            },
+        )["data"]
         scenario = BASE + "/trial/scenarios/" + saved["scenario_ref"]
         preview = client.post(scenario + "/adopt-preview", {})["data"]
         require(
             preview["validation"]["can_adopt"] is True, "试调方案采用复核没有通过：{}".format(preview["validation"])
         )
-        receipt = client.command(
+        receipt = client.command_preview(
             scenario + "/adopt",
-            preview["write_context"],
+            preview["preview_ref"],
             {"reason": "动态现场闭环：试调顺延正式采用", "declared_operator": DECLARED},
         )
         plan = receipt["data"]["official_plan"]

@@ -17,39 +17,17 @@ from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Seq
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.workbench.node_runtime import NodeRuntimeError, anchor_node_env, select_node_runtime
+from scripts.workbench.node_runtime import NodeRuntimeError, select_node_runtime
 from tools.daily_gate_scope import (
     ZERO_SHA,
     ChangedPathSet,
-    branch_diff_paths,
-    daily_gate_scope_payload,
-    plan_daily_gate_scope,
     pre_push_diff_paths,
-    scanner_specs,
-    with_local_changes,
 )
 from tools.git_hook_blocked_paths import BLOCKED_PATH_RULES, GENERIC_COMMIT_SUBJECTS
 from tools.long_gate_fingerprint import resolve_cached_esbuild_platform, resolve_cached_node_runtime
 from tools.long_gate_paths import resolve_repo_root
 from tools.long_gate_schema import decode_nul_paths
-
-_GIT_REPOSITORY_LOCAL_ENV_KEYS: Tuple[str, ...] = (
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_GRAFT_FILE",
-    "GIT_INDEX_FILE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
-    "GIT_COMMON_DIR",
-)
+from tools.quality_gate_shared import build_gate_env
 
 
 def _run_git_bytes(repo_root: Path, args: Sequence[str]) -> bytes:
@@ -128,17 +106,6 @@ def check_commit_msg(_repo_root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
-def _quality_gate_env() -> Dict[str, str]:
-    env = anchor_node_env(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env.pop("APS_SKIP_QUALITY_GATE", None)
-    for key in _GIT_REPOSITORY_LOCAL_ENV_KEYS:
-        env.pop(key, None)
-    return env
-
-
 class PrePushRef(NamedTuple):
     local_ref: str
     local_sha: str
@@ -146,88 +113,53 @@ class PrePushRef(NamedTuple):
     remote_sha: str
 
 
-class PrePushInput(NamedTuple):
-    refs: List[PrePushRef]
-    saw_push_input: bool
+def _is_hook_skipped(hook_id: str) -> bool:
+    raw = os.environ.get("SKIP", "")
+    return hook_id in (item.strip() for item in raw.split(",") if item.strip())
 
 
-def _pre_push_input_from_stdin(stream: Optional[TextIO] = None) -> PrePushInput:
-    source: TextIO = stream if stream is not None else sys.stdin
+def _read_pre_push_refs(stream: Optional[TextIO] = None) -> List[PrePushRef]:
+    source: TextIO = sys.stdin if stream is None else stream
     try:
-        is_tty = bool(getattr(source, "isatty", lambda: True)())
-    except Exception:
-        is_tty = True
-    if is_tty:
-        return PrePushInput([], False)
-    try:
-        text = str(source.read() or "")
-    except (AttributeError, OSError, ValueError):
-        return PrePushInput([], False)
+        text = source.read()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"读取 Git pre-push 输入失败：{exc}") from exc
     refs: List[PrePushRef] = []
-    saw_push_input = False
     for raw_line in text.splitlines():
         parts = raw_line.rsplit(maxsplit=3)
         if len(parts) != 4:
             continue
-        saw_push_input = True
         local_ref, local_sha, remote_ref, remote_sha = parts
         if local_sha == ZERO_SHA:
             continue
         refs.append(PrePushRef(local_ref, local_sha, remote_ref, remote_sha))
-    return PrePushInput(
-        sorted(
-            dict.fromkeys(refs), key=lambda item: (item.remote_ref, item.local_ref, item.local_sha, item.remote_sha)
-        ),
-        saw_push_input,
+    return sorted(
+        dict.fromkeys(refs), key=lambda item: (item.remote_ref, item.local_ref, item.local_sha, item.remote_sha)
     )
-
-
-def _pre_push_input_for_hook(stream: Optional[TextIO] = None) -> PrePushInput:
-    input_file = os.environ.get("APS_PRE_PUSH_INPUT_FILE")
-    if input_file:
-        try:
-            with open(input_file, encoding="utf-8") as handle:
-                return _pre_push_input_from_stdin(handle)
-        except OSError as exc:
-            raise RuntimeError(f"读取本次 Git pre-push 原始输入失败：{exc}") from exc
-    if any(
-        os.environ.get(key)
-        for key in (
-            "PRE_COMMIT_REMOTE_NAME",
-            "PRE_COMMIT_REMOTE_URL",
-            "PRE_COMMIT_REMOTE_BRANCH",
-            "PRE_COMMIT_LOCAL_BRANCH",
-            "PRE_COMMIT_FROM_REF",
-            "PRE_COMMIT_TO_REF",
-        )
-    ):
-        raise RuntimeError(
-            "pre-push 缺少完整 Git 原始输入。请用项目 .venv 的 Python 运行 tools/install_git_hooks.py 更新 hook。"
-        )
-    return _pre_push_input_from_stdin(stream)
 
 
 def _daily_scope_for_refs(repo_root: Path, refs: Sequence[PrePushRef], *, remote_name: str) -> Dict[str, Any]:
     root = str(repo_root)
-    if not refs:
-        changed = with_local_changes(root, branch_diff_paths(root))
-    else:
-        changed_paths: List[str] = []
-        reasons: List[str] = []
-        scope_known = True
-        for ref in refs:
-            ref_changed = pre_push_diff_paths(root, ref.remote_sha, ref.local_sha, remote_name)
-            changed_paths.extend(ref_changed.paths)
-            if ref_changed.reason:
-                reasons.append(ref_changed.reason)
-            if not ref_changed.scope_known:
-                scope_known = False
-        changed = ChangedPathSet(
-            sorted(dict.fromkeys(changed_paths)),
-            scope_known,
-            "; ".join(sorted(dict.fromkeys(reasons))),
-        )
-    return daily_gate_scope_payload(plan_daily_gate_scope(root, changed, scanner_specs(root)))
+    changed_paths: List[str] = []
+    reasons: List[str] = []
+    scope_known = True
+    for ref in refs:
+        ref_changed = pre_push_diff_paths(root, ref.remote_sha, ref.local_sha, remote_name)
+        changed_paths.extend(ref_changed.paths)
+        if ref_changed.reason:
+            reasons.append(ref_changed.reason)
+        if not ref_changed.scope_known:
+            scope_known = False
+    changed = ChangedPathSet(
+        sorted(dict.fromkeys(changed_paths)),
+        scope_known,
+        "; ".join(sorted(dict.fromkeys(reasons))),
+    )
+    return {
+        "scope_known": changed.scope_known,
+        "reason": changed.reason,
+        "changed_paths": changed.paths,
+    }
 
 
 def _daily_gate_command(executable: str, *, scope_file: str = "") -> List[str]:
@@ -303,38 +235,44 @@ def _run_target_daily_gate(
 
 
 def run_quality_gate(repo_root: Path, args: argparse.Namespace) -> int:
+    if _is_hook_skipped("aps-quality-gate") or _is_hook_skipped("pre-push"):
+        print("[git-hook] pre-push daily gate skipped via SKIP", flush=True)
+        return 0
     try:
         executable = project_python_executable(repo_root)
-        pre_push_input = _pre_push_input_for_hook()
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    remote_name = args.remote_name or os.environ.get("PRE_COMMIT_REMOTE_NAME", "")
-    refs = pre_push_input.refs
-    if pre_push_input.saw_push_input and not refs:
+    gate_env = build_gate_env(strip_git_local_env=True)
+    remote_name = args.remote_name.strip()
+    if not remote_name:
+        return int(subprocess.call(_daily_gate_command(executable), cwd=str(repo_root), env=gate_env))
+    try:
+        refs = _read_pre_push_refs()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if not refs:
         print("[git-hook] pre-push daily gate: no local ref to validate, skipped", flush=True)
         return 0
-    gate_env = _quality_gate_env()
-    if refs:
-        refs_by_sha: Dict[str, List[PrePushRef]] = {}
-        for ref in refs:
-            refs_by_sha.setdefault(ref.local_sha, []).append(ref)
-        try:
-            for local_sha in sorted(refs_by_sha):
-                returncode = _run_target_daily_gate(
-                    repo_root,
-                    executable,
-                    refs_by_sha[local_sha],
-                    remote_name=remote_name,
-                    gate_env=gate_env,
-                )
-                if returncode:
-                    return returncode
-            return 0
-        except RuntimeError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-    return int(subprocess.call(_daily_gate_command(executable), cwd=str(repo_root), env=gate_env))
+    refs_by_sha: Dict[str, List[PrePushRef]] = {}
+    for ref in refs:
+        refs_by_sha.setdefault(ref.local_sha, []).append(ref)
+    try:
+        for local_sha in sorted(refs_by_sha):
+            returncode = _run_target_daily_gate(
+                repo_root,
+                executable,
+                refs_by_sha[local_sha],
+                remote_name=remote_name,
+                gate_env=gate_env,
+            )
+            if returncode:
+                return returncode
+        return 0
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 def run_final_quality_gate(repo_root: Path, _args: argparse.Namespace) -> int:
@@ -344,7 +282,7 @@ def run_final_quality_gate(repo_root: Path, _args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     command = [executable, "scripts/run_quality_gate.py", "--require-clean-worktree"]
-    return int(subprocess.call(command, cwd=str(repo_root), env=_quality_gate_env()))
+    return int(subprocess.call(command, cwd=str(repo_root), env=build_gate_env(strip_git_local_env=True)))
 
 
 def run_fast_static_precheck(repo_root: Path, _args: argparse.Namespace) -> int:
@@ -354,7 +292,7 @@ def run_fast_static_precheck(repo_root: Path, _args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     command = [executable, "scripts/run_quality_gate.py", "--fast-precheck"]
-    return int(subprocess.call(command, cwd=str(repo_root), env=_quality_gate_env()))
+    return int(subprocess.call(command, cwd=str(repo_root), env=build_gate_env(strip_git_local_env=True)))
 
 
 def check_format(repo_root: Path, args: argparse.Namespace) -> int:
@@ -379,8 +317,7 @@ def check_format(repo_root: Path, args: argparse.Namespace) -> int:
 
     go_root = repo_root / "solver_go"
     go_sources = (p.relative_to(repo_root).as_posix() for p in go_root.rglob("*.go")) if full else iter(files)
-    generated = {"solver_go/internal/wire/wire_gen.go", "solver_go/cmd/aps-solver/wire_mirror_gen_test.go"}
-    go_files = [p for p in go_sources if p.startswith("solver_go/") and p.endswith(".go") and p not in generated]
+    go_files = [p for p in go_sources if p.startswith("solver_go/") and p.endswith(".go")]
     if go_files:
         from core.infrastructure.kernel_session import resolve_go_binary
 
@@ -452,7 +389,6 @@ def build_parser() -> argparse.ArgumentParser:
     quality_gate = subparsers.add_parser("run-quality-gate")
     quality_gate.add_argument("remote_name", nargs="?", default="")
     quality_gate.add_argument("remote_url", nargs="?", default="")
-    quality_gate.add_argument("--remote-ref", default="")
     quality_gate.set_defaults(func=run_quality_gate)
 
     final_quality_gate = subparsers.add_parser("run-final-quality-gate")

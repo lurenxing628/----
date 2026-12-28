@@ -8,7 +8,7 @@ from web.sample_suite.sample_constraint_checks import CapacitySpan, check_positi
 
 from .facts import FieldChanges
 
-MergedGroupKey = Tuple[str, Optional[str], str]  # (batch_id, piece_id, operation_ref)
+MergedGroupKey = Tuple[str, str]  # (batch_id, operation_ref)
 
 
 class Span(NamedTuple):
@@ -119,20 +119,20 @@ def batch_precedence(
     *,
     merged_external_groups: Optional[Mapping[MergedGroupKey, str]] = None,
 ) -> int:
-    """Each later operation of one batch (and piece) starts no earlier than its predecessor ends; only consecutive
-    external operations belonging to the same ``(batch_id, piece_id, group_key)`` in ``merged_external_groups`` may
+    """Each later operation of one batch starts no earlier than its predecessor ends; only consecutive
+    external operations belonging to the same ``(batch_id, group_key)`` in ``merged_external_groups`` may
     share an identical cycle. When ``merged_external_groups`` is omitted, accidental same-window overlaps are rejected."""
-    chains: Dict[Tuple[str, Optional[str]], List[Mapping[str, Any]]] = defaultdict(list)
-    group_windows: Dict[Tuple[str, Optional[str], str], Set[Tuple[str, str]]] = defaultdict(set)
+    chains: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+    group_windows: Dict[Tuple[str, str], Set[Tuple[str, str]]] = defaultdict(set)
     seen_members = 0
     for row in rows:
-        chains[row["batch_id"], row["piece_id"]].append(row)
+        chains[row["batch_id"]].append(row)
         if merged_external_groups is not None:
-            key = (row["batch_id"], row["piece_id"], row["operation_ref"])
+            key = (row["batch_id"], row["operation_ref"])
             group_key = merged_external_groups.get(key)
             if group_key is not None:
                 require(row["source"] == "external", f"合并外协组成员不是外协工序：{_label(row)}")
-                group_windows[row["batch_id"], row["piece_id"], group_key].add((row["start"], row["end"]))
+                group_windows[row["batch_id"], group_key].add((row["start"], row["end"]))
                 seen_members += 1
     if merged_external_groups is not None:
         require(
@@ -149,12 +149,12 @@ def batch_precedence(
             g1 = (
                 None
                 if merged_external_groups is None
-                else merged_external_groups.get((first["batch_id"], first["piece_id"], first["operation_ref"]))
+                else merged_external_groups.get((first["batch_id"], first["operation_ref"]))
             )
             g2 = (
                 None
                 if merged_external_groups is None
-                else merged_external_groups.get((second["batch_id"], second["piece_id"], second["operation_ref"]))
+                else merged_external_groups.get((second["batch_id"], second["operation_ref"]))
             )
             if g1 is None or g1 != g2:
                 require(
@@ -214,17 +214,17 @@ def check_candidate_external_groups(
     merged_external_groups: Mapping[MergedGroupKey, str],
 ) -> int:
     """Cross-check candidate ``operation_effort.external_group_id`` partition against blueprint merged groups."""
-    cand_groups: Dict[Tuple[str, Optional[str], str], Set[str]] = defaultdict(set)
+    cand_groups: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
     for row in candidate_tasks:
         group_id = row["operation_effort"]["external_group_id"]
         if group_id is not None:
             require(row["source"] == "external", f"候选非外协工序带了外协组号：{row['operation_ref']}")
-            cand_groups[row["batch_label"], row["piece_id"], group_id].add(row["operation_ref"])
-    expected_groups: Dict[Tuple[str, Optional[str], str], Set[str]] = defaultdict(set)
-    for (batch_id, piece_id, op_ref), group_key in merged_external_groups.items():
-        expected_groups[batch_id, piece_id, group_key].add(op_ref)
-    cand_partition = {(b, p, frozenset(ops)) for (b, p, _), ops in cand_groups.items()}
-    expected_partition = {(b, p, frozenset(ops)) for (b, p, _), ops in expected_groups.items()}
+            cand_groups[row["batch_label"], group_id].add(row["operation_ref"])
+    expected_groups: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+    for (batch_id, op_ref), group_key in merged_external_groups.items():
+        expected_groups[batch_id, group_key].add(op_ref)
+    cand_partition = {(b, frozenset(ops)) for (b, _), ops in cand_groups.items()}
+    expected_partition = {(b, frozenset(ops)) for (b, _), ops in expected_groups.items()}
     require(
         cand_partition == expected_partition,
         f"候选合并外协组划分与蓝图不一致：候选 {len(cand_partition)} 组 / 蓝图 {len(expected_partition)} 组",
@@ -234,10 +234,11 @@ def check_candidate_external_groups(
 
 def protected_facts(tasks: Sequence[Mapping[str, Any]], changes: FieldChanges) -> int:
     """Every reported operation keeps its exact ordered segment sequence: ``[reported]`` when completed,
-    ``[reported, tail]`` when continuing WIP, and ``[reported, remainder]`` when paused (with ``remainder`` matching
-    the row's own positive interval starting no earlier than the pause release)."""
+    ``[reported, tail]`` when continuing WIP (anchored at the open tail's ``actual_start``), and ``[reported, remainder]``
+    when paused (with ``remainder`` matching the row's own positive interval starting no earlier than the pause release)."""
     by_operation = {row["operation_ref"]: row for row in tasks}
-    for fact in changes.facts:
+    open_tail = changes.open_tail_fact
+    for fact in changes.closed_facts:
         row = by_operation[fact.operation_ref]
         spans = list(row_spans(row))
         reported = Span(fact.machine_ref, fact.operator_ref, fact.actual_start, fact.actual_end, "actual")
@@ -246,8 +247,10 @@ def protected_facts(tasks: Sequence[Mapping[str, Any]], changes: FieldChanges) -
         elif fact.kind == "continuation":
             tail = Span(fact.machine_ref, fact.operator_ref, fact.actual_end, changes.finish_estimate, "planned")
             require(
-                row["retention_reason"] == "wip_continuation" and spans == [reported, tail],
-                f"{fact.label} 的在制续占段序或预计完工不符：{row['retention_reason']} {spans} / {[reported, tail]}",
+                row["retention_reason"] == "wip_continuation"
+                and spans == [reported, tail]
+                and tail.start == open_tail.actual_start == fact.actual_end,
+                f"{fact.label} 的在制续占段序、开放尾单起点或预计完工不符：{row['retention_reason']} {spans} / {[reported, tail]}",
             )
         else:
             remainder = Span(
@@ -262,4 +265,4 @@ def protected_facts(tasks: Sequence[Mapping[str, Any]], changes: FieldChanges) -
                 spans == [reported, remainder] and remainder.start >= release_at and remainder.end > remainder.start,
                 f"{fact.label} 的暂停余段顺序异常、不是本行自身区间或早于释放时刻 {release_at}：{spans} / {[reported, remainder]}",
             )
-    return len(changes.facts)
+    return len(changes.closed_facts)

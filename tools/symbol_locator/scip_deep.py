@@ -12,8 +12,18 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from tools.dead_code_usage.source_ast import (
+    Span2D,
+    identifier_span_utf16,
+    parse_source,
+    scip_occ_span,
+    scip_position_encoding,
+    split_physical_lines,
+)
 
 if TYPE_CHECKING:
     from .static_index import StaticIndex
@@ -110,7 +120,7 @@ def load_documents(repo_root: str, index_path: str) -> Dict:
     }
 
 
-def query(name: str, direction: str, static_index: object, repo_root: str) -> Dict:
+def query(name: str, direction: str, static_index: StaticIndex, repo_root: str) -> Dict:
     data = load_documents(repo_root, default_index_path(repo_root))
     docs = data["documents"]
     defs = _definitions_for_name(docs, name, static_index)
@@ -119,7 +129,7 @@ def query(name: str, direction: str, static_index: object, repo_root: str) -> Di
     elif direction == "callers":
         rows = _callers_for_defs(docs, defs, repo_root)
     elif direction == "callees":
-        rows = _callees_for_defs(docs, defs, static_index, repo_root)
+        rows = _callees_for_defs(docs, defs, repo_root)
     else:
         raise ValueError("unknown direction: " + direction)
     return {
@@ -185,7 +195,7 @@ def _roles(occ: Dict) -> int:
 
 
 def _path(doc: Dict) -> str:
-    return str(doc.get("relative_path") or doc.get("path") or "")
+    return str(doc.get("relative_path") or doc.get("path") or "").replace("\\", "/")
 
 
 def _line(occ: Dict) -> int:
@@ -212,7 +222,16 @@ def _row(doc: Dict, occ: Dict, target_symbol: Optional[str] = None) -> Dict:
     }
 
 
-def _definitions_for_name(docs: List[Dict], name: str, static_index: object) -> List[Dict]:
+def _enclosing_end_line(occ: Dict, fallback_line: int) -> int:
+    enclosing = occ.get("enclosing_range") or occ.get("enclosingRange")
+    if enclosing and len(enclosing) == 3:
+        return int(enclosing[0]) + 1
+    if enclosing and len(enclosing) == 4:
+        return int(enclosing[2]) + 1
+    return fallback_line
+
+
+def _definitions_for_name(docs: List[Dict], name: str, static_index: StaticIndex) -> List[Dict]:
     static_targets = _static_definition_locations(name, static_index)
     rows = []
     for doc in docs:
@@ -220,18 +239,19 @@ def _definitions_for_name(docs: List[Dict], name: str, static_index: object) -> 
             symbol = str(occ.get("symbol") or "")
             if _is_target_symbol(symbol, name) and (_roles(occ) & DEFINITION_ROLE):
                 row = _row(doc, occ)
-                if static_targets and (row["path"], row["line"]) not in static_targets:
-                    continue
+                end_line = static_targets.get((row["path"], row["line"]))
+                row["end"] = end_line if end_line is not None else _enclosing_end_line(occ, row["line"])
                 rows.append(row)
     return _dedupe_rows(rows)
 
 
-def _static_definition_locations(name: str, static_index: StaticIndex) -> set:
-    result = set()
+def _static_definition_locations(name: str, static_index: StaticIndex) -> Dict[Tuple[str, int], int]:
+    result: Dict[Tuple[str, int], int] = {}
     for key in static_index.lookup_name(name):
         info = static_index.info(key)
         if info:
-            result.add((info["rel"], int(info["line"])))
+            line = int(info["line"])
+            result[(info["rel"], line)] = int(info.get("end") or line)
     return result
 
 
@@ -251,43 +271,63 @@ def _callers_for_defs(docs: List[Dict], defs: List[Dict], repo_root: str) -> Lis
     return _dedupe_rows(rows)
 
 
-def _is_call_occurrence(repo_root: str, doc: Dict, occ: Dict, call_cache: Dict[str, List]) -> bool:
-    """SCIP 只告诉我们“这里引用了目标符号”,这里再用 AST 确认它真在调用位。"""
-    rng = occ.get("range") or []
-    if len(rng) < 2:
-        return False
+def _is_call_occurrence(
+    repo_root: str,
+    doc: Dict,
+    occ: Dict,
+    call_cache: Dict[str, Tuple[Tuple[str, ...], Set[Span2D]]],
+) -> bool:
+    """SCIP 只告诉我们“这里引用了目标符号”,这里再用 AST 确认它真在调用位（统一按 UTF-16 跨度比对）。"""
     path = _path(doc)
     if path not in call_cache:
         call_cache[path] = _call_func_ranges(repo_root, path)
-    line_no = int(rng[0]) + 1
-    col = int(rng[1])
-    for start_line, start_col, end_line, end_col in call_cache[path]:
-        if _contains_position(line_no, col, start_line, start_col, end_line, end_col):
-            return True
-    return False
+    lines, spans = call_cache[path]
+    if not spans:
+        return False
+    span = scip_occ_span(occ, scip_position_encoding(doc), lines)
+    return span is not None and span in spans
 
 
-def _call_func_ranges(repo_root: str, path: str) -> List:
+def _iter_callee_targets(expr: ast.expr) -> Iterable[ast.expr]:
+    if isinstance(expr, (ast.Name, ast.Attribute)):
+        yield expr
+    elif isinstance(expr, ast.IfExp):
+        yield from _iter_callee_targets(expr.body)
+        yield from _iter_callee_targets(expr.orelse)
+    elif isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        for value in expr.values:
+            yield from _iter_callee_targets(value)
+    elif isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Dict):
+        for key, value in zip(expr.value.keys, expr.value.values):
+            if key is not None:
+                yield from _iter_callee_targets(value)
+
+
+def _call_func_ranges(repo_root: str, path: str) -> Tuple[Tuple[str, ...], Set[Span2D]]:
     text = _read_source(repo_root, path)
     if text is None:
-        return []
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return []
-    ranges = []
+        return (), set()
+    if sys.version_info < (3, 12):
+        try:
+            parsed = parse_source(text, path)
+        except SyntaxError:
+            return split_physical_lines(text), set()
+        lines, tree = parsed.lines, parsed.tree
+    else:
+        lines = split_physical_lines(text)
+        try:
+            tree = ast.parse(text, filename=path)
+        except SyntaxError:
+            return lines, set()
+    spans: Set[Span2D] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        func = node.func
-        start_line = getattr(func, "lineno", None)
-        start_col = getattr(func, "col_offset", None)
-        end_line = getattr(func, "end_lineno", None)
-        end_col = getattr(func, "end_col_offset", None)
-        if None in (start_line, start_col, end_line, end_col):
-            continue
-        ranges.append((int(start_line), int(start_col), int(end_line), int(end_col)))
-    return ranges
+        for target in _iter_callee_targets(node.func):
+            span = identifier_span_utf16(lines, target)
+            if span is not None:
+                spans.add(span)
+    return lines, spans
 
 
 def _read_source(repo_root: str, path: str) -> Optional[str]:
@@ -299,27 +339,17 @@ def _read_source(repo_root: str, path: str) -> Optional[str]:
         return None
 
 
-def _contains_position(line_no: int, col: int, start_line: int, start_col: int, end_line: int, end_col: int) -> bool:
-    if line_no < start_line or line_no > end_line:
-        return False
-    if line_no == start_line and col < start_col:
-        return False
-    if line_no == end_line and col >= end_col:
-        return False
-    return True
-
-
-def _callees_for_defs(docs: List[Dict], defs: List[Dict], static_index: object, repo_root: str) -> List[Dict]:
+def _callees_for_defs(docs: List[Dict], defs: List[Dict], repo_root: str) -> List[Dict]:
     docs_by_path = {}
     for doc in docs:
         docs_by_path[_path(doc)] = doc
     rows = []
-    call_cache = {}
+    call_cache: Dict[str, Tuple[Tuple[str, ...], Set[Span2D]]] = {}
     for definition in defs:
         doc = docs_by_path.get(definition["path"])
         if doc is None:
             continue
-        start, end = _function_bounds(definition, doc, static_index)
+        start, end = int(definition["line"]), int(definition["end"])
         for occ in doc.get("occurrences") or []:
             symbol = str(occ.get("symbol") or "")
             line_no = _line(occ)
@@ -333,29 +363,6 @@ def _callees_for_defs(docs: List[Dict], defs: List[Dict], static_index: object, 
                 continue
             rows.append(_row(doc, occ, target_symbol=definition["symbol"]))
     return _dedupe_rows(rows)
-
-
-def _function_bounds(definition: Dict, doc: Dict, static_index: object) -> Tuple[int, int]:
-    path = definition["path"]
-    line_no = int(definition["line"])
-    for key in getattr(static_index, "functions", {}):
-        info = static_index.info(key)
-        if info and info.get("rel") == path and int(info.get("line") or 0) == line_no:
-            return int(info["line"]), int(info.get("end") or info["line"])
-    occ = _find_definition_occurrence(doc, definition)
-    enclosing = (occ or {}).get("enclosing_range") or (occ or {}).get("enclosingRange")
-    if enclosing and len(enclosing) >= 3:
-        return int(enclosing[0]) + 1, int(enclosing[2]) + 1
-    return line_no, line_no
-
-
-def _find_definition_occurrence(doc: Dict, definition: Dict) -> Optional[Dict]:
-    wanted_range = definition.get("range") or []
-    wanted_symbol = definition.get("symbol")
-    for occ in doc.get("occurrences") or []:
-        if occ.get("symbol") == wanted_symbol and list(occ.get("range") or []) == wanted_range:
-            return occ
-    return None
 
 
 def _dedupe_rows(rows: List[Dict]) -> List[Dict]:

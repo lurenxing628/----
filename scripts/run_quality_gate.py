@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.workbench.node_runtime import anchor_node_env
+from tools.daily_gate_scope import validate_daily_gate_scope_rules
 from tools.long_gate_paths import GateContext, resolve_repo_root
 from tools.quality_gate_shared import (
     ENTRY_DEAD_CODE_ISLANDS,
@@ -27,13 +27,21 @@ from tools.quality_gate_shared import (
     QUALITY_GATE_SUMMARY_REL,
     GateCheckSpec,
     QualityGateError,
+    build_gate_env,
     build_quality_gate_check_specs,
     now_shanghai_iso,
 )
-from tools.test_registry import validate_test_registry
-from web.bootstrap.launcher_contract_result import read_runtime_contract_result
+from web.bootstrap.launcher_contract_result import (
+    CONTRACT_STATUS_MISSING,
+    CONTRACT_STATUS_VALID,
+    read_runtime_contract_result_from_state_dir,
+)
 from web.bootstrap.launcher_health import probe_runtime_health_result
-from web.bootstrap.launcher_lock_result import read_runtime_lock_result
+from web.bootstrap.launcher_lock_result import (
+    LOCK_STATUS_MISSING,
+    LOCK_STATUS_VALID,
+    read_runtime_lock_result_from_state_dir,
+)
 from web.bootstrap.launcher_paths import resolve_runtime_state_paths
 from web.bootstrap.launcher_processes import pid_matches_contract, query_pid_state
 
@@ -56,16 +64,21 @@ class StepResult:
 
 def _load_runtime_state(ctx: GateContext) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Dict[str, str]]:
     paths = resolve_runtime_state_paths(ctx.repo_root)
-    contract_exists = os.path.exists(paths["contract_path"])
-    lock_exists = os.path.exists(paths["lock_path"])
-    contract_result = read_runtime_contract_result(ctx.repo_root)
-    contract = contract_result.payload if contract_result.ok else None
-    lock_result = read_runtime_lock_result(ctx.repo_root)
-    lock = lock_result.payload if lock_result.ok else None
-    if contract_exists and contract is None:
-        raise QualityGateError("仓库根运行时契约存在但无法解析：{}".format(paths["contract_path"]))
-    if lock_exists and lock is None:
-        raise QualityGateError("仓库根运行时锁存在但无法解析：{}".format(paths["lock_path"]))
+    state_dir = paths["state_dir"]
+    contract_result = read_runtime_contract_result_from_state_dir(state_dir)
+    if contract_result.status == CONTRACT_STATUS_MISSING:
+        contract = None
+    elif contract_result.status == CONTRACT_STATUS_VALID:
+        contract = contract_result.payload
+    else:
+        raise QualityGateError(f"仓库根运行时契约存在但无法解析（{contract_result.status}）：{contract_result.path}")
+    lock_result = read_runtime_lock_result_from_state_dir(state_dir)
+    if lock_result.status == LOCK_STATUS_MISSING:
+        lock = None
+    elif lock_result.status == LOCK_STATUS_VALID:
+        lock = lock_result.payload
+    else:
+        raise QualityGateError(f"仓库根运行时锁存在但无法解析（{lock_result.status}）：{lock_result.path}")
     return contract, lock, paths
 
 
@@ -178,15 +191,6 @@ def _assert_no_active_runtime(ctx: GateContext) -> None:
     )
 
 
-def _gate_env() -> Dict[str, str]:
-    env = anchor_node_env(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env.pop("APS_SKIP_QUALITY_GATE", None)
-    return env
-
-
 def _git_head_sha(ctx: GateContext) -> str:
     completed = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -255,11 +259,18 @@ def plan_gate_checks(
     return sorted(specs, key=lambda spec: spec.check_id not in first)
 
 
+def _proof_mode(*, worktree_clean: bool, skip_pytest: bool) -> str:
+    if skip_pytest:
+        return "partial_no_pytest"
+    return "clean_worktree" if worktree_clean else "dirty_diagnostic"
+
+
 def _write_summary(
     ctx: GateContext,
     *,
     head_sha: str,
     worktree_clean: bool,
+    skip_pytest: bool,
     status: str,
     steps: Sequence[StepResult],
     wall_elapsed_s: float,
@@ -271,7 +282,7 @@ def _write_summary(
         "generated_at": now_shanghai_iso(),
         "head_sha": head_sha,
         "worktree_clean": worktree_clean,
-        "proof_mode": "clean_worktree" if worktree_clean else "dirty_diagnostic",
+        "proof_mode": _proof_mode(worktree_clean=worktree_clean, skip_pytest=skip_pytest),
         "status": status,
         "wall_elapsed_s": round(wall_elapsed_s, 3),
         "steps": [
@@ -330,7 +341,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         _assert_no_active_runtime(ctx)
-        validate_test_registry(ctx.repo_root)
+        validate_daily_gate_scope_rules(ctx.repo_root)
         head_sha = _git_head_sha(ctx)
         status_lines = _git_status_lines(ctx)
     except (QualityGateError, ValueError) as exc:
@@ -348,7 +359,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 2
 
-    env = _gate_env()
+    env = build_gate_env()
     specs = plan_gate_checks(ctx.repo_root, allow_dirty_worktree=allow_dirty, skip_pytest=args.skip_pytest)
     workers = args.max_workers if args.max_workers > 0 else min(len(specs), max(4, os.cpu_count() or 4))
     print(f"[quality-gate] running {len(specs)} checks (workers={workers})", flush=True)
@@ -379,13 +390,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ctx,
         head_sha=head_sha,
         worktree_clean=worktree_clean,
+        skip_pytest=bool(args.skip_pytest),
         status="failed" if failure else "passed",
         steps=ordered_results,
         wall_elapsed_s=wall_elapsed,
     )
     if failure:
         return failure
-    proof_note = "clean-worktree proof" if worktree_clean else "dirty-worktree diagnostic (not clean proof)"
+    if args.skip_pytest:
+        proof_note = "partial_no_pytest (not full proof)"
+    elif worktree_clean:
+        proof_note = "clean-worktree proof"
+    else:
+        proof_note = "dirty-worktree diagnostic (not clean proof)"
     print(f"[quality-gate] PASSED ({proof_note}) in {wall_elapsed:.2f}s; summary={summary_rel}", flush=True)
     return 0
 

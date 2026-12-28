@@ -111,7 +111,7 @@ class SiteIndex:
             for index, group in enumerate(part["groups"]):
                 group_key = f"{code}::G{index}"
                 for seq in group["sequences"]:
-                    mapping[(code, None, op_refs[str(seq)])] = group_key
+                    mapping[(code, op_refs[str(seq)])] = group_key
         if urgent is not None:
             code = urgent["business_code"]
             part = self.parts_by_code[urgent["part_code"]]
@@ -119,7 +119,7 @@ class SiteIndex:
             for index, group in enumerate(part["groups"]):
                 group_key = f"{code}::G{index}"
                 for seq in group["sequences"]:
-                    mapping[(code, None, op_refs[seq])] = group_key
+                    mapping[(code, op_refs[seq])] = group_key
         return mapping
 
     def alternate_machine(

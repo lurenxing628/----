@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Proto
 from urllib.error import URLError
 from urllib.parse import urlparse
 
+from core.infrastructure.kernel_session import go_command_env, resolve_go_binary
 from web.local_http import urlopen_local
 from web.routes.workbench.navigation_metadata import VIEW_TITLES
 
@@ -451,24 +452,18 @@ def _terminate_worker_tree(proc: subprocess.Popen, *, grace_seconds: float, forc
 
 
 def _ensure_solver_bin(work_dir: Path, *, deadline: Optional[float] = None) -> Optional[str]:
-    """未显式指定 APS_SOLVER_BIN 且宿主缺少 go-legacy-win7 时，用本机 go 编译纯标准库 aps-solver 到仓外临时目录。"""
+    """未显式指定 APS_SOLVER_BIN 时，用 Win7 兼容 Go 工具链在截止时间内编译 aps-solver 到仓外临时目录。"""
     if os.environ.get("APS_SOLVER_BIN"):
         return None
-    win7_go = os.environ.get("APS_GO_WIN7_BIN") or str(Path.home() / ".local" / "go-legacy-win7" / "bin" / "go")
-    if os.path.isfile(win7_go):
-        return None
-    go_bin = shutil.which("go")
-    if not go_bin:
-        return None
+    go_bin = resolve_go_binary()
     remaining = _remaining_budget(deadline, "编译临时 aps-solver")
     suffix = ".exe" if sys.platform == "win32" else ""
     target = work_dir / "bin" / ("aps-solver" + suffix)
     target.parent.mkdir(parents=True, exist_ok=True)
-    build_env = dict(os.environ, CGO_ENABLED="0")
     proc = subprocess.Popen(
         [go_bin, "build", "-o", str(target), "./cmd/aps-solver"],
         cwd=str(REPO_ROOT / "solver_go"),
-        env=build_env,
+        env=go_command_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -497,9 +492,8 @@ def _running_flask_and_solver(work_dir: Path, *, deadline: Optional[float] = Non
     db_path = work_dir / "db" / "aps.db"
     log_dir = work_dir / "logs"
     backup_dir = work_dir / "backups"
-    excel_dir = work_dir / "templates_excel"
     launcher_dir = work_dir / "launcher"
-    for directory in (db_path.parent, log_dir, backup_dir, excel_dir, launcher_dir):
+    for directory in (db_path.parent, log_dir, backup_dir, launcher_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
     env_keys = (
@@ -509,7 +503,6 @@ def _running_flask_and_solver(work_dir: Path, *, deadline: Optional[float] = Non
         "APS_DB_PATH",
         "APS_LOG_DIR",
         "APS_BACKUP_DIR",
-        "APS_EXCEL_TEMPLATE_DIR",
     )
     saved_env = {key: os.environ.get(key) for key in env_keys}
     from werkzeug.serving import ThreadedWSGIServer
@@ -537,7 +530,6 @@ def _running_flask_and_solver(work_dir: Path, *, deadline: Optional[float] = Non
         os.environ["APS_DB_PATH"] = str(db_path)
         os.environ["APS_LOG_DIR"] = str(log_dir)
         os.environ["APS_BACKUP_DIR"] = str(backup_dir)
-        os.environ["APS_EXCEL_TEMPLATE_DIR"] = str(excel_dir)
 
         _remaining_budget(deadline, "创建应用")
         app = create_app_core()
@@ -1247,7 +1239,7 @@ def _seed_populated_workbench(base_url: str, *, deadline: Optional[float] = None
     client.timeout = max(1, int(_bounded_timeout(30.0, deadline, "创建试调草稿")))
     draft_input = {"base": {"plan_ref": plan["plan_ref"]}}
     draft_preview = client.post(BASE + "/trial/drafts/preview", draft_input)["data"]
-    draft_ref = client.command(BASE + "/trial/drafts", draft_preview["write_context"], draft_input)["data"]["draft_ref"]
+    draft_ref = client.command_preview(BASE + "/trial/drafts", draft_preview["preview_ref"])["data"]["draft_ref"]
 
     client.timeout = max(1, int(_bounded_timeout(30.0, deadline, "登记合并外协")))
     target_rows = client.get(BASE + "/outsourcing/targets?page=1&size=20")["items"]
@@ -1282,9 +1274,9 @@ def _seed_populated_workbench(base_url: str, *, deadline: Optional[float] = None
         "reason": "UI CDP 冒烟验证真实外协发出登记",
     }
     out_preview = client.post(BASE + "/outsourcing/receipts/preview", {"input": outsourcing_input})["data"]
-    outsourcing_ref = client.command(
-        BASE + "/outsourcing/receipts", out_preview["write_context"], out_preview["input"]
-    )["data"]["outsourcing_ref"]
+    outsourcing_ref = client.command_preview(BASE + "/outsourcing/receipts", out_preview["preview_ref"])["data"][
+        "outsourcing_ref"
+    ]
     return {
         "plan_ref": plan["plan_ref"],
         "draft_ref": draft_ref,

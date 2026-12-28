@@ -1,13 +1,12 @@
 """全量 pytest 零失败零 xfail 校验入口。
 
-直接调用 pytest（装有 pytest-xdist 时自动开启 `-n auto --dist loadscope`），
-任何失败、错误、xfailed 或 xpassed 一律拒绝。
+直接调用 pytest（装有 pytest-xdist 时自动开启 `-p xdist -n auto --dist loadscope`），
+任何失败、错误、xfailed、xpassed 或 0 用例空跑一律拒绝。
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import re
@@ -21,8 +20,12 @@ if __name__ == "__main__":
 from tools.long_gate_paths import GateContext, resolve_repo_root
 from tools.quality_gate_shared import (
     FORMAL_FULL_TEST_PYTEST_ARGS,
+    PYTEST_XDIST_ARGS,
     QUALITY_GATE_FULL_TEST_DEBT_SUMMARY_REL,
     QualityGateError,
+    build_gate_env,
+    extract_passed_test_count,
+    xdist_available,
 )
 
 CHECK_SCHEMA_VERSION = 3
@@ -30,21 +33,15 @@ _XFAIL_SUMMARY_RE = re.compile(r"\b(\d+)\s+(xfailed|xpassed)\b", re.IGNORECASE)
 _XFAIL_LINE_RE = re.compile(r"^(XFAIL|XPASS)\s+(\S+)")
 
 
-def xdist_available() -> bool:
-    return importlib.util.find_spec("xdist") is not None
-
-
 def build_full_pytest_command(
     executable: str,
     *,
     use_xdist: Optional[bool] = None,
-    extra_args: Sequence[str] = (),
 ) -> List[str]:
     enable_xdist = xdist_available() if use_xdist is None else bool(use_xdist)
     command = [executable, "-m", "pytest", *FORMAL_FULL_TEST_PYTEST_ARGS]
     if enable_xdist:
-        command.extend(["-n", "auto", "--dist", "loadscope"])
-    command.extend(extra_args)
+        command.extend(PYTEST_XDIST_ARGS)
     return command
 
 
@@ -81,8 +78,18 @@ def _git_status_short(repo_root: str) -> List[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _full_test_debt_summary_path(repo_root: str) -> str:
+    return os.path.join(repo_root, QUALITY_GATE_FULL_TEST_DEBT_SUMMARY_REL.replace("\\", "/").replace("/", os.sep))
+
+
+def _remove_full_test_debt_summary(repo_root: str) -> None:
+    abs_path = _full_test_debt_summary_path(repo_root)
+    if os.path.isfile(abs_path):
+        os.remove(abs_path)
+
+
 def write_full_test_debt_summary(repo_root: str, summary: Dict[str, Any]) -> None:
-    abs_path = os.path.join(repo_root, QUALITY_GATE_FULL_TEST_DEBT_SUMMARY_REL.replace("\\", "/").replace("/", os.sep))
+    abs_path = _full_test_debt_summary_path(repo_root)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
     temp_path = f"{abs_path}.tmp"
     with open(temp_path, "w", encoding="utf-8") as handle:
@@ -97,6 +104,7 @@ def run_check(
     require_clean_worktree_proof: bool,
     use_xdist: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    _remove_full_test_debt_summary(ctx.repo_root)
     if require_clean_worktree_proof:
         dirty_lines = _git_status_short(ctx.repo_root)
         if dirty_lines:
@@ -109,6 +117,7 @@ def run_check(
     process = subprocess.Popen(
         command,
         cwd=ctx.repo_root,
+        env=build_gate_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -131,9 +140,13 @@ def run_check(
         raise QualityGateError(
             "full-test-debt proof 失败：全量 pytest 不允许 xfail，请修好测试或删除 xfail 标记：" + ", ".join(xfails)
         )
+    passed_count = extract_passed_test_count(output)
+    if passed_count <= 0:
+        raise QualityGateError("full-test-debt proof 失败：pytest 未检测到通过用例（passed=0），疑似空跑或被过滤")
     return {
         "schema_version": CHECK_SCHEMA_VERSION,
         "status": "passed",
+        "passed_count": passed_count,
         "worktree_clean": require_clean_worktree_proof,
         "xdist": "-n" in command,
     }

@@ -8939,3 +8939,45 @@ def test_d5_len_cap_subscript_slice_update_list_and_range_branch(tmp_path):
         assert [ref for ref in idx.references.get(f"{M}::{dead_fn}", ()) if ref.kind == CALL] == [], dead_fn
     for live_fn in ("live_slice_two", "live_set_two_args", "live_range_branch", "live_overwritten_fn"):
         assert [ref for ref in idx.references.get(f"{M}::{live_fn}", ()) if ref.kind == CALL], live_fn
+
+
+def test_flask_request_max_content_length_callback_requires_real_base(tmp_path):
+    req_file = _p("core", "req.py")
+    _write(tmp_path, _p("core", "__init__.py"), "")
+    _write(
+        tmp_path,
+        req_file,
+        """
+        from flask import Request
+
+        class CustomRequest(Request):
+            @property
+            def max_content_length(self):
+                return super().max_content_length
+
+            @property
+            def unused_limit(self):
+                return 0
+
+        class MethodRequest(Request):
+            def max_content_length(self):
+                return 0
+
+        class PlainRequest:
+            @property
+            def max_content_length(self):
+                return 0
+    """,
+    )
+    index = build_reference_index(str(tmp_path), {}, [req_file], CodeRoles(role_of, TEST))
+    assert _uses(index, "CustomRequest.max_content_length", req_file) == [(CALLBACK, "<module>")]
+    assert _uses(index, "CustomRequest.unused_limit", req_file) == []
+    assert _uses(index, "MethodRequest.max_content_length", req_file) == []
+    assert _uses(index, "PlainRequest.max_content_length", req_file) == []
+
+    result = scanner.scan(str(tmp_path), mode="quick")
+    dead = {entry["path"] for entry in result["entries"] if entry["kind"] == "suspect_dead"}
+    assert f"{req_file}::PlainRequest.max_content_length" in dead
+    assert f"{req_file}::CustomRequest.unused_limit" in dead
+    assert f"{req_file}::MethodRequest.max_content_length" in dead
+    assert f"{req_file}::CustomRequest.max_content_length" not in dead

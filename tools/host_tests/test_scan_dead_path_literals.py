@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from tools.path_roles import scope_matches_path
 from tools.scan_dead_path_literals import EXISTENCE_FILE_SCOPES, is_repo_path_literal
-from tools.test_registry import scope_matches_path
 
 
 @pytest.mark.parametrize(

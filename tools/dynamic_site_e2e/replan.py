@@ -23,19 +23,17 @@ from .site_targets import ShiftCalendar, SiteIndex, colliding_downtime_target
 
 
 def fetch_report_rows(client: SampleClient, kind: str) -> List[Dict[str, Any]]:
-    """Read all pages of ``/reports/<kind>`` with one bound snapshot."""
+    """Read all pages of ``/reports/<kind>`` and verify a consistent ``source_stamp``."""
     first = client.document(BASE + "/reports/" + kind + "?" + urlencode({"page": 1, "size": 50}))
-    token = first["meta"]["snapshot_ref"]
+    stamp = first["meta"]["source_stamp"]
     data = first["data"]
     rows = list(data["rows"])
     page_info = data["page"]
     page = 1
     while page < page_info["pages"]:
         page += 1
-        nxt = client.document(
-            BASE + "/reports/" + kind + "?" + urlencode({"page": page, "size": 50, "snapshot_ref": token})
-        )
-        require(nxt["meta"]["snapshot_ref"] == token, f"/reports/{kind} 第 {page} 页返回了不同 snapshot_ref")
+        nxt = client.document(BASE + "/reports/" + kind + "?" + urlencode({"page": page, "size": 50}))
+        require(nxt["meta"]["source_stamp"] == stamp, f"/reports/{kind} 第 {page} 页返回了不同 source_stamp")
         rows.extend(nxt["data"]["rows"])
     require(
         len(rows) == page_info["total"], f"/reports/{kind} 总行数与 page.total 不符：{len(rows)} / {page_info['total']}"
@@ -124,14 +122,14 @@ def _check_field_facts(checked: Dict[str, Any], changes: FieldChanges) -> None:
     """The re-check carries exactly the four reported operations as actuals, keeps the three not paused whole, and
     releases the paused remainder at the later of the pause and its reported end."""
     counts, tasks = checked["counts"], checked["tasks"]
-    reported = {fact.operation_ref for fact in changes.facts}
+    reported = changes.reported_operation_refs
     require(
-        counts["actual_fact_tasks"] == len(changes.facts) == 4
+        counts["actual_fact_tasks"] == len(reported) == 4
         and counts["protected_tasks"] == 3
         and {task["operation_ref"] for task in tasks if task["has_execution_facts"]} == reported
         and {task["operation_ref"] for task in tasks if task["status"] == "protected"}
         == {fact.operation_ref for fact in changes.facts if fact.kind != "paused"},
-        f"二次预检的实绩或整道保护工序与现场 4 笔报工对不上：{counts}",
+        f"二次预检的实绩或整道保护工序与现场 4 道已报工序对不上：{counts}",
     )
     paused = next(task for task in tasks if task["operation_ref"] == changes.fact("paused").operation_ref)
     require(

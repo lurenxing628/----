@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the standard project hooks and wrap pre-push to preserve Git stdin."""
+"""Install pre-commit/commit-msg via pre-commit and a direct native pre-push hook."""
 
 from __future__ import annotations
 
@@ -15,13 +15,26 @@ if __name__ == "__main__":  # 按文件路径运行时让仓库根下的 tools �
 from tools.git_hook_checks import ensure_project_python_runtime, project_python_executable
 from tools.long_gate_paths import resolve_repo_root
 
-WRAPPER_MARKER = "# APS native pre-push input wrapper v1"
-HOOK_TYPES = ("pre-commit", "commit-msg", "pre-push")
+NATIVE_PRE_PUSH_MARKER = "# APS native pre-push hook v2"
+LEGACY_WRAPPER_MARKER = "# APS native pre-push input wrapper v1"
+PRE_COMMIT_HOOK_TYPES = ("pre-commit", "commit-msg")
 
 
-def _wrapper_content(repo_root: Path, executable: str) -> str:
-    entry = str(repo_root / "tools" / "native_pre_push.py")
-    return "#!/bin/sh\n" + WRAPPER_MARKER + "\n" + f'exec {shlex.quote(executable)} {shlex.quote(entry)} "$0" "$@"\n'
+def _pre_push_hook_content(repo_root: Path, executable: str) -> str:
+    entry = str(repo_root / "tools" / "git_hook_checks.py")
+    return (
+        "#!/bin/sh\n"
+        + NATIVE_PRE_PUSH_MARKER
+        + "\n"
+        + f'exec {shlex.quote(executable)} {shlex.quote(entry)} run-quality-gate "$@"\n'
+    )
+
+
+def _is_ours_pre_push(path: Path, is_pre_commit_script) -> bool:
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return NATIVE_PRE_PUSH_MARKER in text or LEGACY_WRAPPER_MARKER in text or bool(is_pre_commit_script(str(path)))
 
 
 def main() -> int:
@@ -49,35 +62,27 @@ def main() -> int:
         common_dir = repo_root / common_dir
     hooks_dir = common_dir / "hooks"
     push_hook = hooks_dir / "pre-push"
-    chain = hooks_dir / "pre-push.pre-commit"
-    ours = push_hook.is_file() and WRAPPER_MARKER in push_hook.read_text(encoding="utf-8", errors="replace")
-    for hook_type in HOOK_TYPES:
+    legacy_chain = hooks_dir / "pre-push.pre-commit"
+
+    for hook_type in PRE_COMMIT_HOOK_TYPES:
         path = hooks_dir / hook_type
-        if os.path.lexists(str(path)) and not (hook_type == "pre-push" and ours) and not is_our_script(str(path)):
+        if os.path.lexists(str(path)) and not is_our_script(str(path)):
             print(f"已有用户 hook，保留原文件，请先处理安装冲突：{path}", file=sys.stderr)
             return 1
-    if os.path.lexists(str(chain)) and not is_our_script(str(chain)):
-        print(f"已有非 pre-commit 底层脚本，保留原文件，请先处理安装冲突：{chain}", file=sys.stderr)
-        return 1
-    if ours and not chain.is_file():
-        print(f"项目 pre-push 包装缺少原 pre-commit 链：{chain}", file=sys.stderr)
+    if os.path.lexists(str(push_hook)) and not _is_ours_pre_push(push_hook, is_our_script):
+        print(f"已有用户 hook，保留原文件，请先处理安装冲突：{push_hook}", file=sys.stderr)
         return 1
 
     executable = project_python_executable(repo_root)
-    original_wrapper = push_hook.read_bytes() if ours else None
-    if ours:
-        os.replace(str(chain), str(push_hook))
     returncode = subprocess.call([executable, "-m", "pre_commit", "install"], cwd=str(repo_root))
     if returncode:
-        if original_wrapper is not None:
-            os.replace(str(push_hook), str(chain))
-            push_hook.write_bytes(original_wrapper)
-            push_hook.chmod(0o755)
         return int(returncode)
-    os.replace(str(push_hook), str(chain))
-    push_hook.write_text(_wrapper_content(repo_root, executable), encoding="utf-8")
+
+    push_hook.write_text(_pre_push_hook_content(repo_root, executable), encoding="utf-8")
     push_hook.chmod(0o755)
-    print(f"APS pre-push wrapper installed at {push_hook}")
+    if legacy_chain.is_file() and is_our_script(str(legacy_chain)):
+        legacy_chain.unlink()
+    print(f"APS native pre-push hook installed at {push_hook}")
     return 0
 
 

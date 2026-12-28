@@ -41,20 +41,20 @@ SOURCE_KINDS = ["candidate_adoption", "trial_adoption", "candidate_adoption"]
 DECISION_SHEETS: Tuple[Tuple[str, int], ...] = (
     ("方案总览", 24),
     ("批次影响", 48),
-    ("工序变化", 99),
+    ("工序变化", 98),
     ("资源影响", 94),
-    ("覆盖工序", 6),
-    ("准备需求", 71),
+    ("覆盖工序", 5),
+    ("准备需求", 70),
     ("工种切换", 21),
     ("推荐说明", 28),
     ("工序安排", 31),
-    ("剩余需求", 46),
+    ("剩余需求", 45),
     ("共同计算", 21),
     ("目标预算", 19),
     ("进步事件", 30),
     ("搜索阶段", 17),
     ("评价范围", 15),
-    ("范围成员", 16),
+    ("范围成员", 15),
     ("指标计算方式", 8),
     ("比较范围", 2),
 )
@@ -99,13 +99,10 @@ def _edge_segment(spans: Sequence[Span], edge: Mapping[str, Any], key: str) -> S
 def _gantt(
     client: SampleClient,
     plan_ref: str,
-    token: str,
     tasks: Sequence[Mapping[str, Any]],
     merged_external_groups: Mapping[MergedGroupKey, str],
 ) -> Dict[str, Any]:
-    graph = client.get(BASE + "/plans/" + plan_ref + "/gantt-graph?" + urlencode({"snapshot_ref": token}))[
-        "gantt_graph"
-    ]
+    graph = client.get(BASE + "/plans/" + plan_ref + "/gantt-graph")["gantt_graph"]
     task_by_ref = {row["task_ref"]: row for row in tasks}
     node_by_ref = {node["task_ref"]: node for node in graph["nodes"]}
     critical, edges = graph["critical_task_refs"], graph["critical_edges"]
@@ -136,8 +133,8 @@ def _gantt(
             require(
                 from_node["operation_ref"] in to_node["predecessor_operation_refs"], f"工艺关键边不是真实前驱：{edge}"
             )
-            g1 = merged_external_groups.get((from_node["batch_id"], from_node["piece_id"], from_node["operation_ref"]))
-            g2 = merged_external_groups.get((to_node["batch_id"], to_node["piece_id"], to_node["operation_ref"]))
+            g1 = merged_external_groups.get((from_node["batch_id"], from_node["operation_ref"]))
+            g2 = merged_external_groups.get((to_node["batch_id"], to_node["operation_ref"]))
             if g1 is not None and g1 == g2:
                 require(
                     (from_node["start"], from_node["end"]) == (to_node["start"], to_node["end"]),
@@ -161,8 +158,8 @@ def _gantt(
     return {"nodes": len(node_by_ref), "critical": len(critical), "edges": len(edges), "graph": graph}
 
 
-def _capacity(client: SampleClient, plan_ref: str, token: str, tasks: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    occupancy = client.get(BASE + "/plans/" + plan_ref + "/capacity?" + urlencode({"snapshot_ref": token}))["occupancy"]
+def _capacity(client: SampleClient, plan_ref: str, tasks: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    occupancy = client.get(BASE + "/plans/" + plan_ref + "/capacity")["occupancy"]
     resources: List[Mapping[str, Any]] = occupancy["resources"]
     require(
         occupancy["state"] == "available" and bool(resources),
@@ -259,8 +256,9 @@ def _history(client: SampleClient, plans: Sequence[Dict[str, Any]], v3_doc: Mapp
             else (plan["run"]["run_ref"], plan["candidate"]["candidate_ref"])
         )
         require(
-            (entry["source_kind"], ident["plan_ref"], recorded) == (kind, plan["plan"]["plan_ref"], adopted),
-            f"走势条目来源不符：{ident}",
+            entry["entry_ref"] == "plan:" + plan["plan"]["plan_ref"]
+            and (entry["source_kind"], ident["plan_ref"], recorded) == (kind, plan["plan"]["plan_ref"], adopted),
+            f"走势条目来源不符：{entry['entry_ref']} / {ident}",
         )
     return {"versions": versions, "trend": len(entries)}
 
@@ -402,7 +400,6 @@ def _fetch_paged(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     base_params = {k: v for k, v in params.items() if v is not None}
     first_doc = client.document(url_base + "?" + urlencode({**base_params, "page": 1, "size": _PAGE_SIZE}))
-    token = first_doc["meta"]["snapshot_ref"]
     first_data = dict(first_doc["data"])
     items = list(first_data["items"])
     merged_codes = dict(first_data["resource_business_codes"]) if "resource_business_codes" in first_data else None
@@ -411,10 +408,7 @@ def _fetch_paged(
     page_info, page = first_data["page"], 1
     while page_info["has_more"]:
         page += 1
-        next_doc = client.document(
-            url_base + "?" + urlencode({**base_params, "page": page, "size": _PAGE_SIZE, "snapshot_ref": token})
-        )
-        require(next_doc["meta"]["snapshot_ref"] == token, f"分页续票 snapshot_ref 漂移：{url_base} 第 {page} 页")
+        next_doc = client.document(url_base + "?" + urlencode({**base_params, "page": page, "size": _PAGE_SIZE}))
         next_data = next_doc["data"]
         items.extend(next_data["items"])
         if merged_codes is not None and "resource_business_codes" in next_data:
@@ -823,7 +817,7 @@ def _reconcile_impact_sheets(
             )
         op_pairs.append(
             (
-                (r["batch_label"], r["sequence"], r["process_label"], r["piece_id"]),
+                (r["batch_label"], r["sequence"], r["process_label"]),
                 (
                     r["quantity"],
                     None if b is None else local_time_str(b["start"]),
@@ -845,7 +839,7 @@ def _reconcile_impact_sheets(
         _check_keyed(
             "工序变化",
             sheets["工序变化"],
-            key_cols=("批次号", "工序号", "工序名称", "分件编号"),
+            key_cols=("批次号", "工序号", "工序名称"),
             value_cols=(
                 "数量",
                 "对比基准开始",
@@ -931,7 +925,6 @@ def _reconcile_impact_sheets(
                         info["batch_label"],
                         info["sequence"],
                         info["process_label"],
-                        info["piece_id"],
                     )
                 )
         require(
@@ -945,9 +938,7 @@ def _reconcile_impact_sheets(
                 unplanned += st == "missing"
                 deferred += st == "deferred"
                 kind_lbl = "其他未安排" if st == "missing" else "缺料未安排"
-                cov_expected.append(
-                    (side_label, kind_lbl, r["batch_label"], r["sequence"], r["process_label"], r["piece_id"])
-                )
+                cov_expected.append((side_label, kind_lbl, r["batch_label"], r["sequence"], r["process_label"]))
         require(
             unplanned == side_cov["unplanned_operation_count"] and deferred == side_cov["deferred_operation_count"],
             f"覆盖工序未排/缺料计数与资源覆盖不符：{side_key}",
@@ -955,7 +946,7 @@ def _reconcile_impact_sheets(
     checked += _check_multiset(
         "覆盖工序",
         sheets["覆盖工序"],
-        cols=("比较侧", "分类", "批次号", "工序号", "工序名称", "分件编号"),
+        cols=("比较侧", "分类", "批次号", "工序号", "工序名称"),
         expected=cov_expected,
     )
 
@@ -963,7 +954,7 @@ def _reconcile_impact_sheets(
         _check_keyed(
             "准备需求",
             sheets["准备需求"],
-            key_cols=("批次号", "工序号", "工序名称", "分件编号"),
+            key_cols=("批次号", "工序号", "工序名称"),
             value_cols=(
                 "所选需求目标量",
                 "所选准备标准工时",
@@ -977,7 +968,7 @@ def _reconcile_impact_sheets(
                 "准备需求",
                 (
                     (
-                        (r["batch_label"], r["sequence"], r["process_label"], r["piece_id"]),
+                        (r["batch_label"], r["sequence"], r["process_label"]),
                         (
                             r["after"]["target_quantity"],
                             r["after"]["setup_standard_hours"],
@@ -1139,7 +1130,6 @@ def _reconcile_schedule_sheets(
                         r["batch_label"],
                         r["sequence"],
                         r["process_label"],
-                        r["piece_id"],
                         a["target_quantity"],
                         a["setup_standard_hours"],
                         a["processing_standard_hours"],
@@ -1158,7 +1148,6 @@ def _reconcile_schedule_sheets(
                         r["batch_label"],
                         r["sequence"],
                         r["process_label"],
-                        r["piece_id"],
                         b["target_quantity"],
                         b["setup_standard_hours"],
                         b["processing_standard_hours"],
@@ -1173,7 +1162,6 @@ def _reconcile_schedule_sheets(
             "批次号",
             "工序号",
             "工序名称",
-            "分件编号",
             "需求目标量",
             "准备标准工时",
             "加工标准工时",
@@ -1344,7 +1332,7 @@ def _reconcile_process_and_meta_sheets(
     exported_scopes = [tuple(r[c] for c in ("评价范围编号",) + sc_cols) for r in sc_rows]
 
     mem_h, mem_rows = _sheet_table(sheets["范围成员"], "范围成员")
-    mem_cols = ("评价范围编号", "成员类型", "成员顺序", "批次号", "工序号", "工序名称", "分件编号")
+    mem_cols = ("评价范围编号", "成员类型", "成员顺序", "批次号", "工序号", "工序名称")
     require(all(c in mem_h for c in mem_cols), f"“范围成员”缺少核心列：{mem_h}")
     expected_mem_total = sum(
         sc["scheduled_operation_count"] + sc["complete_batch_count"] for sc in p_head["scopes"].values()
@@ -1411,13 +1399,13 @@ def _reconcile_process_and_meta_sheets(
 
 
 def _check_download_headers(
-    headers: Mapping[str, str], *, run_ref: str, snapshot_ref: str, expected_row_count: int, label: str
+    headers: Mapping[str, str], *, run_ref: str, as_of: str, expected_row_count: int, label: str
 ) -> None:
     require(
         headers.get("x-workbench-run-ref") == run_ref
-        and headers.get("x-workbench-snapshot-ref") == snapshot_ref
+        and headers.get("x-workbench-as-of") == as_of
         and headers.get("x-workbench-row-count") == str(expected_row_count),
-        f"{label} 响应头不匹配：{headers.get('x-workbench-run-ref')}/{headers.get('x-workbench-snapshot-ref')}/{headers.get('x-workbench-row-count')}",
+        f"{label} 响应头不匹配：{headers.get('x-workbench-run-ref')}/{headers.get('x-workbench-as-of')}/{headers.get('x-workbench-row-count')}",
     )
 
 
@@ -1431,9 +1419,9 @@ def _exports(
 ) -> Dict[str, Any]:
     official = verify_exports(client, document, BASE + "/plans/" + v3["plan"]["plan_ref"], None, "v3-official")
     decision = v3["candidate"]["decision"]
-    run_ref, token = v3["run"]["run_ref"], decision["meta"]["snapshot_ref"]
+    run_ref, as_of = v3["run"]["run_ref"], decision["meta"]["as_of"]
     path = BASE + "/scheduling/runs/" + run_ref + "/decision/export?"
-    xlsx, xlsx_headers = client.download(path + urlencode({"format": "xlsx", "section": "all", "snapshot_ref": token}))
+    xlsx, xlsx_headers = client.download(path + urlencode({"format": "xlsx", "section": "all", "as_of": as_of}))
     selected_label = _candidate_label(decision, decision["data"]["scope"]["selected_candidate_ref"])
     recommended_label = _candidate_label(decision, decision["data"]["recommendation"]["candidate_ref"])
     sheets = _decision_sheets(xlsx)
@@ -1474,9 +1462,9 @@ def _exports(
         sheets, decision, facts, selected_label=selected_label, recommended_label=recommended_label
     )
     decision_rows += proc_rows
-    # 放到明细首读与续票之后下载 CSV，直接复用原总览 snapshot_ref 证明总览票仍有效（省去单独 /summary 复验）。
+    # 放到明细分页读取之后下载 CSV，回传原决策总览的 as_of 核对不可变导出与读取时间一致性。
     overview_csv, csv_headers = client.download(
-        path + urlencode({"format": "csv", "section": "overview", "snapshot_ref": token})
+        path + urlencode({"format": "csv", "section": "overview", "as_of": as_of})
     )
     csv_rows = list(csv.reader(io.StringIO(overview_csv.decode("utf-8-sig"))))
     require(
@@ -1495,14 +1483,14 @@ def _exports(
     _check_download_headers(
         xlsx_headers,
         run_ref=run_ref,
-        snapshot_ref=token,
+        as_of=as_of,
         expected_row_count=overview + decision_rows,
         label="决策 XLSX",
     )
     _check_download_headers(
         csv_headers,
         run_ref=run_ref,
-        snapshot_ref=token,
+        as_of=as_of,
         expected_row_count=len(expected_overview),
         label="决策 CSV 总览",
     )
@@ -1518,9 +1506,9 @@ def _exports(
 
 
 def _whole_plan_document(client: SampleClient, v3: Mapping[str, Any]) -> Dict[str, Any]:
-    """Reuse ``v3["document"]`` when it already carries a whole-plan snapshot and provenance; otherwise fetch once."""
+    """Reuse ``v3["document"]`` when it already carries a whole-plan workspace with provenance; otherwise fetch once."""
     doc = v3["document"]
-    if doc["meta"]["snapshot_ref"] is not None and "provenance" in doc["data"]:
+    if "provenance" in doc["data"]:
         return doc
     return client.document(BASE + "/plans/" + v3["plan"]["plan_ref"] + "/workspace")
 
@@ -1537,13 +1525,12 @@ def reconcile_readouts(
     v2, v3 = plans[-2], plans[-1]
     plan_ref = v3["plan"]["plan_ref"]
     document = _whole_plan_document(client, v3)
-    token = document["meta"]["snapshot_ref"]
     tasks = document["data"]["tasks"]
     with summary.step("C3", "正式甘特关键链（采用时冻结）") as facts:
-        gantt = _gantt(client, plan_ref, token, tasks, merged_external_groups)
+        gantt = _gantt(client, plan_ref, tasks, merged_external_groups)
         facts.append("节点{nodes} 关键工序{critical} 关键边{edges}".format(**gantt))
     with summary.step("C3", "资源负荷 / 利用率 CMD_PROJECT") as facts:
-        load = _capacity(client, plan_ref, token, tasks)
+        load = _capacity(client, plan_ref, tasks)
         facts.append("资源{} 最忙 {} {:.1%}".format(load["resources"], load["busiest"], load["utilization"]))
     with summary.step("C3", "历史目录与走势") as facts:
         history = _history(client, plans, document)

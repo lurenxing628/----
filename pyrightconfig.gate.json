@@ -21,7 +21,6 @@
     "evidence",
     "logs",
     "scripts",
-    "templates_excel",
     "tools",
     "validate_dist_exe.py"
   ],

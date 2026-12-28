@@ -158,7 +158,6 @@ def test_plan_invariants_requires_explicit_merged_external_group_for_shared_wind
             "task_ref": f"t-{seq}",
             "operation_ref": op_ref,
             "batch_id": "B1",
-            "piece_id": None,
             "sequence": seq,
             "source": "external",
             "machine_ref": None,
@@ -175,7 +174,7 @@ def test_plan_invariants_requires_explicit_merged_external_group_for_shared_wind
     with pytest.raises(RuntimeError, match="同批前后道倒挂"):
         plan_invariants(same_window, operator_capacities={})
 
-    groups: Dict[MergedGroupKey, str] = {("B1", None, "op-10"): "B1::G0", ("B1", None, "op-20"): "B1::G0"}
+    groups: Dict[MergedGroupKey, str] = {("B1", "op-10"): "B1::G0", ("B1", "op-20"): "B1::G0"}
     verdict = plan_invariants(same_window, operator_capacities={}, merged_external_groups=groups)
     assert verdict["precedence_pairs"] == 1
 

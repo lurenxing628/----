@@ -327,6 +327,11 @@ EXTERNAL_CALLBACKS: Dict[str, FrozenSet[str]] = {
     ),
 }
 
+# 外部基类在运行周期内按属性读取消费的确切 property：仅子类以 @property / @cached_property 覆写时触发 getter。
+EXTERNAL_CALLBACK_PROPERTIES: Dict[str, FrozenSet[str]] = {
+    "flask.wrappers.Request": frozenset({"max_content_length"}),
+}
+
 
 @dataclass(frozen=True)
 class ResponderSlot:

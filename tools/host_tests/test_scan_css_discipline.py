@@ -9,6 +9,8 @@ from typing import Dict, Optional
 
 from tools import scan_css_discipline as scanner
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _write_repo(tmp_path: Path, styles: Dict[str, str], scripts: Optional[Dict[str, str]] = None) -> str:
     styles_dir = tmp_path / "frontend" / "workbench" / "app" / "styles"
@@ -84,6 +86,7 @@ def test_css_var_01_positive_negative_nested_and_js_writes(tmp_path: Path):
     assert result["by_rule"][scanner.RULE_CSS_IMP] == 0
     var_hits = [item for item in result["findings"] if item["rule"] == scanner.RULE_CSS_VAR]
     assert [item["symbol"] for item in var_hits] == [
+        "--js-dyn-alpha",
         "--shadow-2",
         "--nested-dangling",
         "--alias-target-missing",
@@ -360,7 +363,8 @@ def test_css_imp_01_hidden_host_and_pseudo_element_proof(tmp_path: Path):
     ]
 
 
-def test_css_var_01_shared_js_lexer_write_evidence_and_readonly_rejection(tmp_path: Path):
+def test_css_var_01_controlled_js_patterns_and_strict_negative_rejection(tmp_path: Path):
+    """仅放行 3 类受控显式写入；动态模板、字符串拼接、解构赋值、孤立函数与只读字典 0 误放行。"""
     root = _write_repo(
         tmp_path,
         styles={
@@ -368,542 +372,145 @@ def test_css_var_01_shared_js_lexer_write_evidence_and_readonly_rejection(tmp_pa
             "jsvars.css": """
                 .panel {
                     width: var(--wb-after-regex);
-                    height: var(--wb-computed-key);
-                    min-height: var(--wb-tpl-prefix-ok);
-                    max-height: var(--wb-cat-prefix-ok);
+                    height: var(--wb-opt-chain);
                     color: var(--wb-metric-color);
+                    background: var(--wb-computed-key);
                     border-color: var(--wb-obj-style);
-                    background-image: var(--wb-icon-a);
-                    mask-image: var(--wb-icon-b);
-                    gap: var(--wb-for-of-key);
-                    /* 以下全为只读字典/解构/非写入调用，必须报 CSS-VAR-01 */
-                    padding-left: var(--wb-read-width);
-                    padding-right: var(--wb-sibling-readonly);
-                    margin-left: var(--wb-destructured-not-write);
-                    margin-right: var(--wb-local-helper-not-write);
+                    outline-color: var(--wb-local-map);
+                    /* 以下全为受控子集外或非写入场景，必须报 CSS-VAR-01 */
+                    min-height: var(--wb-tpl-prefix-alpha);
+                    max-height: var(--wb-cat-prefix-alpha);
+                    padding-left: var(--wb-read-only);
+                    padding-right: var(--wb-destructured-const);
+                    padding-top: var(--wb-destructured-param);
+                    margin-left: var(--wb-local-helper);
+                    margin-right: var(--wb-sibling-fn-ghost);
                 }
             """,
         },
         scripts={
-            "RegexAndStyle.jsx": """
-                export function RegexAndStyle({ flag, k }) {
+            "Controlled.jsx": """
+                function reader() {
+                    const map = { '--wb-sibling-fn-ghost': 'red' };
+                    return map;
+                }
+                function setProperty(_target, _prop, _val) {
+                    return null;
+                }
+                function readParam({ style: { '--wb-destructured-param': fromParam } }) {
+                    return fromParam;
+                }
+                export function Controlled({ flag, k, el, props, dynamicProp }) {
                     const r = /['"]/g;
                     document.body.style.setProperty('--wb-after-regex', '1px');
+                    el?.style?.setProperty('--wb-opt-chain', '2px');
                     const color = flag ? { '--wb-metric-color': 'red' } : {};
-                    const props = { style: { '--wb-obj-style': 'blue' } };
+                    const styleObj = { style: { '--wb-obj-style': 'blue' } };
+                    const map = { '--wb-local-map': 'green' };
+                    const READ_ONLY = { '--wb-read-only': 'width' };
+                    const {
+                        style: { '--wb-destructured-const': local },
+                    } = props;
+                    el.style.setProperty(dynamicProp, '1px');
+                    el.style.setProperty(`--wb-tpl-prefix-${k}`, '1px');
+                    el.style.setProperty('--wb-cat-prefix-' + k, '1px');
+                    setProperty(el, '--wb-local-helper', '1px');
+                    void reader;
+                    void readParam;
+                    void READ_ONLY;
+                    void local;
                     return (
                         <div
                             data-re={String(r)}
-                            {...props}
+                            {...styleObj}
                             style={{
                                 ...color,
                                 ['--wb-computed-key']: '1px',
                                 [`--wb-tpl-prefix-${k}`]: '2px',
                                 ['--wb-cat-prefix-' + k]: '3px',
                             }}
-                        />
+                        >
+                            <span style={map} />
+                        </div>
                     );
                 }
             """,
-            "IconFlowAndReadonly.jsx": """
-                const ICONS = Object.freeze({
-                    '--wb-icon-a': 'chevron-down',
-                    '--wb-icon-b': 'clock-3',
-                });
-                const READ_ONLY = { '--wb-read-width': 'width' };
-                const SIBLING_READ_ONLY = { '--wb-sibling-readonly': 'height' };
-                const FOR_MAP = { '--wb-for-of-key': '8px' };
-
-                function themedIcons() {
-                    return Object.entries(ICONS).map(([name, icon]) => [name, icon]);
-                }
-
-                function setProperty(_target, _prop, _val) {
-                    return null;
-                }
-
-                export function applyIcons(el, props, dynamicProp) {
-                    const {
-                        style: { '--wb-destructured-not-write': local }
-                    } = props;
-                    Object.keys(READ_ONLY).map((k) => getComputedStyle(el).getPropertyValue(k));
-                    Object.keys(SIBLING_READ_ONLY).forEach((k) => getComputedStyle(el).getPropertyValue(k));
-                    el.style.setProperty(dynamicProp, '1px');
-                    setProperty(el, '--wb-local-helper-not-write', '1px');
-                    themedIcons().forEach(([name, value]) => el.style.setProperty(name, value));
-                    for (const [k, v] of Object.entries(FOR_MAP)) {
-                        el.style.setProperty(k, v);
-                    }
-                    return local;
-                }
-            """,
         },
     )
 
     result = scanner.scan(root)
     assert result["by_rule"][scanner.RULE_CSS_IMP] == 0
     assert [item["symbol"] for item in result["findings"]] == [
-        "--wb-read-width",
-        "--wb-sibling-readonly",
-        "--wb-destructured-not-write",
-        "--wb-local-helper-not-write",
+        "--wb-tpl-prefix-alpha",
+        "--wb-cat-prefix-alpha",
+        "--wb-read-only",
+        "--wb-destructured-const",
+        "--wb-destructured-param",
+        "--wb-local-helper",
+        "--wb-sibling-fn-ghost",
     ]
 
 
-def test_css_var_01_lexical_scope_bindings_and_counterexamples(tmp_path: Path):
-    """覆盖 B3.1 全部 6 类词法作用域反例，以及分支重赋、后置辅助函数、闭包重绑与递归防环。"""
-    cases = {
-        "dual_fn_same_map": """
-            function reader() {
-                const map = { '--wb-ghost': 'red' };
-                return map;
-            }
-            export function Writer() {
-                const map = { '--wb-real': 'blue' };
-                return <div style={map} />;
-            }
-        """,
-        "param_destructuring_shadow": """
-            const obj = { '--wb-ghost': 'red' };
-            function read({ style: obj }) {
-                return <div style={obj} />;
-            }
-            export function Write() {
-                return <div style={{ '--wb-real': 'blue' }} />;
-            }
-        """,
-        "let_sequential_reassign": """
-            export function apply(el) {
-                let key = '--wb-ghost';
-                key = '--wb-real';
-                el.style.setProperty(key, 'blue');
-            }
-        """,
-        "static_concat_exact": """
-            export function apply(el) {
-                el.style.setProperty('--wb-' + 'real', 'blue');
-            }
-        """,
-        "entries_callback_local_alias": """
-            export function apply(el) {
-                const obj = { '--wb-real': 'blue' };
-                const unused = { '--wb-ghost': 'red' };
-                Object.entries(obj).forEach(([k, v]) => {
-                    const name = k;
-                    el.style.setProperty(name, v);
-                });
-                return unused;
-            }
-        """,
-        "jsx_from_entries_tuple": """
-            export function View() {
-                const unused = { '--wb-ghost': 'red' };
-                return <div data-unused={unused} style={Object.fromEntries([['--wb-real', 'blue']])} />;
-            }
-        """,
-    }
-    for name, script in cases.items():
-        root = _write_repo(
-            tmp_path / name,
-            styles={
-                "index.css": '@import "./case.css";\n',
-                "case.css": ".x { color: var(--wb-real); background: var(--wb-ghost); }\n",
-            },
-            scripts={"Case.jsx": script},
-        )
-        result = scanner.scan(root)
-        assert [item["symbol"] for item in result["findings"]] == ["--wb-ghost"], name
-
-    # 分支重赋（两臂覆盖、缺失 else 保留）、后置辅助函数、闭包重绑前后调用、var/let 作用域与递归防环
-    flow_root = _write_repo(
-        tmp_path / "control_flow",
-        styles={
-            "index.css": '@import "./flow.css";\n',
-            "flow.css": """
-                .flow {
-                    --ok: 0;
-                    color: var(--wb-arm-a);
-                    background: var(--wb-arm-b);
-                    border-color: var(--wb-opt-before);
-                    outline-color: var(--wb-opt-after);
-                    fill: var(--wb-hoisted);
-                    stroke: var(--wb-rebind-1);
-                    caret-color: var(--wb-rebind-2);
-                    accent-color: var(--wb-var-out);
-                    column-rule-color: var(--wb-rec);
-                    /* 未写入的旧值与内层 let 遮蔽值必须报 CSS-VAR-01 */
-                    text-decoration-color: var(--wb-overwritten-both);
-                    flood-color: var(--wb-block-let-ghost);
-                    lighting-color: var(--wb-deferred-ghost);
-                }
-            """,
-        },
-        scripts={
-            "Flow.jsx": """
-                export function run(el, cond) {
-                    let both = '--wb-overwritten-both';
-                    if (cond) {
-                        both = '--wb-arm-a';
-                    } else {
-                        both = '--wb-arm-b';
-                    }
-                    el.style.setProperty(both, '1px');
-
-                    let opt = '--wb-opt-before';
-                    if (cond) {
-                        opt = '--wb-opt-after';
-                    }
-                    el.style.setProperty(opt, '1px');
-
-                    el.style.setProperty(hoistedPick(), '1px');
-
-                    let live = '--wb-rebind-1';
-                    const writeArrow = () => el.style.setProperty(live, '1px');
-                    function writeNamed() { el.style.setProperty(live, '1px'); }
-                    writeArrow();
-                    live = '--wb-rebind-2';
-                    writeNamed();
-
-                    let deferred = '--wb-deferred-ghost';
-                    const onlyAfter = () => el.style.setProperty(deferred, '1px');
-                    deferred = '--wb-rebind-2';
-                    onlyAfter();
-
-                    if (cond) {
-                        let innerOnly = '--wb-block-let-ghost';
-                        var hoistedVar = '--wb-var-out';
-                        void innerOnly;
-                    }
-                    el.style.setProperty(hoistedVar, '1px');
-                    recurse(el, 2);
-                }
-                function hoistedPick() {
-                    return '--wb-hoisted';
-                }
-                function recurse(el, n) {
-                    el.style.setProperty('--wb-rec', '1px');
-                    if (n > 0) recurse(el, n - 1);
-                }
-            """,
-        },
-    )
-    flow_res = scanner.scan(flow_root)
-    assert [item["symbol"] for item in flow_res["findings"]] == [
-        "--wb-overwritten-both",
-        "--wb-block-let-ghost",
-        "--wb-deferred-ghost",
-    ]
-
-
-def test_css_var_01_deferred_closure_fixpoint_termination_and_rebind(tmp_path: Path):
-    """覆盖 G1：RAF/onclick/双向相互注册及值增长有限不动点收敛，同时保留闭包二级传递与长字面量重绑。"""
-    long_a = "--wb-" + ("a" * 70) + "-1"
-    long_b = "--wb-" + ("a" * 70) + "-2"
-    divergence_cases = {
-        "raf_self": (
-            """
-            export function render(el) {
-                el.style.setProperty('--wb-raf', '1px');
-                requestAnimationFrame(() => render(el));
-            }
-            """,
-            ".x { color: var(--wb-raf); background: var(--wb-ghost); }\n",
-            ["--wb-ghost"],
-        ),
-        "onclick_self": (
-            """
-            export function paint(el) {
-                el.style.setProperty('--wb-click', '1px');
-                el.onclick = () => paint(el);
-            }
-            """,
-            ".x { color: var(--wb-click); background: var(--wb-ghost); }\n",
-            ["--wb-ghost"],
-        ),
-        "mutual_registration": (
-            """
-            export function ping(el) {
-                el.style.setProperty('--wb-ping', '1px');
-                requestAnimationFrame(() => pong(el));
-            }
-            function pong(el) {
-                el.style.setProperty('--wb-pong', '1px');
-                requestAnimationFrame(() => ping(el));
-            }
-            """,
-            ".x { color: var(--wb-ping); border-color: var(--wb-pong); background: var(--wb-ghost); }\n",
-            ["--wb-ghost"],
-        ),
-        "widening_growth": (
-            """
-            export function grow(el) {
-                function stepStr(s) {
-                    el.style.setProperty(s, '1px');
-                    requestAnimationFrame(() => stepStr(s + 'a'));
-                }
-                function stepObj(box) {
-                    el.style.setProperty('--wb-obj', '1px');
-                    requestAnimationFrame(() => stepObj({ next: box }));
-                }
-                function stepArr(arr) {
-                    el.style.setProperty('--wb-arr', '1px');
-                    requestAnimationFrame(() => stepArr([arr]));
-                }
-                stepStr('--wb-seed');
-                stepObj('--wb-box');
-                stepArr('--wb-box');
-            }
-            """,
-            ".x { color: var(--wb-seed); border-color: var(--wb-obj); outline-color: var(--wb-arr); background: var(--wb-ghost); }\n",
-            ["--wb-ghost"],
-        ),
-        "factory_and_long_literal_rebind": (
-            f"""
-            export function dispatch(el) {{
-                function makeWriter(key) {{
-                    return () => el.style.setProperty(key, '1px');
-                }}
-                function schedule(fn) {{
-                    requestAnimationFrame(() => fn());
-                }}
-                schedule(makeWriter('--wb-factory-1'));
-                schedule(makeWriter('--wb-factory-2'));
-                schedule(makeWriter('{long_a}'));
-                schedule(makeWriter('{long_b}'));
-            }}
-            """,
-            (
-                ".x {\n"
-                "  color: var(--wb-factory-1);\n"
-                "  border-color: var(--wb-factory-2);\n"
-                f"  fill: var({long_a});\n"
-                f"  stroke: var({long_b});\n"
-                "  background: var(--wb-ghost);\n"
-                "}\n"
-            ),
-            ["--wb-ghost"],
-        ),
-    }
-
-    for name, (script, css_text, expected_missing) in divergence_cases.items():
-        root = _write_repo(
-            tmp_path / name,
-            styles={"index.css": '@import "./case.css";\n', "case.css": css_text},
-            scripts={"Case.jsx": script},
-        )
-        result = scanner.scan(root)
-        assert [item["symbol"] for item in result["findings"]] == expected_missing, name
-
-
-def test_css_var_01_reachable_exits_async_hoist_and_esm_block_scope(tmp_path: Path):
-    """覆盖 G2：退出分支不污染、循环/switch/finally 控制流、async 声明不重复登记与 ESM 块级函数遮蔽。"""
+def test_css_var_01_setproperty_write_cleanup_fallback_and_missing_mutation(tmp_path: Path):
+    """覆盖显式写入、变量/空串清理不误判、CSS 带 fallback 跳过与删除显式写入必报 CSS-VAR-01。"""
+    script_body = """
+        export function syncVars(style, name, value, priority, suffix) {
+            style.setProperty('--icon-active', value);
+            style.setProperty('--icon-concat', '' + suffix);
+            style.setProperty(name, value, priority);
+            style.setProperty('--icon-cleared-single', '');
+            style.setProperty('--icon-cleared-double', "", 'important');
+            style.setProperty('--icon-cleared-tpl', ``);
+            style.setProperty('--icon-cleared-omit');
+        }
+    """
     root = _write_repo(
         tmp_path,
         styles={
-            "index.css": '@import "./g2.css";\n',
-            "g2.css": """
-                .g2 {
-                    color: var(--wb-if-then-live);
-                    background: var(--wb-if-else-live);
-                    border-color: var(--wb-loop-break);
-                    outline-color: var(--wb-switch-a);
-                    fill: var(--wb-switch-b);
-                    stroke: var(--wb-finally-ran);
-                    caret-color: var(--wb-async-real);
-                    accent-color: var(--wb-outer-fn);
-                    /* 退出后死代码、return 分支污染、async 重绑旧值与块函数遮蔽值均必报 CSS-VAR-01 */
-                    column-rule-color: var(--wb-then-exit-ghost);
-                    text-decoration-color: var(--wb-else-exit-ghost);
-                    flood-color: var(--wb-after-both-exit-ghost);
-                    lighting-color: var(--wb-after-break-ghost);
-                    stop-color: var(--wb-after-try-finally-ghost);
-                    border-top-color: var(--wb-async-ghost);
-                    border-bottom-color: var(--wb-block-fn-ghost);
-                    border-left-color: var(--wb-leaked-fn-ghost);
+            "index.css": '@import "./controls.css";\n',
+            "controls.css": """
+                .ctrl {
+                    background-image: var(--icon-active);
+                    mask-image: var(--icon-concat);
+                    list-style-image: var(--icon-with-fallback, none);
+                    border-image: var(--icon-cleared-single);
+                    content: var(--icon-cleared-double);
+                    cursor: var(--icon-cleared-tpl);
+                    clip-path: var(--icon-cleared-omit);
                 }
             """,
         },
-        scripts={
-            "ControlFlow.jsx": """
-                export function controlFlow(el, cond, items, mode) {
-                    let keep = '--wb-if-then-live';
-                    if (cond) {
-                        keep = '--wb-then-exit-ghost';
-                        return;
-                    }
-                    el.style.setProperty(keep, '1px');
-
-                    let fromThen = '--wb-init';
-                    if (cond) {
-                        fromThen = '--wb-if-else-live';
-                    } else {
-                        fromThen = '--wb-else-exit-ghost';
-                        throw new Error('abort');
-                    }
-                    el.style.setProperty(fromThen, '1px');
-
-                    let found = '--wb-if-then-live';
-                    for (const _item of items) {
-                        if (cond) {
-                            found = '--wb-loop-break';
-                            break;
-                            el.style.setProperty('--wb-after-break-ghost', '1px');
-                        }
-                    }
-                    el.style.setProperty(found, '1px');
-
-                    let sw = '--wb-switch-a';
-                    switch (mode) {
-                        case 'a':
-                            sw = '--wb-switch-a';
-                            break;
-                        case 'b':
-                            sw = '--wb-switch-b';
-                            break;
-                    }
-                    el.style.setProperty(sw, '1px');
-                }
-
-                export function bothExitAndFinally(el, cond) {
-                    if (cond) {
-                        return;
-                    } else {
-                        throw new Error('stop');
-                    }
-                    el.style.setProperty('--wb-after-both-exit-ghost', '1px');
-                }
-
-                export function withFinally(el) {
-                    try {
-                        return;
-                    } finally {
-                        el.style.setProperty('--wb-finally-ran', '1px');
-                    }
-                    el.style.setProperty('--wb-after-try-finally-ghost', '1px');
-                }
-
-                export function asyncRebind(el) {
-                    let key = '--wb-async-real';
-                    async function apply() {
-                        el.style.setProperty(key, '1px');
-                    }
-                    apply();
-                    key = '--wb-async-ghost';
-                }
-
-                export function esmBlockFunctions(el, cond) {
-                    function pick() {
-                        return '--wb-outer-fn';
-                    }
-                    {
-                        function pick() {
-                            return '--wb-block-fn-ghost';
-                        }
-                        void pick;
-                    }
-                    el.style.setProperty(pick(), '1px');
-
-                    if (cond) {
-                        function scopedOnly() {
-                            return '--wb-leaked-fn-ghost';
-                        }
-                        void scopedOnly;
-                    }
-                    el.style.setProperty(scopedOnly(), '1px');
-                }
-            """,
-        },
+        scripts={"Controls.jsx": script_body},
     )
 
-    result = scanner.scan(root)
-    assert result["by_rule"][scanner.RULE_CSS_IMP] == 0
-    assert [item["symbol"] for item in result["findings"]] == [
-        "--wb-then-exit-ghost",
-        "--wb-else-exit-ghost",
-        "--wb-after-both-exit-ghost",
-        "--wb-after-break-ghost",
-        "--wb-after-try-finally-ghost",
-        "--wb-async-ghost",
-        "--wb-block-fn-ghost",
-        "--wb-leaked-fn-ghost",
+    baseline = scanner.scan(root)
+    assert baseline["by_rule"][scanner.RULE_CSS_IMP] == 0
+    assert [item["symbol"] for item in baseline["findings"]] == [
+        "--icon-cleared-single",
+        "--icon-cleared-double",
+        "--icon-cleared-tpl",
+        "--icon-cleared-omit",
+    ]
+
+    ctrl_path = tmp_path / "frontend" / "workbench" / "app" / "Controls.jsx"
+    ctrl_path.write_text(
+        textwrap.dedent(script_body).lstrip("\n").replace("style.setProperty('--icon-active', value);\n", ""),
+        encoding="utf-8",
+    )
+    mutated = scanner.scan(root)
+    assert [item["symbol"] for item in mutated["findings"]] == [
+        "--icon-active",
+        "--icon-cleared-single",
+        "--icon-cleared-double",
+        "--icon-cleared-tpl",
+        "--icon-cleared-omit",
     ]
 
 
-def test_css_var_01_object_props_shorthand_methods_and_destructuring_defaults(tmp_path: Path):
-    """覆盖 G3：对象属性映射、对象简写/计算方法与别名调用，以及解构已提供/缺失/undefined/未知/分支合流默认值规则。"""
-    root = _write_repo(
-        tmp_path,
-        styles={
-            "index.css": '@import "./g3.css";\n',
-            "g3.css": """
-                .g3 {
-                    color: var(--wb-method-call);
-                    background: var(--wb-method-alias);
-                    border-color: var(--wb-method-destructured);
-                    outline-color: var(--wb-computed-method);
-                    fill: var(--wb-provided);
-                    stroke: var(--wb-missing-default);
-                    caret-color: var(--wb-undef-default);
-                    accent-color: var(--wb-branch-real);
-                    column-rule-color: var(--wb-branch-default);
-                    /* 已提供属性不触发默认、显式 null 不触发默认、未知对象不造假默认 */
-                    text-decoration-color: var(--wb-provided-default-ghost);
-                    flood-color: var(--wb-null-default-ghost);
-                    lighting-color: var(--wb-unknown-default-ghost);
-                }
-            """,
-        },
-        scripts={
-            "ObjAndDefaults.jsx": """
-                export function applyAll(el, unknownOpts, cond) {
-                    const methodName = 'writeComputed';
-                    const controls = {
-                        apply(key) {
-                            el.style.setProperty(key, '1px');
-                        },
-                        async [methodName](key) {
-                            el.style.setProperty(key, '1px');
-                        },
-                    };
-                    controls.apply('--wb-method-call');
-                    const alias = controls.apply;
-                    alias('--wb-method-alias');
-                    const { apply } = controls;
-                    apply('--wb-method-destructured');
-                    controls[methodName]('--wb-computed-method');
-
-                    function writeCfg({ key: k = '--wb-provided-default-ghost' }) {
-                        el.style.setProperty(k, '1px');
-                    }
-                    writeCfg({ key: '--wb-provided' });
-
-                    const { key: missingKey = '--wb-missing-default' } = {};
-                    el.style.setProperty(missingKey, '1px');
-
-                    const { key: undefKey = '--wb-undef-default' } = { key: undefined };
-                    el.style.setProperty(undefKey, '1px');
-
-                    const { key: nullKey = '--wb-null-default-ghost' } = { key: null };
-                    el.style.setProperty(nullKey, '1px');
-
-                    const { key: unknownKey = '--wb-unknown-default-ghost' } = unknownOpts;
-                    el.style.setProperty(unknownKey, '1px');
-
-                    const branchCfg = cond ? { key: '--wb-branch-real' } : {};
-                    const { key: branchKey = '--wb-branch-default' } = branchCfg;
-                    el.style.setProperty(branchKey, '1px');
-                }
-            """,
-        },
-    )
-
-    result = scanner.scan(root)
-    assert result["by_rule"][scanner.RULE_CSS_IMP] == 0
-    assert [item["symbol"] for item in result["findings"]] == [
-        "--wb-provided-default-ghost",
-        "--wb-null-default-ghost",
-        "--wb-unknown-default-ghost",
-    ]
+def test_css_discipline_real_repo_clean():
+    """全仓实扫 0 报错。"""
+    real = scanner.scan(str(REPO_ROOT))
+    assert real["total"] == 0, real["findings"]
 
 
 def test_css_discipline_cli_exit_codes_and_quiet_mode(tmp_path: Path, capsys):

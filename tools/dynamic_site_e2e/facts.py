@@ -2,11 +2,11 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Dict, List, NamedTuple
+from typing import Any, Dict, NamedTuple, Set, Tuple, Union
 
 
-class FieldFact(NamedTuple):
-    """One production report this probe submitted on a v1 task."""
+class ClosedFieldFact(NamedTuple):
+    """One closed production report this probe submitted on a v1 task."""
 
     kind: str  # complete / continuation / paused / other_machine
     label: str
@@ -22,19 +22,48 @@ class FieldFact(NamedTuple):
     operator_ref: str
 
 
-class FieldChanges(NamedTuple):
-    """The four reports, the continuation's finish estimate, the pause instant with the free stretch where the paused
-    remainder resumes, and the urgent batch."""
+class OpenTailFieldFact(NamedTuple):
+    """The open continuation-tail production report submitted on a v1 task."""
 
-    facts: List[FieldFact]
+    kind: str  # continuation_open_tail
+    label: str
+    task_ref: str
+    operation_ref: str
+    batch_id: str
+    report_ref: str
+    actual_start: datetime
+    machine_ref: str
+    operator_ref: str
+    actual_end: None = None
+    quantity: None = None
+    effective_hours: None = None
+
+
+FieldFact = Union[ClosedFieldFact, OpenTailFieldFact]
+
+
+class FieldChanges(NamedTuple):
+    """The four closed reports plus one open continuation tail, the continuation's finish estimate,
+    the pause instant with the free stretch where the paused remainder resumes, and the urgent batch."""
+
+    closed_facts: Tuple[ClosedFieldFact, ...]
+    open_tail_fact: OpenTailFieldFact
     finish_estimate: datetime
     pause_ref: str
     paused_at: datetime
     resume_at: datetime
     urgent: Dict[str, Any]
 
-    def fact(self, kind: str) -> FieldFact:
-        return next(fact for fact in self.facts if fact.kind == kind)
+    @property
+    def facts(self) -> Tuple[FieldFact, ...]:
+        return (*self.closed_facts, self.open_tail_fact)
+
+    def fact(self, kind: str) -> ClosedFieldFact:
+        return next(fact for fact in self.closed_facts if fact.kind == kind)
+
+    @property
+    def reported_operation_refs(self) -> Set[str]:
+        return {fact.operation_ref for fact in self.facts}
 
     @property
     def pause_release_at(self) -> datetime:

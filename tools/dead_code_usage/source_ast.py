@@ -20,7 +20,7 @@ import io
 import re
 import tokenize
 from dataclasses import dataclass
-from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 Pos2D = Tuple[int, int]  # (1-based line, 0-based UTF-16 code unit col)
 Span2D = Tuple[Pos2D, Pos2D]  # 左闭右开二维区间 [start, end)
@@ -79,9 +79,48 @@ class _FStringField:
     spec_fields: Tuple[_FStringField, ...]
 
 
-def _split_physical_lines(text: str) -> Tuple[str, ...]:
+def split_physical_lines(text: str) -> Tuple[str, ...]:
     """仅按物理换行符切行，避免 ``str.splitlines()`` 将 ``\\x0c`` 或 ``\\u2028`` 误切为新行。"""
     return tuple(_PHYS_LINE_RE.split(text))
+
+
+def scip_position_encoding(doc: Mapping[str, Any]) -> str:
+    """识别 SCIP 文档位置编码（``utf8`` / ``utf32`` / 默认 ``utf16``）。"""
+    raw = doc.get("position_encoding")
+    if raw is None:
+        raw = doc.get("positionEncoding")
+    if raw in (1, "UTF8CodeUnitOffsetFromLineStart"):
+        return "utf8"
+    if raw in (3, "UTF32CodeUnitOffsetFromLineStart"):
+        return "utf32"
+    return "utf16"
+
+
+def scip_col_to_utf16(lines: Sequence[str], line_no: int, col: int, encoding: str) -> Optional[int]:
+    """将 SCIP 位置编码下的列号转为 0-based UTF-16 码元列号。"""
+    if encoding == "utf16":
+        return col
+    if line_no < 1 or line_no > len(lines):
+        return None
+    if encoding == "utf8":
+        return utf16_col(lines[line_no - 1], col)
+    return char_to_utf16_col(lines[line_no - 1], col)
+
+
+def scip_occ_span(occ: Mapping[str, Any], encoding: str, lines: Sequence[str]) -> Optional[Span2D]:
+    """将 SCIP occurrence 的三元或四元 ``range`` 转为统一 UTF-16 坐标 ``Span2D``。"""
+    rng = occ.get("range")
+    if not rng or len(rng) not in (3, 4):
+        return None
+    if len(rng) == 3:
+        start_line, start_raw, end_line, end_raw = int(rng[0]) + 1, int(rng[1]), int(rng[0]) + 1, int(rng[2])
+    else:
+        start_line, start_raw, end_line, end_raw = int(rng[0]) + 1, int(rng[1]), int(rng[2]) + 1, int(rng[3])
+    start_col = scip_col_to_utf16(lines, start_line, start_raw, encoding)
+    end_col = scip_col_to_utf16(lines, end_line, end_raw, encoding)
+    if start_col is None or end_col is None:
+        return None
+    return (start_line, start_col), (end_line, end_col)
 
 
 def byte_to_char_col(line_str: str, byte_col: int) -> int:
@@ -441,7 +480,7 @@ def _sync_positions(
 def _fix_fstring_expr_local(expr_text: str) -> Tuple[ast.expr, Tuple[str, ...]]:
     """局部解析 ``"(" + expr_text + ")"`` 并递归修复其中可能嵌套的 f-string。"""
     wrapped = "(" + expr_text + ")"
-    local_lines = _split_physical_lines(wrapped)
+    local_lines = split_physical_lines(wrapped)
     sub_tree = ast.parse(wrapped, mode="eval").body
     if _has_joined_str(sub_tree):
         _fix_joined_strs(sub_tree, local_lines, _tokenize_string_tokens(wrapped, local_lines))
@@ -1400,7 +1439,7 @@ def resolve_script_sibling_module(
 def parse_source(text: str, filename: str, *, type_comments: bool = False) -> ParsedSource:
     """统一源码准入入口：返回坐标校正后的 AST、物理行切片与唯一 ``TYPE_CHECKING`` 分类。"""
     tree = ast.parse(text, filename=filename, type_comments=type_comments)
-    lines = _split_physical_lines(text)
+    lines = split_physical_lines(text)
     if _has_joined_str(tree):
         _fix_joined_strs(tree, lines, _tokenize_string_tokens(text, lines))
     tc_ifs = classify_type_checking_ifs(tree)

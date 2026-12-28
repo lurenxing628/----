@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import List, Optional
 
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tools.daily_gate_scope import discover_test_files
+
 ROOT = Path(__file__).resolve().parents[1]
-TESTS = ROOT / "tests"
 DEFAULT_OUTPUT = ROOT / "evidence/QualityGate/test_inventory.csv"
 
 RE_TEST = re.compile(r"^\s*def test_", re.M)
@@ -44,7 +50,7 @@ def biz_modules(text):
 def classify(name, ntest, is_main_style, n_assert, n_cjk, n_dom, biz, uses_app, uses_db, glob_patch, has_finally):
     # 自指：测门禁工具自己
     if re.search(
-        r"long_gate|full_test_debt|quality_gate|test_registry|debt_ledger|"
+        r"long_gate|full_test_debt|quality_gate|daily_gate_scope|debt_ledger|"
         r"manifest|fingerprint|architecture_scan|git_hook|quickref|codestable",
         name,
     ):
@@ -68,12 +74,10 @@ def classify(name, ntest, is_main_style, n_assert, n_cjk, n_dom, biz, uses_app, 
     return "常规"
 
 
-def collect_rows(tests_dir: Path = TESTS, root: Path = ROOT):
+def collect_rows(root: Path = ROOT):
     rows = []
-    for p in sorted(tests_dir.rglob("*.py")):
-        if "__pycache__" in p.parts:
-            continue
-        rel = p.relative_to(root).as_posix()
+    for rel in discover_test_files(str(root)):
+        p = root / rel
         text = p.read_text(encoding="utf-8")
         ntest = len(RE_TEST.findall(text))
         has_main = bool(RE_MAIN.search(text))

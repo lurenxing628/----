@@ -11,7 +11,6 @@ This script is intentionally smaller than scripts/run_quality_gate.py:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import re
@@ -25,40 +24,30 @@ from typing import Dict, List, Optional, Sequence, Tuple
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.workbench.node_runtime import anchor_node_env
 from tools.daily_gate_scope import (
     ChangedPathSet,
     DailyGateScope,
     plan_daily_gate_scope,
     pre_push_diff_paths,
-    scanner_specs,
     with_local_changes,
 )
 from tools.long_gate_paths import GateContext, resolve_repo_root
 from tools.quality_gate_shared import (
+    PYTEST_XDIST_ARGS,
     GateCheckSpec,
+    build_gate_env,
+    daily_fast_ratchet_specs,
     debt_ledger_sync_spec,
+    extract_passed_test_count,
     solver_go_gate_spec,
+    xdist_available,
 )
 
-# Every daily run includes these two real application contracts.
+# 改动生产代码、前端或配置时默认合并这两项真实应用冒烟（纯文档、*_test.go、cmd/gatecheck/** 与单改测试文件不追加）。
 FOCUSED_PYTEST_NODEIDS: Tuple[str, ...] = (
     "tests/app_runtime/test_runtime_delivery_contracts.py::test_app_create_app_smoke",
     "tests/app_runtime/test_frontend_offline_static_assets.py::test_frontend_static_assets_are_offline_local",
 )
-
-
-def _gate_env() -> Dict[str, str]:
-    env = anchor_node_env(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env.pop("APS_SKIP_QUALITY_GATE", None)
-    return env
-
-
-def _xdist_available() -> bool:
-    return importlib.util.find_spec("xdist") is not None
 
 
 def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckSpec]) -> List[Tuple[str, List[str]]]:
@@ -113,19 +102,26 @@ def build_pytest_command(
     required_targets: Sequence[str],
     *,
     use_xdist: Optional[bool] = None,
+    include_focused: bool = True,
 ) -> Tuple[str, List[str]]:
     covered_files = {target for target in required_targets if "::" not in target}
     pytest_targets = list(required_targets)
-    for nodeid in FOCUSED_PYTEST_NODEIDS:
-        if nodeid not in pytest_targets and nodeid.split("::", 1)[0] not in covered_files:
-            pytest_targets.append(nodeid)
+    if include_focused:
+        for nodeid in FOCUSED_PYTEST_NODEIDS:
+            if nodeid not in pytest_targets and nodeid.split("::", 1)[0] not in covered_files:
+                pytest_targets.append(nodeid)
 
-    enable_xdist = _xdist_available() if use_xdist is None else bool(use_xdist)
-    command = [sys.executable, "-m", "pytest", "-q", "-rfE"]
+    enable_xdist = xdist_available() if use_xdist is None else bool(use_xdist)
+    command = [sys.executable, "-m", "pytest", "-q", "-rfE", "--color=no"]
     if enable_xdist and required_targets and len(pytest_targets) >= 2:
-        command.extend(["-n", "auto", "--dist", "loadscope"])
+        command.extend(PYTEST_XDIST_ARGS)
     command.extend(pytest_targets)
-    label = "impact and focused pytest" if required_targets else "focused pytest"
+    if required_targets and include_focused:
+        label = "impact and focused pytest"
+    elif required_targets:
+        label = "direct pytest"
+    else:
+        label = "focused pytest"
     return label, command
 
 
@@ -143,7 +139,18 @@ def _commands(
             include_gatecheck_tests=scope.solver_go_gatecheck_tests,
         )
         sequential.append((go_gate.check_id, [sys.executable, *go_gate.args[1:]]))
-    sequential.append(build_pytest_command(scope.impact_plan.target_paths, use_xdist=use_xdist))
+    # 纯文档、*_test.go 或 solver_go/cmd/gatecheck/**（target_paths == [] 且范围已知）不追加 pytest，真正 0 pytest。
+    if scope.impact_plan.target_paths:
+        include_focused = scope.impact_plan.selected_group_ids != ["direct_test"]
+        sequential.append(
+            build_pytest_command(
+                scope.impact_plan.target_paths,
+                use_xdist=use_xdist,
+                include_focused=include_focused,
+            )
+        )
+    elif not scope.changed.scope_known:
+        sequential.append(build_pytest_command((), use_xdist=use_xdist, include_focused=True))
     return fast_static, sequential
 
 
@@ -342,9 +349,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         flush=True,
     )
 
-    env = _gate_env()
+    env = build_gate_env()
     ctx = GateContext(resolve_repo_root())
-    specs = scanner_specs(ctx.repo_root)
+    specs = daily_fast_ratchet_specs()
     scope = daily_gate_scope_for_args(ctx.repo_root, args, specs)
     impact_plan = scope.impact_plan
     ruff_plan = scope.ruff_plan
@@ -421,6 +428,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  - {entry}", file=sys.stderr, flush=True)
             _announce_failure_log()
             return returncode
+        if list(command[1:3]) == ["-m", "pytest"] and extract_passed_test_count(step_output) <= 0:
+            print(
+                f"[daily-fast-gate] failed: {label} 未检测到通过用例（passed=0），疑似空跑或被过滤",
+                file=sys.stderr,
+                flush=True,
+            )
+            _announce_failure_log()
+            return 2
 
     _remove_failure_log(failure_log)
     print("[daily-fast-gate] passed", flush=True)

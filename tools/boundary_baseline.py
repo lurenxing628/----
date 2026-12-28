@@ -108,14 +108,12 @@ def write_baseline(
     path: str,
     *,
     rule: str,
-    scan_roots: Sequence[str],
     note: str,
     counts: Dict[EntryKey, int],
 ) -> None:
     payload = {
         "schema_version": SCHEMA_VERSION,
         "rule": rule,
-        "scan_roots": list(scan_roots),
         "note": note,
         "entries": [{"path": key[0], "kind": key[1], "count": value} for key, value in sorted(counts.items())],
     }
@@ -266,7 +264,6 @@ def evaluate_ratchet_rule(
         write_baseline(
             baseline_path,
             rule=rule,
-            scan_roots=result["scan_roots"],
             note=note,
             counts=current,
         )

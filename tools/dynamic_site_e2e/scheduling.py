@@ -45,14 +45,13 @@ def preflight(client: SampleClient, value: Dict[str, Any]) -> Dict[str, Any]:
 def solve(client: SampleClient, input_ref: str) -> Dict[str, Any]:
     """Accept one run of the checked ``input_ref`` and poll it to its end; the worker solves it with ``CMD_SOLVE``."""
     preview = client.post(BASE + "/scheduling/runs/preview", {"input_ref": input_ref})["data"]
-    context = preview["write_context"]
     require(
-        context["capabilities"]["scheduling.run"] is True,
-        "排产受理预览不允许开始：{}".format(json.dumps(context["blocked_reasons"], ensure_ascii=False)),
+        preview["capabilities"]["scheduling.run"] is True,
+        "排产受理预览不允许开始：{}".format(json.dumps(preview["blocked_reasons"], ensure_ascii=False)),
     )
     accepted = client.post(
         BASE + "/scheduling/runs",
-        {"input_ref": input_ref, "write_token": context["write_token"], "request_key": client.request_key()},
+        {"input_ref": input_ref, "request_key": client.request_key()},
         status=202,
     )
     path = BASE + "/scheduling/runs/" + accepted["run_ref"]
@@ -95,8 +94,8 @@ def adopt_candidate(client: SampleClient, candidate_ref: str, reason: str) -> Di
     path = BASE + "/scheduling/candidates/" + candidate_ref
     preview = client.post(path + "/adopt-preview", {})["data"]
     require(preview["validation"]["can_adopt"] is True, "候选采用复核没有通过：{}".format(preview["validation"]))
-    receipt = client.command(
-        path + "/adopt", preview["write_context"], {"reason": reason, "declared_operator": "动态现场闭环验收"}
+    receipt = client.command_preview(
+        path + "/adopt", preview["preview_ref"], {"reason": reason, "declared_operator": "动态现场闭环验收"}
     )
     require(receipt["result"] == "committed", f"候选采用没有提交：{receipt}")
     return receipt["data"]["official_plan"]

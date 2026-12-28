@@ -58,7 +58,6 @@ JS_RESET_RE = re.compile(r"typeof\s+command\.reset\s*[!=]==?\s*['\"]function['\"
 JS_GLOBAL_RECEIVERS = frozenset({"window", "globalThis", "self"})
 JS_MEMBER_OPS = frozenset({".", "?."})
 JS_TRANSPORT_REL = "frontend/workbench/app/shared/network/transport.js"
-JS_WRITE_BASIS_REL = "frontend/workbench/app/shared/session/write-basis.js"
 WORD_RE = re.compile(r"\w+")
 MIN_DEF_NAME_LEN = 4
 DEF_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -408,59 +407,16 @@ def _is_raw_fetch_call(tokens: Sequence[JsToken], idx: int) -> bool:
     return True
 
 
-def _date_parse_open_paren(tokens: Sequence[JsToken], idx: int) -> Optional[int]:
-    tok = tokens[idx]
-    if tok.kind != "ident" or tok.value != "Date":
-        return None
-    if idx > 0 and tokens[idx - 1].kind == "punct" and tokens[idx - 1].value in JS_MEMBER_OPS:
-        if not _is_global_receiver(tokens, idx - 2):
-            return None
-    if idx + 2 >= len(tokens):
-        return None
-    if not (tokens[idx + 1].kind == "punct" and tokens[idx + 1].value in JS_MEMBER_OPS):
-        return None
-    if not (tokens[idx + 2].kind == "ident" and tokens[idx + 2].value == "parse"):
-        return None
-    return _call_open_paren(tokens, idx + 2)
-
-
-def _args_reference_expires_at(arg_tokens: Sequence[JsToken]) -> bool:
-    for pos, tok in enumerate(arg_tokens):
-        if tok.kind == "ident" and tok.value == "expires_at":
-            return True
-        if (
-            tok.kind == "str"
-            and tok.value == "expires_at"
-            and pos > 0
-            and pos + 1 < len(arg_tokens)
-            and arg_tokens[pos - 1].kind == "punct"
-            and arg_tokens[pos - 1].value == "["
-            and arg_tokens[pos + 1].kind == "punct"
-            and arg_tokens[pos + 1].value == "]"
-        ):
-            return True
-    return False
-
-
 def _frontend_code_hits(rel_path: str, text: str) -> List[Hit]:
     norm = rel_path.replace("\\", "/")
-    check_fetch = norm != JS_TRANSPORT_REL and "fetch" in text
-    check_expiry = norm != JS_WRITE_BASIS_REL and "expires_at" in text and "parse" in text
-    if not check_fetch and not check_expiry:
+    if norm == JS_TRANSPORT_REL or "fetch" not in text:
         return []
     tokens = js_code_tokens(text)
-    hits: List[Hit] = []
-    for idx, tok in enumerate(tokens):
-        if check_fetch and _is_raw_fetch_call(tokens, idx):
-            hits.append(Hit(rel_path, "js_raw_fetch", tok.line, "fetch("))
-        if check_expiry:
-            open_idx = _date_parse_open_paren(tokens, idx)
-            if open_idx is not None:
-                close_idx = _matching_close_paren(tokens, open_idx)
-                arg_tokens = tokens[open_idx + 1 : close_idx if close_idx is not None else len(tokens)]
-                if _args_reference_expires_at(arg_tokens):
-                    hits.append(Hit(rel_path, "js_raw_write_expiry", tok.line, "Date.parse(...expires_at)"))
-    return hits
+    return [
+        Hit(rel_path, "js_raw_fetch", tok.line, "fetch(")
+        for idx, tok in enumerate(tokens)
+        if _is_raw_fetch_call(tokens, idx)
+    ]
 
 
 def _frontend_hits(rel_path: str, text: str) -> List[Hit]:

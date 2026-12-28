@@ -33,7 +33,9 @@ node scripts/workbench/node_modules/@biomejs/biome/bin/biome format --write fron
 
 ## 质量治理入口
 
-日常门禁先并发执行快速静态检查，再按改动选测。只跑应用启动和离线资源两项冒烟时使用单进程，有业务回归时用 `pytest-xdist`。产品回归在 `tests/`，分组见 `tools/test_registry_data.py`。全量门禁还执行 `tools/host_tests/` 全目录宿主测试，核对选测、命令入口与静态扫描器双轨回归。
+日常门禁先并发执行快速静态检查，再按改动精确选测：纯文档、`solver_go/**/*_test.go` 与 `solver_go/cmd/gatecheck/**` 均为 `0 pytest`；改动 Go 生产内核跑 Go 日常门禁并执行 4 个跨语言契约测试文件（按生产改动统一合并应用启动与离线资源 2 项聚焦冒烟）；单改 Python 测试文件仅跑该文件且不追加冒烟；其余生产/前端/配置改动除按域映射外还会补齐直接导入变更 Python 模块的测试文件并合并 2 项聚焦冒烟，多目标业务回归自动启用 `pytest-xdist`。测试集由 `tools/daily_gate_scope.py` 实时扫盘发现 `tests/` 与 `tools/host_tests/` 双根；已有本地克隆升级后请重跑 `.venv/bin/python tools/install_git_hooks.py` 更新原生 `pre-push` 钩子。全量门禁执行双根全部测试与完整静态/Go 校验。
+
+日常开发默认只需运行第一条统一入口；若仅单独复核 Go 日常门禁或债务台账同步，再按需单独执行后两条（无需串联重复运行）：
 
 ```bash
 .venv/bin/python scripts/run_daily_quality_gate.py
@@ -43,13 +45,18 @@ node scripts/workbench/node_modules/@biomejs/biome/bin/biome format --write fron
 
 [技术债务治理台账](技术债务治理台账.md)由同步脚本核对，扫描命令见[工具说明](../.codestable/reference/tools.md)和[检查基线](../.codestable/checkup/README.md)。
 
-终验在最终提交的干净工作区执行（全量静态棘轮、循环依赖、`dead_code_islands`、两套 Pyright、含变异的 Go 门禁和 `pytest -n auto --dist loadscope` 共用一个并发队列，主 Pyright 结束后再启动 pytest，回归要求零失败、零 `xfail`）。调试未提交的修改时，把 `--require-clean-worktree` 换成 `--allow-dirty-worktree`，结果只代表当时的工作区。
+终验在最终提交的干净工作区执行（全量静态棘轮、循环依赖、`dead_code_islands`、两套 Pyright、含变异的 Go 门禁 `run_solver_go_gate.py --mode full` 和 `pytest -n auto --dist loadscope` 共用一个并发队列，主 Pyright 结束后再启动 pytest，回归要求零失败、零 `xfail`；无需在终验前后再重复串跑 `run_solver_go_gate.py --mode full`）。调试未提交的修改时，把 `--require-clean-worktree` 换成 `--allow-dirty-worktree`，结果只代表当时的工作区。
 
 ```bash
 .venv/bin/python scripts/run_quality_gate.py --require-clean-worktree
+```
+
+仅单独复核 Go 内核全量门禁与变异测试时，可独立执行：
+
+```bash
 .venv/bin/python tools/run_solver_go_gate.py --mode full
 ```
 
 五分厂业务回归需要本机的 `tools/wufenchang_demo/` 和对应黄金快照。缺数据时 pytest 会跳过相关项，`typings/` 下的声明只用于类型检查。
 
-完整业务验收还要跑动态现场对账（`tools/verify_dynamic_site_e2e.py`）、Go 模糊测试（`tools/run_solver_go_fuzz.py`），以及真实浏览器工作台 CDP 冒烟（`.venv/bin/python -m tools.verify_ui_cdp_smoke`）。记录实际运行的项目和失败项，结果位置见[运行记录](../evidence/README.md)。
+完整业务验收还要跑动态现场对账（`tools/verify_dynamic_site_e2e.py`）、Go 模糊测试（显式指定单目标时长预算，例如 `.venv/bin/python -m tools.run_solver_go_fuzz --fuzztime 5s`），以及真实浏览器工作台 CDP 冒烟（`.venv/bin/python -m tools.verify_ui_cdp_smoke`）。记录实际运行的项目和失败项，结果位置见[运行记录](../evidence/README.md)。

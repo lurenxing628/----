@@ -35,7 +35,7 @@ _ROLE_ROOTS: Tuple[Tuple[str, str], ...] = (
 )
 SKIP_DIRS = frozenset({"__pycache__", "node_modules", "vendor", ".venv"})
 #: 门禁范围里从仓库根锚定、通配不跨目录的前缀（如 `./*.json`、`./tools/*.py`），
-#: 由 `tools.test_registry.scope_matches_path` 解释。
+#: 由 `scope_matches_path` 解释。
 ROOT_FILE_SCOPE_PREFIX = "./"
 
 
@@ -51,6 +51,13 @@ def matches_root_file(rel_path: str, name_pattern: str) -> bool:
     path_dir, _, file_name = rel_path.rpartition("/")
     pattern_dir, _, file_pattern = name_pattern.rpartition("/")
     return path_dir == pattern_dir and fnmatch.fnmatchcase(file_name, file_pattern)
+
+
+def scope_matches_path(path: str, scope: str) -> bool:
+    """门禁范围匹配仓库相对路径的唯一实现（支持 `./` 根锚定与 `**/` 零级目录匹配）。"""
+    if scope.startswith(ROOT_FILE_SCOPE_PREFIX):
+        return matches_root_file(path, scope[len(ROOT_FILE_SCOPE_PREFIX) :])
+    return fnmatch.fnmatch(path, scope) or ("**/" in scope and fnmatch.fnmatch(path, scope.replace("**/", "")))
 
 
 def _under_root(rel_path: str, root: str) -> bool:

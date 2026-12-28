@@ -7,9 +7,6 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 # 同轮数据库路径不能复用，整轮结束后只保留最近一次运行的临时文件。
 tmp_path_retention_count = 1
-markers = [
-    "required: 保留的业务回归(清单和分组在 tools.test_registry_data 中登记并自动打标)；人用入口 pytest -m required",
-]
 
 [tool.coverage.run]
 # 唤醒此前休眠的 pytest-cov：默认就位、仍按需触发（不进 addopts，普通 pytest 不受影响）。
