@@ -224,26 +224,23 @@ class WorkbenchRelationFileService:
     # ---------- 导出 ----------
 
     def preview_export(self, scope: ResourceFactScope, selection, *, request, selected_refs=None):
-        """Export arguments holding the validated operator request (and any explicit refs), with their row count."""
+        """Export arguments holding the validated operator request (and any resolved codes), with their row count."""
         if not self.conn.in_transaction:
             raise RuntimeError("关系导出预览必须在已验证的查询快照事务中执行。")
         if selection == "selected":
             refs = resource_refs(selected_refs, allow_empty=True)
             codes = [identity.entity_key for identity in self.reader.resolve_refs(refs)]
-            return {"request": request, "selected_refs": refs}, scope.repo.operator_authorization_count(codes=codes)
+            return {"request": request, "selected_codes": codes}, scope.repo.operator_authorization_count(codes=codes)
         if selection == "all":
             effective = ResourcePageRequest(kind="operator")
             return {"request": effective}, scope.repo.operator_authorization_count()
         if not request.column_filters:
             return {"request": request}, scope.repo.operator_authorization_count(request)
         codes = scope.filter_keys(request)
-        return {"request": request}, scope.repo.operator_authorization_count(codes=codes)
-
-    @staticmethod
-    def _reusable_facts(scope: ResourceFactScope, *, request, selected_refs):
-        if selected_refs is not None:
-            return None
-        return scope.table_facts_for(request)
+        return (
+            {"request": request, "selected_codes": codes, "facts": scope.table_facts_for(request)},
+            scope.repo.operator_authorization_count(codes=codes),
+        )
 
     def _links_for(self, codes, *, facts=None) -> List[Dict[str, Any]]:
         if not codes:
@@ -254,8 +251,7 @@ class WorkbenchRelationFileService:
             return [link for code in sorted(set(codes)) for link in grouped[code]]
         return self.links.list_simple_rows_for_operators(codes)
 
-    def _rows_for(self, scope: ResourceFactScope, codes, *, request, selected_refs) -> List[Dict[str, Any]]:
-        facts = self._reusable_facts(scope, request=request, selected_refs=selected_refs)
+    def _rows_for(self, codes, *, facts=None) -> List[Dict[str, Any]]:
         links = self._links_for(codes, facts=facts)
         if not links:
             return []
@@ -286,12 +282,9 @@ class WorkbenchRelationFileService:
             row["machine_label"] = machines[row["machine_code"]]["name"]
         return rows
 
-    def export_rows(self, scope: ResourceFactScope, *, request, selected_refs=None):
+    def export_rows(self, scope: ResourceFactScope, *, request, selected_codes=None, facts=None):
         """在已验证的读快照里读完整份导出行；编码文件交给 write_relation_file，在读事务结束后做。"""
         if not self.conn.in_transaction:
             raise RuntimeError("关系导出必须在已验证的查询快照事务中执行。")
-        if selected_refs is None:
-            codes = scope.filter_keys(request)
-        else:
-            codes = [identity.entity_key for identity in self.reader.resolve_refs(selected_refs)]
-        return self._rows_for(scope, codes, request=request, selected_refs=selected_refs)
+        codes = scope.filter_keys(request) if selected_codes is None else selected_codes
+        return self._rows_for(codes, facts=facts)

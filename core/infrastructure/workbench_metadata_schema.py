@@ -1,4 +1,4 @@
-"""Persistent workbench identity and command metadata; no business data rewrites."""
+"""Persistent workbench entity identity metadata; no business data rewrites."""
 
 from __future__ import annotations
 
@@ -29,21 +29,11 @@ _TABLES = {
         active INTEGER NOT NULL DEFAULT 1 {flag_check("active")},
         created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     )""",
-    "WorkbenchCommandReceipts": """CREATE TABLE WorkbenchCommandReceipts (
-        request_key TEXT PRIMARY KEY NOT NULL CHECK(length(request_key) BETWEEN 16 AND 128),
-        receipt_ref TEXT NOT NULL UNIQUE CHECK(length(receipt_ref) = 32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
-        action TEXT NOT NULL,
-        context_ref TEXT NOT NULL,
-        outcome_json TEXT NOT NULL,
-        input_json TEXT NOT NULL,
-        committed_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    )""",
 }
 _INDEXES = {
     "idx_workbench_refs_active_key": "CREATE UNIQUE INDEX idx_workbench_refs_active_key ON WorkbenchEntityRefs(kind, entity_key) WHERE active = 1",
     "idx_workbench_refs_kind": "CREATE INDEX idx_workbench_refs_kind ON WorkbenchEntityRefs(kind, active)",
     "idx_workbench_batch_materials_material": "CREATE INDEX idx_workbench_batch_materials_material ON BatchMaterials(material_id)",
-    "idx_wb_command_receipts_committed": "CREATE INDEX idx_wb_command_receipts_committed ON WorkbenchCommandReceipts(committed_at_utc, request_key)",
 }
 
 
@@ -99,6 +89,89 @@ _PART_IDENTITY_UPDATE_COLUMNS: Tuple[str, ...] = (
     "updated_at",
 )
 
+_BATCH_IDENTITY_UPDATE_COLUMNS: Tuple[str, ...] = (
+    "batch_id",
+    "part_no",
+    "part_name",
+    "quantity",
+    "due_date",
+    "priority",
+    "ready_status",
+    "ready_date",
+    "remark",
+    "created_at",
+    "updated_at",
+    "plan_code",
+)
+
+_IDENTITY_UPDATE_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "part": _PART_IDENTITY_UPDATE_COLUMNS,
+    "batch": _BATCH_IDENTITY_UPDATE_COLUMNS,
+}
+
+# 排除 source_confirmed_at / hours_confirmed_at，避免工种或供应商确认章误推零件修订。
+_PART_OPERATION_TOUCH_UPDATE_COLUMNS: Tuple[str, ...] = (
+    "id",
+    "part_no",
+    "seq",
+    "op_type_id",
+    "op_type_name",
+    "source",
+    "supplier_id",
+    "ext_us",
+    "ext_group_id",
+    "setup_us",
+    "unit_us",
+    "status",
+    "created_at",
+)
+
+_DIRECT_AGGREGATE_TOUCH_SPECS: Tuple[Tuple[str, str, Tuple[str, ...], Tuple[str, ...]], ...] = (
+    ("batch", "BatchOperations", ("batch_id",), ()),
+    ("batch", "BatchMaterials", ("batch_id",), ()),
+    ("batch", "BatchQuantitySplits", ("source_batch_id", "child_batch_id"), ()),
+    ("part", "PartOperations", ("part_no",), _PART_OPERATION_TOUCH_UPDATE_COLUMNS),
+    ("part", "ExternalGroups", ("part_no",), ()),
+)
+
+_INDIRECT_AGGREGATE_TOUCH_SPECS: Tuple[Tuple[str, str, str, str, str], ...] = (
+    ("batch", "BatchExternalContexts", "operation_id", "BatchOperations", "batch_id"),
+    ("batch", "BatchMaterialStages", "requirement_id", "BatchMaterials", "batch_id"),
+    ("batch", "BatchMaterialArrivals", "requirement_id", "BatchMaterials", "batch_id"),
+)
+
+
+def _aggregate_touch_triggers() -> Dict[str, str]:
+    triggers: Dict[str, str] = {}
+    for kind, table, key_columns, update_columns in _DIRECT_AGGREGATE_TOUCH_SPECS:
+        stem = "wb_ref_touch_" + table.lower()
+        update_clause = " OF " + ", ".join(f'"{col}"' for col in update_columns) if update_columns else ""
+        for event, aliases in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+            refs = [f'{alias}."{col}"' for alias in aliases for col in key_columns]
+            predicate = f"entity_key = {refs[0]}" if len(refs) == 1 else f"entity_key IN ({', '.join(refs)})"
+            clause = update_clause if event == "UPDATE" else ""
+            triggers[
+                f"{stem}_{event.lower()}"
+            ] = f"""CREATE TRIGGER {stem}_{event.lower()} AFTER {event}{clause} ON "{table}" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = '{kind}' AND {predicate} AND active = 1;
+        END"""
+    for kind, table, fk_column, parent_table, parent_key_column in _INDIRECT_AGGREGATE_TOUCH_SPECS:
+        stem = "wb_ref_touch_" + table.lower()
+        for event, aliases in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+            fk_refs = [f'{alias}."{fk_column}"' for alias in aliases]
+            if len(fk_refs) == 1:
+                predicate = f'entity_key = (SELECT "{parent_key_column}" FROM "{parent_table}" WHERE id = {fk_refs[0]})'
+            else:
+                predicate = f'entity_key IN (SELECT "{parent_key_column}" FROM "{parent_table}" WHERE id IN ({", ".join(fk_refs)}))'
+            triggers[
+                f"{stem}_{event.lower()}"
+            ] = f"""CREATE TRIGGER {stem}_{event.lower()} AFTER {event} ON "{table}" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = '{kind}' AND {predicate} AND active = 1;
+        END"""
+    return triggers
+
 
 def metadata_objects() -> Dict[str, str]:
     objects = dict(_TABLES)
@@ -109,9 +182,10 @@ def metadata_objects() -> Dict[str, str]:
                 kind,
                 table,
                 columns,
-                update_columns=_PART_IDENTITY_UPDATE_COLUMNS if kind == "part" else (),
+                update_columns=_IDENTITY_UPDATE_COLUMNS.get(kind, ()),
             )
         )
+    objects.update(_aggregate_touch_triggers())
     return objects
 
 

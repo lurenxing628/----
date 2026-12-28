@@ -108,7 +108,7 @@ QUERY_FIELDS: FrozenSet[str] = frozenset(
         "end",
         "page",
         "page_size",
-        "snapshot_ref",
+        "log_window_ref",
     )
 )
 BACKUP_NOTE_MAX_LENGTH = 200
@@ -243,7 +243,7 @@ def _query_pagination(value: Dict[str, str]):
 def query_input(value: Dict[str, str], kind) -> SystemQuery:
     """Typed filters from URL arguments the route has already limited to ``QUERY_FIELDS``, one value each."""
     result: Dict[str, str] = {}
-    for key in QUERY_FIELDS - {"page", "page_size", "snapshot_ref"}:
+    for key in QUERY_FIELDS - {"page", "page_size", "log_window_ref"}:
         item = value.get(key, "")
         if len(item) > 200:
             raise WorkbenchCommandRejected("invalid_input", "筛选条件最多 200 个字。", 400)

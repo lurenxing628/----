@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Union
 
-from core.services.material.stage_availability import MaterialReadiness, covers_quantity
-
-from .overview_graph import text
+from core.services.material.stage_availability import MaterialReadiness
 
 if TYPE_CHECKING:
+    from core.models.exact_qty import ExactQty
+
     from .overview_graph import MasterOverviewGraph
 
 READY_TEXT = {"yes": "齐套", "no": "未齐套", "partial": "部分齐套"}
+
+
+def _display_qty(qty: ExactQty) -> Union[float, str]:
+    return qty.format_display() if qty.is_exact_fraction else qty.to_display_float()
 
 
 def batch_relations(graph: MasterOverviewGraph):
@@ -32,26 +36,32 @@ def batch_relations(graph: MasterOverviewGraph):
         graph.link(part, batches[row["batch_id"]], "本零件的批次")
     raw_batches = facts.index("Batches", "batch_id")
     availability = MaterialReadiness.from_tables(facts.tables)
-    readiness = {key: availability.readiness_diagnostics(row, facts.material_day) for key, row in raw_batches.items()}
     for row in facts.rows("BatchMaterials"):
         material = graph.by_key[("material", row["material_id"])]
         batch = batches[row["batch_id"]]
         graph.link(material, batch, "需求批次")
         part = graph.by_key[("part", raw_batches[row["batch_id"]]["part_no"])]
         graph.link(material, part, "需求批次对应零件", "批次需求物料")
-        _requirement_fields(graph, material, row, batch, readiness[row["batch_id"]])
+        _requirement_fields(
+            graph,
+            material,
+            row,
+            batch,
+            availability.readiness_diagnostics(raw_batches[row["batch_id"]], facts.material_day),
+            initial=availability.amount(row, "available_"),
+        )
 
 
-def _requirement_fields(graph: MasterOverviewGraph, entity, row, batch, readiness):
+def _requirement_fields(graph: MasterOverviewGraph, entity, row, batch, readiness, *, initial: ExactQty):
     code = batch["business_code"]
     evidence_key = batch["ref"] + ":" + str(row["id"])
     requirement = readiness["requirements"][row["id"]]
-    # BatchMaterials 数量列已由表级 CHECK 定型为有限实数；坏到料日期只归入 arrivals 诊断，不否定存量字段。
-    for key, label in (("required_qty", "需求数量"), ("available_qty", "已有到料数量")):
-        graph.field(entity, code + " " + label, row[key])
-    graph.field(entity, code + " 原维护齐套标记", READY_TEXT[row["ready_status"]], required=False)
     amount, required = requirement["available"], requirement["required"]
-    graph.field(entity, code + " 当前到料数量", float(amount) if amount is not None else None, required=False)
+    # BatchMaterials 数量列已由表级 CHECK 定型为规范 ExactQty；坏到料日期只归入 arrivals 诊断，不否定存量字段。
+    graph.field(entity, code + " 需求数量", _display_qty(required))
+    graph.field(entity, code + " 已有到料数量", _display_qty(initial))
+    graph.field(entity, code + " 原维护齐套标记", READY_TEXT[row["ready_status"]], required=False)
+    graph.field(entity, code + " 当前到料数量", _display_qty(amount) if amount is not None else None, required=False)
     state = readiness["status"]
     graph.field(entity, code + " 批次当前有效齐套", "待核对" if state is None else READY_TEXT[state], required=False)
     problems = requirement["problems"] + (
@@ -68,7 +78,7 @@ def _requirement_fields(graph: MasterOverviewGraph, entity, row, batch, readines
             related_ref=evidence_key,
         )
         item["target"] = batch["target"]
-    if not requirement["problems"] and amount is not None and not covers_quantity(amount, required):
+    if not requirement["problems"] and amount is not None and amount < required:
         item = graph.issue(
             entity,
             "batch_material.pending",
@@ -76,11 +86,11 @@ def _requirement_fields(graph: MasterOverviewGraph, entity, row, batch, readines
             "批次 "
             + code
             + " 需求 "
-            + text(row["required_qty"])
+            + required.format_display()
             + "，截至 "
             + graph.facts.material_day
             + " 已到料 "
-            + str(amount)
+            + amount.format_display()
             + "（库存不计入已到料）。",
             action="核对批次物料需求",
             related_ref=evidence_key,

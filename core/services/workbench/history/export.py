@@ -7,6 +7,7 @@ from core.models.enums import (
     MERGE_MODE_LABELS,
     READY_STATUS_LABELS,
     SOURCE_TYPE_LABELS,
+    YES_NO_LABELS,
 )
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_action_values import SpooledFileDownload
@@ -55,7 +56,7 @@ _STATE_LABELS = {
     "interrupted": "已中断",
     "committed": "已正式采用",
 }
-_TIME_BASIS_LABELS = {
+HISTORY_TIME_BASIS_LABELS = {
     "accepted_at_factory_local": "排产提交时间",
     "adopted_at_factory_local": "方案采用时间",
     "committed_at_utc_to_factory_local": "保存提交时间",
@@ -68,7 +69,7 @@ _METRIC_STATE_LABELS = {
     "unavailable": "待确认",
     "not_applicable": "不适用",
 }
-_PAIR_STATE_LABELS = {"equal": "相同", "different": "有变化", "unknown": "待确认"}
+HISTORY_PAIR_STATE_LABELS = {"equal": "相同", "different": "有变化", "unknown": "待确认"}
 _SIDE_STATE_LABELS = {"known": "已知", "unknown": "待确认"}
 _CONCLUSION_STATE_LABELS = {
     "observed": "仅看走势",
@@ -109,7 +110,7 @@ _FILTER_LABELS = {
     "sort": "筛选 · 排序项",
     "order": "筛选 · 排序方向",
 }
-_FIELD_LABELS = {
+HISTORY_FIELD_LABELS = {
     "availability": "资料是否齐全",
     "start_date": "排产起日",
     "end_date": "排产止日",
@@ -124,7 +125,6 @@ _FIELD_LABELS = {
     "ready_status": "齐套状态",
     "ready_date": "齐套日期",
     "status": "状态",
-    "piece_id": "分件编号",
     "seq": "工序顺序",
     "source": "安排类型",
     "op_type_id": "工种",
@@ -148,7 +148,7 @@ _FIELD_LABELS = {
     "ready_weight": "齐套权重",
     "dispatch_mode": "工序派工方式",
     "dispatch_rule": "工序派工规则",
-    "auto_assign_enabled": "未指定设备或人员时自动分配",
+    "auto_assign_enabled": "未指定设备或人员时，系统自动分配",
     "algo_mode": "算法模式",
     "graph_analysis_mode": "工序关联优化",
     "objective_name": "目标名称",
@@ -205,7 +205,7 @@ _FIELD_LABELS = {
 }
 _OBJECTIVE_LABELS = {key: spec.candidate_label for key, spec in OBJECTIVE_SPECS.items()}
 _OBJECTIVE_FIELDS = frozenset(("objective", "objective_name", "primary_objective"))
-_SCORE_FIELD_LABELS = {
+HISTORY_SCORE_FIELD_LABELS = {
     "failed_ops": "未安排工序",
     "overdue_count": "超期批次",
     "total_tardiness_hours": "总拖期",
@@ -214,15 +214,14 @@ _SCORE_FIELD_LABELS = {
     "changeover_count": "工种切换",
 }
 _ATC_RULE = re.compile(r"^atc:k=([0-9.]+)$")
-_YES_NO_LABELS = {"yes": "是", "no": "否"}
 _CONDITION_VALUE_LABELS = {
     "sort_strategy": SORT_STRATEGY_LABELS,
     "dispatch_mode": DISPATCH_MODE_LABELS,
     "algo_mode": {"greedy": "快速计算", "improve": "精细计算"},
     "graph_analysis_mode": {"off": "关闭", "report": "不参与排产", "on": "参与排产"},
     "search_depth_tier": SEARCH_DEPTH_TIER_LABELS,
-    "auto_assign_enabled": _YES_NO_LABELS,
-    "freeze_window_enabled": _YES_NO_LABELS,
+    "auto_assign_enabled": YES_NO_LABELS,
+    "freeze_window_enabled": YES_NO_LABELS,
     "material_strategy": {"strict": "等整批物料齐套", "stage": "按工序物料齐套"},
     "missing_resource_policy": {"auto_assign": "自动分配", "exclude": "暂不排"},
     "completed_policy": {"preserve_actuals": "保留开工和完工记录"},
@@ -230,7 +229,7 @@ _CONDITION_VALUE_LABELS = {
     "ready_status": READY_STATUS_LABELS,
     "source": SOURCE_TYPE_LABELS,
     "merge_mode": MERGE_MODE_LABELS,
-    "is_primary": _YES_NO_LABELS,
+    "is_primary": YES_NO_LABELS,
     "execution_state": EXECUTION_STATE_TEXT,
     "target_basis": EFFORT_QUANTITY_BASIS_LABELS,
     "status": {"active": "启用", "inactive": "停用", "maintain": "停机"},
@@ -378,7 +377,7 @@ def _entry_cell(entry, path):
     if path == "state":
         return _label(_STATE_LABELS, value)
     if path == "time_basis":
-        return _label(_TIME_BASIS_LABELS, value)
+        return _label(HISTORY_TIME_BASIS_LABELS, value)
     if path in ("source.state", "reading_context.resource_window.state"):
         return _label(_AVAILABILITY_LABELS, value)
     if path == "reading_context.resource_window.mode":
@@ -460,7 +459,7 @@ def _condition_value(field, value):
         return _dispatch_rule_label(value)
     if field in _OBJECTIVE_FIELDS:
         if isinstance(value, dict):
-            order = " → ".join(_SCORE_FIELD_LABELS[item] for item in value["field_order"])
+            order = " → ".join(HISTORY_SCORE_FIELD_LABELS[item] for item in value["field_order"])
             return f"{_OBJECTIVE_LABELS[value['name']]}（评分顺序：{order}）"
         return _OBJECTIVE_LABELS[value]
     if field == "target_objectives":
@@ -522,8 +521,8 @@ def detail_rows(data, section):
                 "对比项",
                 categories[row["category"]],
                 row["entity"]["label"],
-                _FIELD_LABELS[field],
-                _label(_PAIR_STATE_LABELS, row["state"]),
+                HISTORY_FIELD_LABELS[field],
+                _label(HISTORY_PAIR_STATE_LABELS, row["state"]),
             ]
             + _side_values(field, row["before"])
             + _side_values(field, row["after"])
@@ -566,11 +565,11 @@ def _filter_display(key, value, definitions):
     return _native_value(value)
 
 
-def scope_rows(data, snapshot, sections):
+def scope_rows(data, as_of: str, sections):
     selection, comparison = data["selection"], data["comparison"]
     definitions = {row["key"]: row for row in data["metric_definitions"]}
     fields = [
-        ("导出时间", local_time_text(snapshot["as_of"])),
+        ("导出时间", local_time_text(as_of)),
         ("明细范围", "当前筛选的全部记录"),
         ("当前记录编号", _entry_ref(selection["entry"])),
         ("对比基准编号", _entry_ref(selection["reference"])),
@@ -588,9 +587,9 @@ def scope_rows(data, snapshot, sections):
             ("比较原因说明", _at(conclusion, "reason.message")),
         ]
     if "conditions" in sections:
-        fields.append(("生产条件状态", _label(_PAIR_STATE_LABELS, comparison["conditions"]["state"])))
+        fields.append(("生产条件状态", _label(HISTORY_PAIR_STATE_LABELS, comparison["conditions"]["state"])))
     if "configurations" in sections:
-        fields.append(("排产算法设置状态", _label(_PAIR_STATE_LABELS, comparison["configurations"]["state"])))
+        fields.append(("排产算法设置状态", _label(HISTORY_PAIR_STATE_LABELS, comparison["configurations"]["state"])))
     if "conditions" in sections or "configurations" in sections:
         fields.append(("对比方向", "对比基准 → 当前记录"))
     has_entries = "entries" in sections
@@ -605,7 +604,7 @@ def scope_rows(data, snapshot, sections):
     else:
         fields.append(("指标说明", "指标计算方式表列出全部历史指标的计算说明"))
     for key, value in data["filters"].items():
-        if key not in ("page", "size", "condition_page", "condition_size", "snapshot_ref"):
+        if key not in ("page", "size", "condition_page", "condition_size"):
             fields.append((_FILTER_LABELS[key], _filter_display(key, value, definitions)))
     rw = data["resource_window"]
     fields += [
@@ -615,7 +614,7 @@ def scope_rows(data, snapshot, sections):
         ("统计时段 · 天数", rw["days"]),
     ]
     if "configurations" in sections and comparison["objective"] is not None:
-        fields.append(("比较 · 优化目标状态", _label(_PAIR_STATE_LABELS, comparison["objective"]["state"])))
+        fields.append(("比较 · 优化目标状态", _label(HISTORY_PAIR_STATE_LABELS, comparison["objective"]["state"])))
     if "entries" in sections and ("conditions" in sections or "configurations" in sections):
         deltas = comparison["metric_deltas"]
         comparable = sum(1 for item in deltas.values() if item["state"] == "comparable")
@@ -671,7 +670,7 @@ def issue_rows(data, sections):
                         yield [
                             _entry_ref(entry),
                             _ISSUE_CATEGORY_LABELS[comp_section + "." + name],
-                            _FIELD_LABELS[row["field"]],
+                            HISTORY_FIELD_LABELS[row["field"]],
                             _label(_SIDE_STATE_LABELS, side["state"]),
                             side["reason"]["message"],
                         ]
@@ -690,7 +689,7 @@ def issue_rows(data, sections):
             ]
 
 
-def write_history_export(data, snapshot, fmt, section):
+def write_history_export(data, as_of: str, fmt, section):
     sections = tuple(SECTION_TITLES) if section == "all" else (section,)
     tables, count = {}, 0
 
@@ -711,7 +710,7 @@ def write_history_export(data, snapshot, fmt, section):
         stream = csv_stream(headers, rows)
     else:
         tables["指标计算方式"] = DEFINITION_HEADERS, definition_rows(data)
-        tables["比较范围"] = SCOPE_HEADERS, scope_rows(data, snapshot, sections)
+        tables["比较范围"] = SCOPE_HEADERS, scope_rows(data, as_of, sections)
         tables["数据缺项"] = ISSUE_HEADERS, issue_rows(data, sections)
         stream = _xlsx(tables)
     return SpooledFileDownload(

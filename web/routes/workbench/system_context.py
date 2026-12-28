@@ -1,4 +1,4 @@
-"""System-only opaque contexts and response boundary. No shared namespace edits."""
+"""System-only opaque backup handles and response boundary. No shared namespace edits."""
 
 from dataclasses import dataclass
 from functools import wraps
@@ -7,9 +7,8 @@ from typing import Any, Callable, Mapping, TypeVar
 from uuid import uuid4
 
 from flask import current_app, request
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
-from core.errors import ValidationError
 from core.infrastructure.maintenance_lock import MaintenanceWindowError
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import MaintenanceAdmissionRejected
@@ -20,13 +19,13 @@ from core.services.workbench.facts.system_journal import (
     SystemMaintenanceJournal,
 )
 from web.api_responses import failure, query_success
-from web.public_token_registry import issue_public_token, resolve_public_token
+from web.public_token_registry import preview_digest
 from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED, restore_host
 
 from .api_responses import rejection_failure
-from .read_context import fact_value, unbound_snapshot
+from .write_context import admit_preview, retain_preview
 
-SCOPE = "workbench-system-maintenance-v1"
+SCOPE = "workbench-system-backup-v1"
 _Read = TypeVar("_Read")
 
 
@@ -42,6 +41,8 @@ def system_endpoint(function):
         except MaintenanceWindowError as exc:
             response = failure(exc.code, exc.message, 503)
             response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
+        except RequestEntityTooLarge:
+            response = failure("file_too_large", "上传的文件太大，无法导入，请核对文件大小后重试。", 413)
         except HTTPException as exc:
             response = failure(
                 "invalid_input", "提交的内容格式不正确，还没有保存。请刷新页面后重新填写。", exc.code or 400
@@ -57,53 +58,44 @@ def system_endpoint(function):
     return wrapped
 
 
-def issue_context(kind, value, *, database):
-    """``database`` is the original database scope of the journal read this response already made."""
-    return issue_public_token(
+def issue_backup_ref(value: Mapping[str, Any], *, database: Any) -> str:
+    """Register a listed backup handle in ``PreviewRegistry`` bound to ``database`` and the file signature."""
+    payload = {"database": database, "value": value}
+    return retain_preview(
         SCOPE,
-        MappingProxyType({"database": database, "kind": kind, "value": value}),
-        key=(database, kind),
-        group=fact_value(value),
-        ttl_seconds=900,
+        target_identity=("backup", database, value["filename"], value["signature"]),
+        normalized_input=MappingProxyType(payload),
+        preview_output_digest=preview_digest(payload),
     )
 
 
 @dataclass(frozen=True)
-class AdmittedSystemToken:
-    """Step-0 admitted system token: carries the original token for in-window liveness recheck and its payload."""
+class AdmittedBackupRef:
+    """Step-0 admitted backup handle: carries the opaque ref for in-window liveness recheck and its payload."""
 
     token: str
     payload: Mapping[str, Any]
 
 
-def admit_system_token(kind, token) -> AdmittedSystemToken:
-    """Step 0 in-memory token admission before taking the maintenance window or reading the journal."""
-    try:
-        payload = resolve_public_token(SCOPE, token, message=messages.STALE, field="write_token")
-    except ValidationError as exc:
-        raise WorkbenchCommandRejected("stale_write", messages.STALE) from exc
-    if payload["kind"] != kind:
+def admit_backup_ref(backup_ref: Any) -> AdmittedBackupRef:
+    """Step 0 in-memory backup handle admission before taking the maintenance window or reading the journal."""
+    record = admit_preview(
+        SCOPE,
+        backup_ref,
+        stale_message=messages.STALE,
+        mismatch_message="本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。",
+    )
+    return AdmittedBackupRef(token=backup_ref, payload=record.normalized_input)
+
+
+def confirm_backup_ref(admitted: AdmittedBackupRef, *, database: Any):
+    """Confirm a Step-0 admitted backup handle is still live under the maintenance window and matches ``database``."""
+    admit_preview(SCOPE, admitted.token, stale_message=messages.STALE)
+    if admitted.payload["database"] != database:
         raise WorkbenchCommandRejected(
             "stale_write", "本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。"
         )
-    return AdmittedSystemToken(token=token, payload=payload)
-
-
-def _check_database_scope(payload: Mapping[str, Any], database: Any) -> Any:
-    if payload["database"] != database:
-        raise WorkbenchCommandRejected(
-            "stale_write", "本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。"
-        )
-    return payload["value"]
-
-
-def confirm_system_context(admitted: AdmittedSystemToken, *, database):
-    """Confirm a Step-0 admitted system token is still live under the maintenance window and matches ``database``."""
-    try:
-        resolve_public_token(SCOPE, admitted.token, message=messages.STALE, field="write_token")
-    except ValidationError as exc:
-        raise WorkbenchCommandRejected("stale_write", messages.STALE) from exc
-    return _check_database_scope(admitted.payload, database)
+    return admitted.payload["value"]
 
 
 def journal():
@@ -135,4 +127,4 @@ def read_journal(read: Callable[[], _Read]) -> _Read:
 
 
 def query_payload(data, as_of):
-    return query_success(data, unbound_snapshot(as_of))
+    return query_success(data, as_of)

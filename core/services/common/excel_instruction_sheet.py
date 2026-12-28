@@ -18,14 +18,13 @@ DROPDOWN_ROWS = 1000
 _WIDTHS = (("A", 22), ("B", 14), ("C", 56), ("D", 48))
 
 
-def append_instruction_sheet(wb, descriptor: Dict[str, Any]) -> Any:
-    """在工作簿末尾追加填写说明表。返回这张表，由调用方按本家族的写法收尾。"""
+def append_instruction_sheet(wb, descriptor: Dict[str, Any]) -> None:
+    """在工作簿末尾追加填写说明表。"""
     ws = wb.create_sheet(INSTRUCTION_SHEET)
     for letter, width in _WIDTHS:
         ws.column_dimensions[letter].width = width
     for row in instruction_rows(descriptor):
         ws.append(row)
-    return ws
 
 
 def add_enum_dropdowns(ws, descriptor: Dict[str, Any], row_count: int) -> None:
@@ -33,7 +32,7 @@ def add_enum_dropdowns(ws, descriptor: Dict[str, Any], row_count: int) -> None:
     from openpyxl.utils import get_column_letter
     from openpyxl.worksheet.datavalidation import DataValidation
 
-    last = min(max(row_count, 0) + 1 + DROPDOWN_ROWS, 1048576)
+    last = min(row_count + 1 + DROPDOWN_ROWS, 1048576)
     for index, choices in enum_columns(descriptor):
         letter = get_column_letter(index)
         rule = DataValidation(type="list", formula1='"' + ",".join(choices) + '"', allow_blank=True)

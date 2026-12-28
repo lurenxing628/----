@@ -347,18 +347,19 @@ class MaterialRequirementFact(NamedTuple):
 
     req_id: int
     material_id: str
-    raw_required_qty: Any
-    raw_available_qty: Any
+    raw_required: Tuple[int, int, int]
+    raw_available: Tuple[int, int, int]
     raw_ready_status: Any
     reviewed_batch_quantity: Any
     quantity_review_required: Any
     arrival_revision: str
-    material_revision: Any
     material_ref: str
     material_name: Any
     material_unit: Any
     required_quantity: float
+    required_quantity_fraction: Optional[str]
     available_quantity: Optional[float]
+    available_quantity_fraction: Optional[str]
     ready_status: Optional[str]
 
 
@@ -367,7 +368,6 @@ class MaterialBatchFact(NamedTuple):
 
     batch_ref: str
     batch_id: str
-    batch_revision: Any
     part_no: Any
     part_name: Any
     quantity: Any
@@ -397,28 +397,29 @@ def extract_material_batch_fact(stored_batch, availability, diagnosis, by_materi
         MaterialRequirementFact(
             req_id=req["id"],
             material_id=req["material_id"],
-            raw_required_qty=req["required_qty"],
-            raw_available_qty=req["available_qty"],
+            raw_required=required.as_tuple(),
+            raw_available=availability.amount(req, "available_").as_tuple(),
             raw_ready_status=req["ready_status"],
             reviewed_batch_quantity=req["reviewed_batch_quantity"],
             quantity_review_required=req["quantity_review_required"],
             arrival_revision=availability.arrival_revision(req["id"]),
-            material_revision=mat["revision"],
             material_ref=mat["ref"],
             material_name=mat["name"],
             material_unit=mat["unit"],
-            required_quantity=float(item["required"]),
-            available_quantity=None if item["available"] is None else float(item["available"]),
+            required_quantity=required.to_display_float(),
+            required_quantity_fraction=required.fraction_text(),
+            available_quantity=None if available is None else available.to_display_float(),
+            available_quantity_fraction=None if available is None else available.fraction_text(),
             ready_status=item["status"],
         )
         for req in availability.requirements[batch_id]
         for item in (diagnosis["requirements"][req["id"]],)
+        for required, available in ((item["required"], item["available"]),)
         for mat in (by_material[req["material_id"]],)
     )
     return MaterialBatchFact(
         batch_ref=stored_batch["ref"],
         batch_id=batch_id,
-        batch_revision=stored_batch["revision"],
         part_no=stored_batch["part_no"],
         part_name=stored_batch["part_name"],
         quantity=stored_batch["quantity"],
@@ -442,7 +443,9 @@ def project_material_batch_fact(fact: MaterialBatchFact) -> Dict[str, Any]:
             "label": req.material_name,
             "unit": req.material_unit,
             "required_quantity": req.required_quantity,
+            "required_quantity_fraction": req.required_quantity_fraction,
             "available_quantity": req.available_quantity,
+            "available_quantity_fraction": req.available_quantity_fraction,
             "ready_status": req.ready_status,
         }
         for req in fact.requirements
@@ -466,7 +469,6 @@ def project_material_batch_fact(fact: MaterialBatchFact) -> Dict[str, Any]:
         False: ("ready", "当前齐套检查无缺口。"),
     }[active]
     source_revision = {
-        "batch_revision": fact.batch_revision,
         "batch": [
             fact.part_no,
             fact.part_name,
@@ -480,13 +482,12 @@ def project_material_batch_fact(fact: MaterialBatchFact) -> Dict[str, Any]:
             [
                 req.req_id,
                 req.material_id,
-                req.raw_required_qty,
-                req.raw_available_qty,
+                list(req.raw_required),
+                list(req.raw_available),
                 req.raw_ready_status,
                 req.reviewed_batch_quantity,
                 req.quantity_review_required,
                 req.arrival_revision,
-                req.material_revision,
             ]
             for req in fact.requirements
         ],

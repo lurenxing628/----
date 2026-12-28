@@ -54,11 +54,6 @@ def sql_order(value: Any) -> Tuple[int, Any]:
     raise TypeError("Unsupported SQLite storage value: " + type(value).__name__)
 
 
-def sql_target_quantity_expr(*, piece_id_sql: str, batch_quantity_sql: str) -> str:
-    """工序目标数量的 SQL 写法，与 ``core.models.target_quantity.target_quantity`` 同构；实参是仓储常量拼出的列名。"""
-    return f"(CASE WHEN {piece_id_sql} IS NOT NULL THEN 1 ELSE {batch_quantity_sql} END)"
-
-
 def sql_execution_state_expr(
     *,
     target_sql: str,
@@ -87,7 +82,7 @@ def batch_execution_summary_sql(batch_where: str) -> str:
     ``plan_closeout.batch_execution_complete`` 同口径（有效工序台账完工时数量恰为目标，不会是无效数据）。
     """
     exec_state = sql_execution_state_expr(
-        target_sql=sql_target_quantity_expr(piece_id_sql="o.piece_id", batch_quantity_sql="b.quantity"),
+        target_sql="b.quantity",
         rep_cnt_sql="COALESCE(oes.active_report_count,0)",
         known_qty_sql="COALESCE(oes.known_completed_quantity,0)",
         unk_qty_sql="COALESCE(oes.unknown_quantity_count,0)",

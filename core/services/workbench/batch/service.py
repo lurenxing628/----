@@ -78,15 +78,10 @@ def resolve_batch_update(
 
 
 def require_quantity_demand(operations: Sequence[Mapping[str, Any]], quantity: int) -> None:
-    """批次数量改成 ``quantity``（单条与文件改量、撤销拆批归回）时，本批整批自制工序按新数量核对总工时上限，超限按数量
-    拒收。整批工序的目标数量就是批次数量；分件工序每件目标 1 件，不随批次数量变；缺工时的工序走缺填规则。"""
+    """批次数量改成 ``quantity``（单条与文件改量、撤销拆批归回）时，本批自制工序按新数量核对总工时上限，超限按数量
+    拒收。工序的目标数量就是批次数量；缺工时的工序走缺填规则。"""
     for op in operations:
-        if (
-            op["piece_id"] is None
-            and op["source"] == "internal"
-            and op["setup_us"] is not None
-            and op["unit_us"] is not None
-        ):
+        if op["source"] == "internal" and op["setup_us"] is not None and op["unit_us"] is not None:
             total_internal_demand_us(
                 op["setup_us"],
                 op["unit_us"],
@@ -222,7 +217,7 @@ class BatchChangePreparation:
         if self._relations is None:
             if self.facts is None:
                 if self._relation_refs is not None:
-                    revisions = self.scope.revisions or self.scope.reader.read_revisions()
+                    revisions = self.scope.reader.read_revisions()
                     raw = self.scope.reader.capture_closure(self._relation_refs, revisions=revisions)
                     self.facts = self.scope.reader.project_captured(raw, material_day=self.scope.material_day)
                 else:

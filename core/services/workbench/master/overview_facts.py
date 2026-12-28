@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -15,8 +15,6 @@ from core.services.workbench.facts.source_revisions import (
     read_source_revisions,
 )
 from data.repositories.workbench_master_query_repo import WorkbenchMasterQueryRepository
-
-Bound = TypeVar("Bound")
 
 
 def plain(value):
@@ -39,7 +37,7 @@ class MasterOverviewFactScope:
 
     as_of: str
     material_day: str
-    snapshot_state: Dict[str, Any]
+    revisions: Dict[str, int]
     tables: Dict[str, List[Dict[str, Any]]]
     identities: Dict[Tuple[str, str], Dict[str, Any]] = field(init=False)
     template_source_facts: TemplateSourceFacts = field(init=False)
@@ -90,23 +88,16 @@ class MasterOverviewFacts:
         self.repo = WorkbenchMasterQueryRepository(conn)
 
     def read(
-        self, *, as_of: datetime, bind_snapshot: Callable[[Dict[str, Any], str], Bound]
-    ) -> Tuple[MasterOverviewFactScope, Bound]:
+        self, *, as_of: datetime, verify_revisions: Optional[Callable[[Dict[str, int], str], Any]] = None
+    ) -> MasterOverviewFactScope:
         """``as_of`` is the request's read time; the material day is its factory-local date.
 
-        The read transaction covers only the source revisions, the snapshot binding and the raw table pull;
-        ``bind_snapshot(state, as_of)`` binds the read before the tables are pulled, and what it returns comes back
-        with the scope."""
+        The read transaction covers only the source revisions, optional stamp verification and the raw table pull."""
         as_of_text = as_of.isoformat(timespec="seconds")
         material_day = as_of.date().isoformat()
         with TransactionManager(self.conn).transaction():
-            snapshot_state = {
-                "revisions": read_source_revisions(self.conn, MASTER_OVERVIEW_SOURCE_KEYS),
-                "material_day": material_day,
-            }
-            bound = bind_snapshot(snapshot_state, as_of_text)
+            revisions = read_source_revisions(self.conn, MASTER_OVERVIEW_SOURCE_KEYS)
+            if verify_revisions is not None:
+                verify_revisions(revisions, material_day)
             tables = self.repo.overview_tables()
-        scope = MasterOverviewFactScope(
-            as_of=as_of_text, material_day=material_day, snapshot_state=snapshot_state, tables=tables
-        )
-        return scope, bound
+        return MasterOverviewFactScope(as_of=as_of_text, material_day=material_day, revisions=revisions, tables=tables)

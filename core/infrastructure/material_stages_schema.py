@@ -1,6 +1,6 @@
 """Stage bindings and dated batch allocations, separate from general stock."""
 
-from core.models.enums import positive_amount_check, positive_count_check
+from core.models.enums import exact_qty_columns_sql, positive_count_check
 
 
 def objects():
@@ -23,7 +23,8 @@ def objects():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             requirement_id INTEGER NOT NULL REFERENCES BatchMaterials(id) ON DELETE CASCADE,
             arrival_date TEXT NOT NULL,
-            quantity REAL NOT NULL {positive_amount_check("quantity")})""",
+            {exact_qty_columns_sql("qty_", positive=True)},
+            origin_id INTEGER CHECK(origin_id IS NULL OR (typeof(origin_id) = 'integer' AND origin_id > 0)))""",
         "idx_material_arrival_requirement": "CREATE INDEX idx_material_arrival_requirement ON BatchMaterialArrivals(requirement_id)",
         "BatchQuantitySplits": f"""CREATE TABLE BatchQuantitySplits (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -20,7 +20,7 @@ def field_read():
 
 def field_command():
     """A report command: the command envelope whose input is an object."""
-    body = command_body(_COMMAND, stale="本页数据已过期，请点「刷新」后重新填写。")
+    body = command_body(_COMMAND)
     if type(body["input"]) is not dict:
         rejecter(_COMMAND.incomplete)()
     return body

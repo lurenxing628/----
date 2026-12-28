@@ -41,8 +41,7 @@ _RECEIPT_SEARCH_PREDICATE = (
     "EXISTS ("
     "SELECT 1 FROM json_each(WorkbenchOutsourcingReceipts.origin_json, '$.operations') op "
     "WHERE instr(aps_casefold(COALESCE(json_extract(op.value, '$.business_code'), '')), ?)>0 "
-    "OR instr(aps_casefold(COALESCE(json_extract(op.value, '$.label'), '')), ?)>0 "
-    "OR instr(aps_casefold(COALESCE(json_extract(op.value, '$.piece'), '')), ?)>0"
+    "OR instr(aps_casefold(COALESCE(json_extract(op.value, '$.label'), '')), ?)>0"
     ")"
     ")"
 )
@@ -235,12 +234,19 @@ class WorkbenchOutsourcingRepository:
             (ref, ref),
         ).fetchone()[0]
 
-    def reported_quantities(self, operation_refs: List[str]) -> Dict[str, int]:
-        """The completed quantity the execution ledger knows for each operation; one without reports has 0."""
+    def reported_quantities(self, operation_refs: List[str]) -> Dict[str, Dict[str, int]]:
+        """Execution ledger report counts and known completed quantity for each operation."""
         return {
-            row["operation_ref"]: row["quantity"]
+            row["operation_ref"]: {
+                "active_report_count": row["active_report_count"],
+                "known_completed_quantity": row["known_completed_quantity"],
+                "unknown_quantity_count": row["unknown_quantity_count"],
+            }
             for row in self.conn.execute(
-                "SELECT j.value AS operation_ref, COALESCE(s.known_completed_quantity, 0) AS quantity "
+                "SELECT j.value AS operation_ref, "
+                "COALESCE(s.active_report_count, 0) AS active_report_count, "
+                "COALESCE(s.known_completed_quantity, 0) AS known_completed_quantity, "
+                "COALESCE(s.unknown_quantity_count, 0) AS unknown_quantity_count "
                 "FROM json_each(?) j LEFT JOIN OperationExecutionStates s ON s.operation_ref=j.value",
                 (json.dumps(operation_refs),),
             )

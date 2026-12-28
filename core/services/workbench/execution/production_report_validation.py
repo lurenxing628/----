@@ -606,7 +606,6 @@ def execution_conflict_details(ledger, ledger_scope, conflicts):
                 "operation_ref": item["operation_ref"],
                 "batch_id": operation["batch_id"],
                 "operation_code": operation["op_code"],
-                "piece_id": operation["piece_id"],
                 "operation_label": str(operation["seq"]) + " " + operation["op_type_name"],
                 "message": messages[item["code"]],
                 "plan": plan,

@@ -6,14 +6,12 @@ from typing import Any, Dict
 
 from flask import current_app, g
 
-from core.models.workbench_command import validate_request_key
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
-from core.shared.key_sets import keys_conform
 from web.api_responses import json_response
 from web.routes.workbench.api_responses import api_endpoint
 from web.runtime_host import wall_clock
 
-from .request_json import BodyTexts, read_json_body, rejecter
+from .request_json import BodyTexts, command_body, rejecter
 
 _UNREADABLE = "提交的内容格式不正确，请刷新页面后重新填写。"
 _COMMAND = BodyTexts(
@@ -24,10 +22,9 @@ _COMMAND = BodyTexts(
 
 
 def _progress_command_body() -> Dict[str, Any]:
-    body = read_json_body(_COMMAND)
-    if not keys_conform(body, ("request_key", "input")) or type(body["input"]) is not dict:
+    body = command_body(_COMMAND)
+    if type(body["input"]) is not dict:
         rejecter(_COMMAND.incomplete)()
-    validate_request_key(body["request_key"])
     return body
 
 

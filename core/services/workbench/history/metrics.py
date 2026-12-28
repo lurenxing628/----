@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Union
 
-from core.models.duration import rounded_hours
+from core.models.duration import us_to_hours
 from core.services.workbench.facts.decision_metrics import (
     METRIC_DEFINITIONS_BY_KEY,
     READONLY_METRIC_DEFINITIONS,
@@ -127,7 +127,11 @@ def _metric(item, definition, packet, path):
     if "comparison_baseline" in item:
         baseline = item["comparison_baseline"]
         value["comparison_baseline"] = baseline
-        value["comparison_baseline_label"] = _BASELINE_LABELS[(packet.kind, baseline.partition(":")[0])]
+        value["comparison_baseline_label"] = (
+            item["comparison_baseline_label"]
+            if "comparison_baseline_label" in item
+            else _BASELINE_LABELS[(packet.kind, baseline.partition(":")[0])]
+        )
     else:
         value["comparison_baseline_label"] = None
     return value
@@ -277,6 +281,11 @@ def _run(reader, packet: Union[RunPacket, LightRunPacket], window, bounds: Local
             item.update({name: summary[name] for name in _RATIO_FIELDS})
         if key in ("changed_operation_count", "machine_change_count"):
             item["comparison_baseline"] = "candidate:" + source.reference_ref
+            item["comparison_baseline_label"] = (
+                _BASELINE_LABELS[("run", "candidate")]
+                if source.reference_ref == source.basis["selected_candidate_ref"]
+                else source.baseline["label"]
+            )
         evidence[key] = HistoryMetricEvidence(item, _candidate_path(source, definition))
     _candidate_window(source, ref, data, window)
     batches = _saved_batches(packet.facts) if isinstance(packet, RunPacket) else packet.admitted_batches
@@ -513,20 +522,18 @@ def _trial_counts(packet: TrialPacket, origin, effective_refs, *, reader, wanted
 
 
 def _trial_makespan(active_rows, origin, trial_rows):
-    """The trial's makespan as a candidate's (``full_candidate``, hours to 4 places): from the earliest start to the
-    latest end of the saved arrangements of the members taking part (``TrialOrigin.participating_refs``) among the
-    rows still effective when the scenario was saved; execution seeds, external work and point events of those batches
-    count, closed-out ones do not. None arranged, or one instant, spans 0."""
+    """The trial's makespan as a candidate's (``full_candidate``, exact microsecond span published in hours): from
+    the earliest start to the latest end of the saved arrangements of the members taking part
+    (``TrialOrigin.participating_refs``) among the rows still effective when the scenario was saved; execution seeds,
+    external work and point events of those batches count, closed-out ones do not. None arranged, or one instant,
+    spans 0."""
     rows = [row for row in active_rows if row["operation_ref"] in origin.participating_refs]
     spans = [trial_rows[row["operation_ref"]].current.span for row in rows]
-    makespan = (
-        rounded_hours(
-            datetime_to_us(max(end for _, end in spans)) - datetime_to_us(min(start for start, _ in spans)), ndigits=4
-        )
-        if spans
-        else 0.0
+    span_us = (
+        datetime_to_us(max(end for _, end in spans)) - datetime_to_us(min(start for start, _ in spans)) if spans else 0
     )
-    item = metric_value(makespan, total=1, scope="full_candidate", member_unit="record")
+    item = metric_value(us_to_hours(span_us), total=1, scope="full_candidate", member_unit="record")
+    item["value_us"] = span_us
     item["covered_operation_refs"] = sorted(row["operation_ref"] for row in rows)
     return item
 

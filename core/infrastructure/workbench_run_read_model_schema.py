@@ -1,4 +1,4 @@
-"""Projections of the original run archive: permanent once written; a run's decision row is completed once at its end."""
+"""Projections of the original run archive: written once with the finished run and permanently immutable."""
 
 from core.models.enums import (
     SOURCE_TYPE_VALUES,
@@ -24,13 +24,11 @@ def objects():
     definitions = {
         "WorkbenchRunDecisionReadModels": """CREATE TABLE WorkbenchRunDecisionReadModels (
             run_ref {} PRIMARY KEY,
-            scope_json TEXT NOT NULL, header_json TEXT,
+            scope_json TEXT NOT NULL, header_json TEXT NOT NULL,
             context_json TEXT NOT NULL, memberships_json TEXT NOT NULL,
             calendar_json TEXT NOT NULL, official_json TEXT NOT NULL,
             official_arrangements_json TEXT NOT NULL, official_occupancy_json TEXT NOT NULL,
-            process_json TEXT, actual_background_json TEXT,
-            CHECK((header_json IS NULL AND process_json IS NULL AND actual_background_json IS NULL)
-                OR header_json IS NOT NULL),
+            process_json TEXT NOT NULL, actual_background_json TEXT NOT NULL,
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(_REF.format("run_ref")),
         "WorkbenchRunCandidateReadModels": """CREATE TABLE WorkbenchRunCandidateReadModels (
             candidate_ref {} PRIMARY KEY, run_ref TEXT NOT NULL,
@@ -106,8 +104,7 @@ def objects():
     }
     for table in READ_MODEL_TABLES:
         stem = table[len("Workbench") :].lower()
-        # 决策读模型受理时写入，终态时只补写一次运行结论，其余读模型写入后不再改。
-        for event in ("DELETE",) if table == "WorkbenchRunDecisionReadModels" else ("UPDATE", "DELETE"):
+        for event in ("UPDATE", "DELETE"):
             name = "wb_" + stem + "_no_" + event.lower()
             definitions[name] = (
                 "CREATE TRIGGER "
@@ -118,10 +115,4 @@ def objects():
                 + table
                 + " BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END"
             )
-    admitted = ("run_ref", "scope_json", "calendar_json", "official_arrangements_json", "official_occupancy_json")
-    definitions["wb_rundecisionreadmodels_finish_once"] = """CREATE TRIGGER wb_rundecisionreadmodels_finish_once
-        BEFORE UPDATE ON WorkbenchRunDecisionReadModels WHEN OLD.header_json IS NOT NULL OR NEW.header_json IS NULL OR {}
-        BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END""".format(
-        " OR ".join(f"NEW.{column} IS NOT OLD.{column}" for column in admitted)
-    )
     return definitions

@@ -22,9 +22,8 @@ from web.runtime_host import wall_clock
 from .api_responses import api_endpoint
 from .process_action_context import action_preview, admit_preview, confirmed_body
 from .process_json import process_command_body, read_process_json
-from .read_context import rebind_read_snapshot, resolve_read_snapshot
+from .request_params import current_snapshot_time
 from .resource_action_context import read_endpoint
-from .write_context import admit_write_context
 
 DELETE_COLUMNS = (
     ("business_code", "图号"),
@@ -47,36 +46,18 @@ REASSIGN_COLUMNS = (
 )
 
 
-def collection_scope(scope, size=20):
-    """The viewed list's validated request and its read-binding scope."""
-    request = process_scope_request(scope, size=size)
-    return request, request.scope()
-
-
 @api_endpoint
 def process_create():
     body = process_command_body(
         "新增零件",
         1024 * 1024,
         incomplete="提交的内容不完整或有多余项，零件还没有新增。请刷新页面后重新填写。",
-        stale="本页数据已过期，零件还没有新增。请点「刷新资料」后重新填写。",
     )
     domain = WorkbenchProcessPartActionService(g.db, current_app.logger)
     payload = normalize_process_part_create(body["input"])
-    reader = WorkbenchProcessQueryService(g.db, current_app.logger)
-
-    def guard(ticket):
-        with reader.read_snapshot() as scope:
-            ticket.confirm(scope.state_fingerprint())
-            return domain.prepare_create(payload)
-
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
         action="process.create",
-        context_ref="process:create",
-        normalized_input=payload,
-        admit_ticket=lambda: admit_write_context(body["write_token"], "process:create", "process.create"),
-        guard=guard,
+        guard=lambda: domain.prepare_create(payload),
         mutate=domain.apply_create,
     )
     return json_response(result)
@@ -85,15 +66,14 @@ def process_create():
 @read_endpoint
 def process_bulk_preview():
     body = read_process_json("删除预检", 4 * 1024 * 1024)
-    if not keys_conform(body, ("refs", "scope", "snapshot_ref"), ("page_size",)):
+    if not keys_conform(body, ("refs", "scope")):
         raise WorkbenchCommandRejected(
             "invalid_input", "提交的内容不完整或有多余项，零件没有删除。请刷新页面后重新点「检查删除范围」。", 400
         )
-    binding = resolve_read_snapshot(body["snapshot_ref"])
-    page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
+    page_request = process_scope_request(body["scope"])
+    as_of = current_snapshot_time()
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
-    with reader.read_snapshot() as scope:
-        snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), body["snapshot_ref"], binding=binding)
+    with reader.read_snapshot():
         preview = WorkbenchProcessPartActionService(g.db, current_app.logger).preview_delete(
             body["refs"], scope=page_request
         )
@@ -102,21 +82,19 @@ def process_bulk_preview():
             "process_bulk.confirm",
             extra={"columns": [{"key": key, "label": label} for key, label in DELETE_COLUMNS]},
         )
-    return query_success(result, snapshot)
+    return query_success(result, as_of)
 
 
 @api_endpoint
 def process_bulk_confirm():
     body = confirmed_body({"preview_ref"})
-    ref = body["input"]["preview_ref"]
+    preview = admit_preview(body["input"]["preview_ref"], "part.bulk_delete")
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
         action="process_bulk.confirm",
-        context_ref=ref,
-        normalized_input=body["input"],
-        admit_ticket=lambda: admit_preview(ref, "part.bulk_delete", body["write_token"]),
-        guard=lambda ticket: ticket.confirm_live(),
-        mutate=lambda preview: WorkbenchProcessPartActionService(g.db, current_app.logger).confirm_delete(preview),
+        guard=lambda: preview,
+        mutate=lambda current_preview: WorkbenchProcessPartActionService(g.db, current_app.logger).confirm_delete(
+            current_preview
+        ),
     )
     return json_response(result)
 
@@ -124,17 +102,14 @@ def process_bulk_confirm():
 @read_endpoint
 def process_reassign_supplier_preview():
     body = read_process_json("批量改派供应商预检", 4 * 1024 * 1024)
-    if not keys_conform(
-        body, ("refs", "from_supplier_ref", "to_supplier_ref", "scope", "snapshot_ref"), ("page_size",)
-    ):
+    if not keys_conform(body, ("refs", "from_supplier_ref", "to_supplier_ref", "scope")):
         raise WorkbenchCommandRejected(
             "invalid_input", "提交的内容不完整或有多余项，供应商没有改派。请刷新页面后重新检查。", 400
         )
-    binding = resolve_read_snapshot(body["snapshot_ref"])
-    page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
+    page_request = process_scope_request(body["scope"])
+    as_of = current_snapshot_time()
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
-    with reader.read_snapshot() as scope:
-        snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), body["snapshot_ref"], binding=binding)
+    with reader.read_snapshot():
         preview = WorkbenchProcessSupplierReassignService(g.db).preview_reassign(
             body["refs"],
             from_supplier_ref=body["from_supplier_ref"],
@@ -146,22 +121,18 @@ def process_reassign_supplier_preview():
             REASSIGN_ACTION,
             extra={"columns": [{"key": key, "label": label} for key, label in REASSIGN_COLUMNS]},
         )
-    return query_success(result, snapshot)
+    return query_success(result, as_of)
 
 
 @api_endpoint
 def process_reassign_supplier_confirm():
     body = confirmed_body({"preview_ref"})
-    ref = body["input"]["preview_ref"]
+    preview = admit_preview(body["input"]["preview_ref"], REASSIGN_OPERATION)
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
         action=REASSIGN_ACTION,
-        context_ref=ref,
-        normalized_input=body["input"],
-        admit_ticket=lambda: admit_preview(ref, REASSIGN_OPERATION, body["write_token"]),
-        guard=lambda ticket: ticket.confirm_live(),
-        mutate=lambda preview: WorkbenchProcessSupplierReassignService(g.db).confirm_reassign(
-            preview, now=wall_clock(current_app)()
+        guard=lambda: preview,
+        mutate=lambda current_preview: WorkbenchProcessSupplierReassignService(g.db).confirm_reassign(
+            current_preview, now=wall_clock(current_app)()
         ),
     )
     return json_response(result)
@@ -170,40 +141,35 @@ def process_reassign_supplier_confirm():
 @read_endpoint
 def process_match_op_types_preview():
     body = read_process_json("批量匹配已登记工种预检", 4 * 1024 * 1024)
-    if not keys_conform(body, ("refs", "scope", "snapshot_ref"), ("page_size",)):
+    if not keys_conform(body, ("refs", "scope")):
         raise WorkbenchCommandRejected(
             "invalid_input", "提交的内容不完整或有多余项，工种没有匹配。请刷新页面后重新检查。", 400
         )
-    binding = resolve_read_snapshot(body["snapshot_ref"])
-    page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
+    page_request = process_scope_request(body["scope"])
+    as_of = current_snapshot_time()
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
     service = WorkbenchProcessOpTypeMatchService(g.db)
     with reader.read_snapshot() as scope:
-        snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), body["snapshot_ref"], binding=binding)
         reads = service.read_preview(body["refs"], scope=page_request, read_scope=scope)
-    return query_success(action_preview(service.plan_preview(reads), MATCH_OP_TYPES_ACTION), snapshot)
+    return query_success(action_preview(service.plan_preview(reads), MATCH_OP_TYPES_ACTION), as_of)
 
 
 @api_endpoint
 def process_match_op_types_confirm():
     body = confirmed_body({"preview_ref"})
-    ref = body["input"]["preview_ref"]
+    preview = admit_preview(body["input"]["preview_ref"], MATCH_OP_TYPES_OPERATION)
     service = WorkbenchProcessOpTypeMatchService(g.db)
 
-    def prefetch(ticket):
+    def prefetch():
         with TransactionManager(g.db).transaction():
-            reads = service.read_confirm(ticket.value)
+            reads = service.read_confirm(preview)
             stamp = revision_stamp(g.db, PROCESS_OP_TYPE_MATCH_CONFIRM_SOURCE_KEYS)
-        return service.check_confirm(ticket.value, reads), stamp
+        return service.check_confirm(preview, reads), stamp
 
     result = WorkbenchCommandService(g.db, current_app.logger).execute_prefetched(
-        request_key=body["request_key"],
         action=MATCH_OP_TYPES_ACTION,
-        context_ref=ref,
-        normalized_input=body["input"],
-        admit_ticket=lambda: admit_preview(ref, MATCH_OP_TYPES_OPERATION, body["write_token"]),
         prefetch=prefetch,
-        confirm_in_lock=lambda ticket: ticket.confirm_live(),
+        confirm_in_lock=lambda _prepared: None,
         mutate=lambda checked: service.apply_confirm(*checked, now=wall_clock(current_app)()),
     )
     return json_response(result)

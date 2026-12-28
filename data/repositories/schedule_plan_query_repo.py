@@ -15,7 +15,7 @@ from .workbench_execution_repo import in_use_schedule_row_sql
 
 HISTORY_HEADER_COLUMNS = (
     "version, plan_ref, schedule_time, adopted_at, "
-    "batch_count, op_count, request_key, declared_operator, "
+    "batch_count, op_count, request_key, receipt_ref, committed_at_utc, declared_operator, "
     "application_operator, reason, source_kind, source_ref, source_label, run_ref, "
     "draft_ref, accepted_at, finished_at, baseline_version, baseline_ref, "
     "baseline_kind, baseline_captured_at, baseline_captured_task_count, "
@@ -24,15 +24,12 @@ HISTORY_HEADER_COLUMNS = (
 
 _ADOPTION_AUDIT_H_COLUMNS = "h.version, h.plan_ref, h.adopted_at, h.declared_operator, h.application_operator, h.reason"
 
-_ADOPTION_ENTRY_SPEC = {
+_ADOPTION_ENTRY_COLUMNS = {
     "candidate_adoption": (
-        "candidate_ref",
-        f"h.op_count AS row_count, {_ADOPTION_AUDIT_H_COLUMNS}, h.baseline_version, h.baseline_ref",
+        f"h.receipt_ref, h.request_key, h.committed_at_utc, "
+        f"h.op_count AS row_count, {_ADOPTION_AUDIT_H_COLUMNS}, h.baseline_version, h.baseline_ref"
     ),
-    "trial_adoption": (
-        "scenario_ref",
-        f"h.op_count, {_ADOPTION_AUDIT_H_COLUMNS}",
-    ),
+    "trial_adoption": (f"h.receipt_ref, h.request_key, h.committed_at_utc, h.op_count, {_ADOPTION_AUDIT_H_COLUMNS}"),
 }
 
 
@@ -42,21 +39,15 @@ def official_adoption_entry(
     source_kind: str,
     ref_value: str,
 ) -> Optional[Dict[str, Any]]:
-    """Official adoption entry joined to ScheduleHistory via plan_version; committed_at_utc is read from times_json.
+    """Official adoption entry read directly from ScheduleHistory via idx_sh_source(source_kind, source_ref).
 
     Frozen-baseline checks in candidate and trial adoption together with monotonic official version advancement
-    guarantee at most 1 row per candidate_ref / scenario_ref on the official timeline. ``source_kind`` is emitted
-    as a SQL literal from the static map so SQLite matches the partial adoption indexes.
+    guarantee at most 1 row per candidate_ref / scenario_ref on the official timeline.
     """
-    ref_column, history_columns_sql = _ADOPTION_ENTRY_SPEC[source_kind]
+    columns_sql = _ADOPTION_ENTRY_COLUMNS[source_kind]
     row = conn.execute(
-        f"SELECT e.receipt_ref, e.request_key, json_extract(e.times_json, '$.committed_at_utc') AS committed_at_utc, "
-        f"{history_columns_sql} "
-        f"FROM WorkbenchHistoryEntries e "
-        f"JOIN ScheduleHistory h ON h.version = e.plan_version "
-        f"WHERE e.timeline = 'official' AND e.source_kind = '{source_kind}' AND e.{ref_column} = ? "
-        f"LIMIT 1",
-        (ref_value,),
+        f"SELECT {columns_sql} FROM ScheduleHistory h WHERE h.source_kind = ? AND h.source_ref = ? LIMIT 1",
+        (source_kind, ref_value),
     ).fetchone()
     return None if row is None else dict(row)
 
@@ -77,11 +68,11 @@ def schedule_row_columns(plan_alias: str) -> str:
     return (
         "s.id, s.id AS schedule_id, s.version, s.task_ref, s.op_id, s.op_code, s.operation_ref, "
         f"{p}.start_time, {p}.end_time, {p}.start_us, {p}.end_us, {p}.is_point_event, "
-        "s.batch_id, s.batch_priority, s.piece_id, s.seq, "
+        "s.batch_id, s.batch_priority, s.seq, "
         "s.op_type_name, s.op_type_ref, s.op_type_label, s.source, "
         "s.setup_us, s.unit_us, s.quantity, s.remaining_quantity, s.batch_quantity, "
         f"{p}.unit_us AS basis_unit_us, {p}.quantity AS basis_quantity, "
-        "s.quantity_basis, s.quantity_reason, "
+        "s.quantity_basis, "
         f"{p}.machine_id, {p}.machine_ref, {p}.machine_label, "
         f"{p}.operator_id, {p}.operator_ref, {p}.operator_label, "
         f"{p}.supplier_id, {p}.supplier_ref, {p}.supplier_label, "
@@ -93,14 +84,11 @@ def schedule_row_columns(plan_alias: str) -> str:
 
 _SCHEDULE_SELF_CONTAINED_COLUMNS = schedule_row_columns("s")
 
-_GANTT_NODE_COLUMNS = (
-    "s.task_ref, s.operation_ref, s.batch_id, s.piece_id, s.seq, s.op_type_name, "
-    "s.start_us, s.end_us, s.basis_kind, "
-    "s.entry_report_ref, s.exit_report_ref, s.pause_ref, s.first_actual_start_us"
-)
+_GANTT_NODE_LIGHT_COLUMNS = "s.task_ref, s.operation_ref, s.batch_id, s.seq, s.op_type_name, s.start_us, s.end_us"
 _GANTT_NODE_RESERVATION_COLUMNS = (
-    _GANTT_NODE_COLUMNS
-    + ", s.is_point_event, s.start_time, s.end_time, s.machine_ref, s.operator_ref, s.retention_reason"
+    _GANTT_NODE_LIGHT_COLUMNS
+    + ", s.basis_kind, s.entry_report_ref, s.exit_report_ref, s.pause_ref, s.first_actual_start_us, "
+    "s.is_point_event, s.start_time, s.end_time, s.machine_ref, s.operator_ref, s.retention_reason"
 )
 
 _WINDOW_SEED_COLUMNS = "s.id, s.operation_ref, s.source, s.basis_kind, s.start_us, s.end_us"
@@ -274,7 +262,7 @@ class SchedulePlanQueryRepository(BaseRepository):
     ) -> List[Dict[str, Any]]:
         """按发布行序（``s.id ASC``）读取正式版 ``version`` 甘特关系图节点列；指定 ``scoped_batch_ids`` 时仅读命中批次与关键链并集。"""
         ver = int(version)
-        columns = _GANTT_NODE_RESERVATION_COLUMNS if include_reservations else _GANTT_NODE_COLUMNS
+        columns = _GANTT_NODE_RESERVATION_COLUMNS if include_reservations else _GANTT_NODE_LIGHT_COLUMNS
         if scoped_batch_ids is None:
             return self.fetchall(
                 f"SELECT {columns} FROM Schedule s WHERE s.version = ? ORDER BY s.id ASC",

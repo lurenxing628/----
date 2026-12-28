@@ -14,6 +14,8 @@ cell errors. created_at is an optional reference column, not an importable times
 
 from __future__ import annotations
 
+import re
+
 from core.errors import ValidationError
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_material_file import (
@@ -45,7 +47,7 @@ from core.services.workbench.facts.bounded_export_stream import (
     save_workbook_bytes,
     spooled_csv_bytes_with_count,
 )
-from core.services.workbench.facts.file_codec import NUMBER, decode_clear_or_text
+from core.services.workbench.facts.file_codec import decode_clear_or_text
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import (
     FileReadMessages,
@@ -59,6 +61,7 @@ from core.services.workbench.facts.process_file_xml import preserve_carriage_ret
 from core.services.workbench.facts.table_cells import number_text
 
 _FIELD_LABELS = dict(zip(COLUMNS, HEADERS))
+_STOCK_NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 _SPOOL_BYTES = DEFAULT_SPOOL_MAX_BYTES
 _READ_MESSAGES = FileReadMessages(
     csv_encoding="CSV 的文字编码认不出来，请用 Excel 重新另存为 CSV。",
@@ -90,9 +93,9 @@ def _decode_value(value, field, file_format):
         )
         if value == "" or value is None:
             return value
-        # 导出的 XLSX 把库存写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样按数字读。
+        # 导出的 XLSX 把库存写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样按数字读（库存允许科学记数法）。
         if field == "stock_qty":
-            if NUMBER.fullmatch(value) is None:
+            if _STOCK_NUMBER_RE.fullmatch(value) is None:
                 raise ValidationError("库存数量只填数字，不要带单位、「是/否」或千分位逗号。", field="stock_qty")
             value = float(value)
     if field == "status":
@@ -204,11 +207,12 @@ def _xlsx_headers(ws, template, descriptor):
     from openpyxl.comments import Comment
     from openpyxl.styles import Font
 
-    headers, notes = [], cell_notes(descriptor)
+    notes = cell_notes(descriptor) if template else None
+    headers = []
     for index, value in enumerate(HEADERS):
         cell = WriteOnlyCell(ws, value=value)
         cell.font = Font(bold=True)
-        if template:
+        if notes is not None:
             cell.comment = Comment(notes[index], "APS")
         headers.append(cell)
     return headers

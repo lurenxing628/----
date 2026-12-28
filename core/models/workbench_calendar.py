@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from core.errors import ValidationError
+from core.models.calendar import WorkCalendar
 from core.models.calendar_periods import PeriodFacts, admit_periods, apply_rest_day_rules
 from core.models.duration import admit_efficiency_bp, bp_to_percent
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -17,7 +18,6 @@ from core.shared.strict_parse import EXTERNAL_DAYS_MAX
 # Same century magnitude as an external cycle (strict_parse.EXTERNAL_DAYS_MAX), counting inclusive dates.
 # The prototype has no day-count cap; this is an adapter admission bound, not a UI limit.
 MAX_CALENDAR_RANGE_DAYS = EXTERNAL_DAYS_MAX
-CALENDAR_PREVIEW_TTL_SECONDS = 900
 TIME = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
 _MONTH_INVALID = "请填写有效的年份和 1 至 12 的月份，当前月份没有变化。"
 _FIELDS = frozenset(("type", "periods", "eff", "allowNormal", "allowUrgent", "note"))
@@ -156,7 +156,7 @@ def normalize_calendar_input(action: str, payload: Any) -> Dict[str, Any]:
     payload = resource_object(payload, _INPUTS[action], "input")
     if action == "confirm":
         ref = payload.get("preview_ref")
-        if type(ref) is not str or re.fullmatch(r"[0-9a-f]{32}", ref) is None:
+        if type(ref) is not str or re.fullmatch(r"[A-Za-z0-9_-]{32}", ref) is None:
             raise ValidationError("这份变更清单已失效，请重新点「预检变更」。", field="preview_ref")
         return {"preview_ref": ref}
     if action in ("upsert", "delete"):
@@ -219,19 +219,51 @@ def calendar_range_dates(normalized: Dict[str, Any]) -> List[str]:
 
 
 @dataclass(frozen=True)
+class PreparedDays:
+    """单日与范围命令在读事务外定型的写入与回执，写锁内（``write_day`` / ``write_range``）只落库、回取新建编号。
+
+    ``upserts`` 是要保存的行，``deletes`` 是要删除的日期；``days`` 按日期顺序是逐日回执
+    ``{"date", "calendar_ref", "result"}``。``created`` 是这次新建日历行的日期：它们的永久编号由写入时的
+    ``AFTER INSERT`` 触发器生成，回执里先是 None，写入后回取补上。"""
+
+    upserts: Tuple[WorkCalendar, ...]
+    deletes: Tuple[str, ...]
+    created: FrozenSet[str]
+    days: Tuple[Dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
 class CalendarRangePreview:
     """Private server-held preview. Never reconstruct this object from client JSON.
 
-    HTTP assembly must retain it by preview_ref with its edit context, return only
-    a display projection, and pass the original object to the confirmation command
-    (``WorkbenchCommandService.execute_prefetched``): it rebuilds the current models outside the write lock, checks
-    them against this preview and only writes under the lock. No write_token is stored here.
+    HTTP assembly projects ``days`` once for the response, retains ``for_retention()`` in
+    ``PreviewRegistry``, and passes the retained object to confirmation
+    (``WorkbenchCommandService.execute_prefetched``): confirmation reads stored day states
+    (and defaults when non-empty) outside the write lock, verifies they match
+    ``expected_states`` and ``expected_default_periods_json``, and reuses ``prepared`` without
+    re-running the solver kernel.
     """
 
     preview_ref: str
     created_at: str
-    expires_at: str
     request: Dict[str, Any]
-    proposed_fields: Dict[str, Any]
     dates: List[str]
     days: List[Dict[str, Any]]
+    expected_states: Tuple[Dict[str, Any], ...]
+    expected_default_periods_json: Optional[str]
+    prepared: PreparedDays
+
+    def for_retention(self) -> CalendarRangePreview:
+        """Drop display-only ``days`` before retaining in memory; confirmation only needs stored state and ``prepared``."""
+        if not self.days:
+            return self
+        return CalendarRangePreview(
+            preview_ref=self.preview_ref,
+            created_at=self.created_at,
+            request=self.request,
+            dates=self.dates,
+            days=[],
+            expected_states=self.expected_states,
+            expected_default_periods_json=self.expected_default_periods_json,
+            prepared=self.prepared,
+        )

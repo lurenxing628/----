@@ -1,27 +1,29 @@
-"""One SQLite transaction owns all eight maintenance values, audit and receipt."""
+"""One SQLite transaction owns all eight maintenance values, audit and config-digest optimistic lock."""
+
+import hashlib
+from typing import Any, Dict, Tuple
 
 from core.infrastructure.operation_logging import OperationLogger
 from core.models.content import content_text
-from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_system import CONFIG_FIELDS, config_input
 from core.services.system.system_config_service import SystemConfigService, config_fields_projection
-from core.services.workbench.commands import (
-    AdmittedTicket,
-    PreparedCommandIntent,
-    WorkbenchCommandService,
-    admit_command_intent,
-)
+from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.messages import STALE
 
 
-def admit_config_save(raw_values):
-    values = config_input(raw_values)
-    intent = admit_command_intent(
-        action="system.config.save",
-        context_ref="system-maintenance-config",
-        normalized_input=values,
-    )
-    return values, intent
+def _config_digest(stored: Dict[str, Any]) -> str:
+    return hashlib.sha256(content_text(stored).encode("utf-8")).hexdigest()
+
+
+def admit_config_save(raw_values: object) -> Tuple[Dict[str, Any], str]:
+    if type(raw_values) is not dict or "expected_config_digest" not in raw_values:
+        raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
+    expected_digest = raw_values["expected_config_digest"]
+    if type(expected_digest) is not str or len(expected_digest) != 64:
+        raise WorkbenchCommandRejected("stale_write", STALE)
+    values = config_input({key: item for key, item in raw_values.items() if key != "expected_config_digest"})
+    return values, expected_digest
 
 
 class SystemConfigWorkspace:
@@ -31,33 +33,20 @@ class SystemConfigWorkspace:
         self.keep_days = keep_days
         self.service = SystemConfigService(conn, logger=logger)
 
-    def snapshot(self):
+    def snapshot(self) -> Tuple[Dict[str, Any], str]:
         snapshot, raw = self.service.snapshot_with_storage(self.keep_days)
         stored = {key: raw.get(key) for key in CONFIG_FIELDS}
         values, defaulted_fields = config_fields_projection(snapshot, raw)
-        return {"values": values, "stored_values": stored, "defaulted_fields": defaulted_fields}, content_text(stored)
+        return {"values": values, "stored_values": stored, "defaulted_fields": defaulted_fields}, _config_digest(stored)
 
     def save_admitted(
         self,
         *,
-        request_key,
         values,
-        intent: PreparedCommandIntent,
-        admit_ticket,
+        expected_config_digest: str,
         window,
-        guard,
     ):
         commands = WorkbenchCommandService(self.conn, self.logger)
-        replayed = commands.replay_prepared(request_key=request_key, intent=intent)
-        if replayed is not None:
-            return replayed
-        admitted = commands.admit_ticket_or_replay(
-            request_key=request_key,
-            intent=intent,
-            admit_ticket=admit_ticket,
-        )
-        if not isinstance(admitted, AdmittedTicket):
-            return admitted
 
         def mutate(before):
             if before["values"] == values and not before["defaulted_fields"]:
@@ -76,17 +65,15 @@ class SystemConfigWorkspace:
             )
             return WorkbenchCommandOutcome("committed", {"config": after, "audit_persisted": True})
 
-        with window() as window_state:
-            return commands.execute_prepared(
-                request_key=request_key,
-                intent=intent,
-                admitted_ticket=admitted,
-                guard=lambda ticket: guard(window_state, ticket),
+        with window():
+            return commands.execute(
+                action="system.config.save",
+                guard=lambda: self.check(expected_config_digest),
                 mutate=mutate,
             )
 
-    def check(self, fingerprint):
-        current, revision = self.snapshot()
-        if revision != fingerprint:
+    def check(self, expected_digest: str):
+        current, current_digest = self.snapshot()
+        if current_digest != expected_digest:
             raise WorkbenchCommandRejected("stale_write", STALE)
         return current

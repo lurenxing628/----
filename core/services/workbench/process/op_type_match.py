@@ -181,8 +181,7 @@ class WorkbenchProcessOpTypeMatchService:
         *,
         now: datetime,
     ) -> WorkbenchCommandOutcome:
-        """The first response, the stored receipt and every replay carry the same scalar facts: the preview summary
-        counts and how many parts and operations were bound."""
+        """Return scalar summary counts and how many parts and operations were bound."""
         self._require_transaction()
         for target in prepared.targets:
             apply_route_plan(self.conn, target.part_no, target.plan, part_fields={})

@@ -222,7 +222,7 @@ def _state_before_arrival(before, payload) -> str:
 def receipt_record(before, payload, *, target_quantity: int) -> ReceiptRecord:
     """按累计回厂件数推出这次登记之后的状态：0 件是到货前状态，不足应回件数是部分回厂，正好回齐是已回厂。
 
-    ``target_quantity`` 是本次外协应回的件数（批次数量，分件工序为 1），超过它的累计拒绝；已有到货件数时不能再选
+    ``target_quantity`` 是本次外协应回的件数（批次数量），超过它的累计拒绝；已有到货件数时不能再选
     确认状态。改了已登记的内容要写更正原因，正向登记不写时按这次做的事记缺省原因。"""
     arriving = "arrival_quantity" in payload
     before_count = 0 if before is None else before["returned_quantity"]

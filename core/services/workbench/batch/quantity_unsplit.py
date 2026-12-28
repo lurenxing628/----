@@ -1,10 +1,12 @@
 """Undo one quantity split: a card's quantity, material demand and dated arrivals return to the batch it was split
 from, by a read-only proposal and one guarded atomic command computed the same way."""
 
-from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+from __future__ import annotations
+
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.errors import ValidationError
+from core.models.exact_qty import ExactQty
 from core.models.workbench_batch import object_fields
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.material.stage_availability import MaterialReadiness
@@ -41,26 +43,71 @@ def _material_groups(own, source, stage_targets: Mapping[int, Optional[int]]) ->
     return groups.values()
 
 
-def _merged(group, readiness, parent_quantity, card_quantity) -> Dict[str, Any]:
-    """一组归并后的需求：需求量与初始到料量按十进制相加；子批无退回到料时原样保留父批到料记录，有退回到料时将父子
-    各笔按 (日期, 十进制数量) 升序排列（与 normalize_arrivals 同序，同日多笔分行保留不折叠合并）。只有父子两条都按各自
-    批次当前数量核对过（表约束让核对数量非空与待复核互斥），合并行才按归回后的数量算已核对；只有一方的行都要重新核对。"""
+def _check_storable(qty: ExactQty) -> None:
+    if not qty.is_storable():
+        raise WorkbenchCommandRejected(
+            "constraint_conflict", "归并后的物料数量超出系统精确表示范围，请先人工核对数量后再撤销拆分。"
+        )
+
+
+_ArrivalRecord = Tuple[int, str, ExactQty, Optional[int]]
+
+
+def _merge_arrivals(
+    parent_records: Sequence[_ArrivalRecord],
+    child_records: Sequence[_ArrivalRecord],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """统一归约父子两批到料：同 ``(arrival_date, origin_id)``（非空）无论在母批内部还是跨父子一律归并，
+    保留最小母行主键（避免排序后新退回的小量母行抢占原母行主键）；``origin_id is None`` 逐笔独立保留。"""
+    old_parent_arrivals: List[Dict[str, Any]] = []
+    merged: List[Dict[str, Any]] = []
+    positions: Dict[Tuple[str, int], int] = {}
+    for on_parent, records in ((True, parent_records), (False, child_records)):
+        for aid, day, qty, origin in records:
+            if on_parent:
+                old_parent_arrivals.append({"id": aid, "arrival_date": day, "qty": qty, "origin_id": origin})
+            key = None if origin is None else (day, origin)
+            if key is not None and key in positions:
+                idx = positions[key]
+                prev = merged[idx]
+                kept = min(prev["id"], aid) if on_parent else prev["id"]
+                merged[idx] = {**prev, "id": kept, "qty": prev["qty"] + qty}
+            else:
+                item = {"id": aid if on_parent else None, "arrival_date": day, "qty": qty, "origin_id": origin}
+                if key is not None:
+                    positions[key] = len(merged)
+                merged.append(item)
+    merged.sort(key=lambda x: (x["arrival_date"], x["qty"], x["id"] is None, x["id"]))
+    return old_parent_arrivals, merged
+
+
+def _merged(group, readiness: MaterialReadiness, parent_quantity: int, card_quantity: int) -> Dict[str, Any]:
+    """一组归并后的需求：需求量与初始到料量按 ExactQty 精确相加；分批到料按 ``(arrival_date, origin_id)`` 同源归并
+    （``origin_id is None`` 不归并，多级撤拆保留子行原有 ``origin_id``）。只有父子两条都按各自批次当前数量核对过，合并行
+    才按归回后的数量算已核对；只有一方的行都要重新核对。"""
     parent, child = group["parent"], group["child"]
     rows = [row for row in (parent, child) if row is not None]
     operation = group["operation"]
-    arrivals_returned = child is not None and bool(readiness.arrivals[child["id"]])
-    arrivals = [item for row in rows for item in readiness.arrivals[row["id"]]]
-    arrival_entries = [entry for row in rows for entry in readiness.arrival_entries(row)]
-    if arrivals_returned:
-        arrivals.sort(key=lambda item: (item["arrival_date"], Decimal(str(item["quantity"]))))
+    required = ExactQty.ZERO
+    available = ExactQty.ZERO
+    for row in rows:
+        required = required + readiness.amount(row, "required_")
+        available = available + readiness.amount(row, "available_")
+    parent_records = readiness.arrival_records(parent) if parent is not None else ()
+    child_records = readiness.arrival_records(child) if child is not None else ()
+    old_parent_arrivals, merged_arrivals = _merge_arrivals(parent_records, child_records)
+    _check_storable(required)
+    _check_storable(available)
+    for item in merged_arrivals:
+        _check_storable(item["qty"])
     return {
         **group,
         "operation_id": None if operation is None else operation["id"],
-        "required_qty": sum((readiness.amount(row, "required_qty") for row in rows), Decimal(0)),
-        "available_qty": sum((readiness.amount(row, "available_qty") for row in rows), Decimal(0)),
-        "arrivals": arrivals,
-        "arrivals_returned": arrivals_returned,
-        "arrival_entries": arrival_entries,
+        "required": required,
+        "available": available,
+        "old_parent_arrivals": old_parent_arrivals,
+        "arrivals": merged_arrivals,
+        "arrival_entries": [(item["arrival_date"], item["qty"]) for item in merged_arrivals],
         "reviewed": parent is not None
         and child is not None
         and parent["reviewed_batch_quantity"] == parent_quantity
@@ -68,26 +115,33 @@ def _merged(group, readiness, parent_quantity, card_quantity) -> Dict[str, Any]:
     }
 
 
-def _arrivals(items):
-    return [{"arrival_date": item["arrival_date"], "quantity": item["quantity"]} for item in items]
+def _arrival_preview(items: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "arrival_date": item["arrival_date"],
+            "quantity": item["qty"].to_display_float(),
+            "quantity_fraction": item["qty"].fraction_text(),
+        }
+        for item in items
+    ]
 
 
-def _side(row, readiness):
+def _side(row: Mapping[str, Any], readiness: MaterialReadiness) -> Dict[str, Any]:
+    required = readiness.amount(row, "required_")
+    available = readiness.amount(row, "available_")
     return {
-        "required_quantity": row["required_qty"],
-        "available_quantity": row["available_qty"],
-        "arrivals": _arrivals(readiness.arrivals[row["id"]]),
-    }
-
-
-def _stored(row, quantity) -> Dict[str, Any]:
-    """归并后这一行要写的值：数量（十进制和写成 REAL）、齐套与核对状态——已核对 (归回后数量, 0)，否则待复核 (NULL, 1)。"""
-    return {
-        "required_qty": float(row["required_qty"]),
-        "available_qty": float(row["available_qty"]),
-        "ready_status": row["ready_status"],
-        "reviewed_batch_quantity": quantity if row["reviewed"] else None,
-        "quantity_review_required": 0 if row["reviewed"] else 1,
+        "required_quantity": required.to_display_float(),
+        "required_quantity_fraction": required.fraction_text(),
+        "available_quantity": available.to_display_float(),
+        "available_quantity_fraction": available.fraction_text(),
+        "arrivals": [
+            {
+                "arrival_date": arrival_date,
+                "quantity": qty.to_display_float(),
+                "quantity_fraction": qty.fraction_text(),
+            }
+            for _arr_id, arrival_date, qty, _origin_id in readiness.arrival_records(row)
+        ],
     }
 
 
@@ -161,14 +215,30 @@ class WorkbenchQuantityUnsplitService:
                     "id": index,
                     "batch_id": parent["batch_id"],
                     "material_id": row["material_id"],
-                    **_stored(row, result.quantity),
+                    "required_micro": row["required"].micro,
+                    "required_rem": row["required"].rem,
+                    "required_den": row["required"].den,
+                    "available_micro": row["available"].micro,
+                    "available_rem": row["available"].rem,
+                    "available_den": row["available"].den,
+                    "ready_status": row["ready_status"],
+                    "reviewed_batch_quantity": result.quantity if row["reviewed"] else None,
+                    "quantity_review_required": 0 if row["reviewed"] else 1,
                 }
                 for index, row in enumerate(merged)
             ],
             arrivals=[
-                {"requirement_id": index, "arrival_date": item["arrival_date"], "quantity": item["quantity"]}
+                {
+                    "id": arr_index,
+                    "requirement_id": index,
+                    "arrival_date": item["arrival_date"],
+                    "qty_micro": item["qty"].micro,
+                    "qty_rem": item["qty"].rem,
+                    "qty_den": item["qty"].den,
+                    "origin_id": item["origin_id"],
+                }
                 for index, row in enumerate(merged)
-                for item in row["arrivals"]
+                for arr_index, item in enumerate(row["arrivals"], start=1)
             ],
         )
         display = after.batch_status({**parent, "quantity": result.quantity, "ready_status": result.ready_status}, day)
@@ -192,9 +262,11 @@ class WorkbenchQuantityUnsplitService:
                     "parent": None if row["parent"] is None else _side(row["parent"], result.readiness),
                     "child": None if row["child"] is None else _side(row["child"], result.readiness),
                     "after": {
-                        "required_quantity": float(row["required_qty"]),
-                        "available_quantity": float(row["available_qty"]),
-                        "arrivals": _arrivals(row["arrivals"]),
+                        "required_quantity": row["required"].to_display_float(),
+                        "required_quantity_fraction": row["required"].fraction_text(),
+                        "available_quantity": row["available"].to_display_float(),
+                        "available_quantity_fraction": row["available"].fraction_text(),
+                        "arrivals": _arrival_preview(row["arrivals"]),
                     },
                     "review_required": not row["reviewed"],
                 }
@@ -213,16 +285,33 @@ class WorkbenchQuantityUnsplitService:
         parent_code, card_code, quantity = result.parent["batch_id"], result.card["batch_id"], result.quantity
         repo, stages = BatchMaterialRepository(self.conn), BatchMaterialStageRepository(self.conn)
         for row in result.materials:
-            fields = _stored(row, quantity)
+            reviewed_qty = quantity if row["reviewed"] else None
+            review_required = 0 if row["reviewed"] else 1
             if row["parent"] is None:
-                requirement_id = repo.add(parent_code, row["material_id"], **fields)
+                requirement_id = repo.add(
+                    parent_code,
+                    row["material_id"],
+                    required_qty=row["required"],
+                    available_qty=row["available"],
+                    ready_status=row["ready_status"],
+                    reviewed_batch_quantity=reviewed_qty,
+                    quantity_review_required=review_required,
+                )
                 if row["operation_id"] is not None:
                     stages.bind(requirement_id, row["operation_id"])
+                if row["arrivals"]:
+                    stages.insert_arrivals(requirement_id, row["arrivals"])
             else:
                 requirement_id = row["parent"]["id"]
-                repo.update_qty(requirement_id, **fields)
-            if row["arrivals_returned"]:
-                stages.replace_arrivals(requirement_id, row["arrivals"])
+                repo.update_qty(
+                    requirement_id,
+                    required_qty=row["required"],
+                    available_qty=row["available"],
+                    ready_status=row["ready_status"],
+                    reviewed_batch_quantity=reviewed_qty,
+                    quantity_review_required=review_required,
+                )
+                stages.sync_arrivals(requirement_id, row["old_parent_arrivals"], row["arrivals"])
         self.domain.repo.update(parent_code, {"quantity": quantity, "ready_status": result.ready_status})
         stages.delete_split(card_code)
         self.domain.apply_prepared(BatchChange("delete", card_code, ref, {}))

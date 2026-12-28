@@ -100,6 +100,19 @@ class OperationExecutionProgressRepository(BaseRepository):
         )
         return None if value is None else str(value)
 
+    def previous_effective_pause(self, operation_ref: str, *, exclude_pause_ref: str) -> Optional[Dict[str, Any]]:
+        """排除指定暂停后，该工序最近一条未取消的有效暂停记录；无则返回 None。"""
+        return self.fetchone(
+            """SELECT pause_ref, paused_at, reason, closed_at, closed_kind
+               FROM OperationExecutionPauses
+               WHERE operation_ref = ?
+                 AND pause_ref != ?
+                 AND (closed_kind IS NULL OR closed_kind != 'cancelled')
+               ORDER BY rowid DESC
+               LIMIT 1""",
+            (operation_ref, exclude_pause_ref),
+        )
+
     def execution_progress(self, refs: Collection[str]) -> ExecutionProgressBatch:
         """按工序一次批量读取最近有效暂停（已排除 cancelled）、预计完工时刻及更新时间。"""
         encoded = json.dumps(list(refs))
@@ -108,7 +121,7 @@ class OperationExecutionProgressRepository(BaseRepository):
                FROM (
                    SELECT pause_ref, operation_ref, paused_at, reason, closed_at, closed_kind,
                           ROW_NUMBER() OVER (
-                              PARTITION BY operation_ref ORDER BY paused_at DESC, rowid DESC
+                              PARTITION BY operation_ref ORDER BY rowid DESC
                           ) AS rn
                    FROM OperationExecutionPauses
                    WHERE operation_ref IN (SELECT value FROM json_each(?))

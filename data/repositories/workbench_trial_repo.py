@@ -23,20 +23,19 @@ def _public_arrangement(value):
 
 @dataclass(frozen=True)
 class EncodedDraft:
-    """A new draft encoded once before the write lock (``encode_draft``): its base, stored admission, validation and
+    """A new draft encoded once before the write lock (``encode_draft``): its base, stored admission and
     rows as ``WorkbenchTrialRepository.create`` inserts them."""
 
     base_kind: str
     base_ref: str
     name: str
     admission_json: str
-    validation_json: str
     created_at: str
     #: ``(row_ref, task_ref, operation_ref, source_task_ref, source_row_ref, ordinal, original_json, current_json)``
     rows: Tuple[Tuple[Any, ...], ...]
 
 
-def encode_draft(admission, rows, checked, *, name: str, created_at: str) -> EncodedDraft:
+def encode_draft(admission, rows, *, name: str, created_at: str) -> EncodedDraft:
     """Encode a new draft (``admission`` already in its stored form) for ``WorkbenchTrialRepository.create``."""
     key, value = next(iter(admission["input"]["base"].items()))
     return EncodedDraft(
@@ -44,7 +43,6 @@ def encode_draft(admission, rows, checked, *, name: str, created_at: str) -> Enc
         value,
         name,
         dump(admission),
-        dump(checked),
         created_at,
         tuple(
             (
@@ -146,13 +144,13 @@ class WorkbenchTrialRepository:
         ).fetchone()
         return None if row is None else dict(row)
 
-    def draft_archives(self, draft_ref):
-        """The stored JSON archive columns (admission_json, validation_json) of an admitted draft."""
+    def draft_admission_json(self, draft_ref: str) -> str:
+        """The stored ``admission_json`` archive column of an admitted draft."""
         row = self.conn.execute(
-            "SELECT admission_json,validation_json FROM WorkbenchTrialDrafts WHERE draft_ref=?",
+            "SELECT admission_json FROM WorkbenchTrialDrafts WHERE draft_ref=?",
             (draft_ref,),
         ).fetchone()
-        return {"admission_json": row[0], "validation_json": row[1]}
+        return row[0]
 
     def draft_admission_scalars(self, draft_ref: str) -> Optional[Tuple[Optional[str], Optional[int], Optional[str]]]:
         """单条 SQL 定点读取草稿准入记下的基准身份 ``(baseline_ref, baseline_version)`` 与参与本次试调的批次永久编号
@@ -184,7 +182,7 @@ class WorkbenchTrialRepository:
         return None if row is None else (row[0], row[1], row[2], row[3])
 
     def draft_admission_header(self, draft_ref):
-        """Scalar columns plus admission_json of one WorkbenchTrialDrafts row (no validation_json), or None."""
+        """Scalar columns plus admission_json of one WorkbenchTrialDrafts row, or None."""
         row = self.conn.execute(
             """SELECT draft_ref,name,base_kind,base_ref,admission_json,row_count,revision,status,
                       created_at,updated_at,local_operator,request_key
@@ -224,8 +222,8 @@ class WorkbenchTrialRepository:
             self.conn.execute(
                 """INSERT INTO WorkbenchTrialDrafts
             (draft_ref,name,base_kind,base_ref,admission_json,row_count,revision,status,
-             validation_json,created_at,updated_at,local_operator,request_key)
-            VALUES (?,?,?,?,?,?,1,'editing',?,?,?,?,?) RETURNING draft_ref,revision,status""",
+             created_at,updated_at,local_operator,request_key)
+            VALUES (?,?,?,?,?,?,1,'editing',?,?,?,?) RETURNING draft_ref,revision,status""",
                 (
                     ref,
                     draft.name,
@@ -233,7 +231,6 @@ class WorkbenchTrialRepository:
                     draft.base_ref,
                     draft.admission_json,
                     len(draft.rows),
-                    draft.validation_json,
                     draft.created_at,
                     draft.created_at,
                     actor,
@@ -261,8 +258,8 @@ class WorkbenchTrialRepository:
         )
         revision = self.conn.execute(
             """UPDATE WorkbenchTrialDrafts SET status=?,revision=revision+1,
-               validation_json=?,updated_at=? WHERE draft_ref=? RETURNING revision""",
-            (head["status"], change.validation_json, now, head["draft_ref"]),
+               updated_at=? WHERE draft_ref=? RETURNING revision""",
+            (head["status"], now, head["draft_ref"]),
         ).fetchone()[0]
         self.conn.execute(
             """INSERT INTO WorkbenchTrialChanges
@@ -327,12 +324,10 @@ class WorkbenchTrialRepository:
         )
         self.conn.executemany(
             """INSERT INTO WorkbenchTrialScenarioRows
-            (row_ref,task_ref,scenario_ref,source_row_ref,ordinal,operation_ref,current_json,payload_json)
-            VALUES (?,?,?,?,?,?,?,?)""",
+            (scenario_ref,source_row_ref,ordinal,operation_ref,current_json,payload_json)
+            VALUES (?,?,?,?,?,?)""",
             [
                 (
-                    row.row_ref,
-                    row.task_ref,
                     scenario_ref,
                     row.source_row_ref,
                     row.ordinal,
@@ -404,10 +399,11 @@ class WorkbenchTrialRepository:
         return None if row is None else dict(row)
 
     def iter_scenario_rows(self, ref):
-        """Each permanent task row of one scenario in stored ordinal order, with its draft row's original
-        (JSON columns undecoded)."""
+        """Each permanent task row of one scenario in stored ordinal order, reusing its draft row's identity and
+        original (JSON columns undecoded)."""
         cursor = self.conn.execute(
-            """SELECT sr.row_ref, sr.task_ref, sr.source_row_ref, sr.ordinal, sr.operation_ref,
+            """SELECT tr.row_ref, tr.task_ref, sr.source_row_ref, sr.ordinal, sr.operation_ref,
+                      tr.source_row_ref AS origin_row_ref, tr.source_task_ref AS origin_task_ref,
                       tr.original_json AS original_json, sr.current_json, sr.payload_json
                FROM WorkbenchTrialScenarioRows sr
                JOIN WorkbenchTrialRows tr ON tr.row_ref = sr.source_row_ref

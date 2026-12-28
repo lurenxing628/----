@@ -9,7 +9,7 @@ from typing import Any, Dict, FrozenSet, List, Sequence, Set
 
 from core.models.workbench_outsourcing import MEMBER_KEYS, OPERATION_REVISION_KEYS
 
-from .sqlite_rows import sql_execution_state_expr, sql_target_quantity_expr
+from .sqlite_rows import sql_execution_state_expr
 
 # Fixed legacy source table, key column and the stored columns the source rules read, per identity
 # kind; never derived from caller input. Operation rows carry exactly the receipt evidence columns; a batch row
@@ -21,10 +21,10 @@ SOURCE_TABLES = {
     "operation": ("BatchOperations", "id", MEMBER_KEYS + OPERATION_REVISION_KEYS),
 }
 
-_EXTERNAL_OP_ORDER = "o.batch_id COLLATE NOCASE, o.piece_id COLLATE NOCASE, o.seq, o.id"
+_EXTERNAL_OP_ORDER = "o.batch_id COLLATE NOCASE, o.seq, o.id"
 
 _TARGET_ROW_COLUMNS = (
-    "o.id AS operation_id, r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, o.ext_us, "
+    "o.id AS operation_id, r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.ext_us, "
     "o.batch_id, batch.part_name AS batch_part_name, batch.quantity AS batch_quantity, b.ref AS batch_ref, "
     "part.part_no, part.part_name, p.ref AS part_ref, "
     "o.supplier_id, supplier.name AS supplier_name, s.ref AS supplier_ref, "
@@ -67,14 +67,13 @@ _TARGET_SEARCH_PREDICATE = (
     "instr(aps_casefold(batch.part_no),?)>0 OR "
     "instr(aps_casefold(COALESCE(part.part_name,'')),?)>0 OR "
     "instr(aps_casefold(COALESCE(o.supplier_id,'')),?)>0 OR "
-    "instr(aps_casefold(COALESCE(supplier.name,'')),?)>0 OR "
-    "instr(aps_casefold(COALESCE(o.piece_id,'')),?)>0)"
+    "instr(aps_casefold(COALESCE(supplier.name,'')),?)>0)"
 )
 
 
 def _completed_external_exec_state_sql() -> str:
     return sql_execution_state_expr(
-        target_sql=sql_target_quantity_expr(piece_id_sql="o.piece_id", batch_quantity_sql="batch.quantity"),
+        target_sql="batch.quantity",
         rep_cnt_sql="oes.active_report_count",
         known_qty_sql="oes.known_completed_quantity",
         unk_qty_sql="oes.unknown_quantity_count",
@@ -120,8 +119,8 @@ class WorkbenchOutsourcingSourceFacts:
         """Stored member rows of these already-sorted unique operation refs."""
         return [self._memberships[ref] for ref in operation_refs if ref in self._memberships]
 
-    def route_rows(self, batch_id, piece_id):
-        return self._routes[(batch_id, piece_id)]
+    def route_rows(self, batch_id):
+        return self._routes[batch_id]
 
     def record_batch(self, identity, batch_row, part_identity, part_row):
         self._entities[(identity["ref"], "batch")] = {"identity": identity, "row": batch_row}
@@ -176,11 +175,11 @@ _CAPTURE_OPERATIONS_SQL = (
 
 
 _MERGED_MEMBER_CONTEXTS_SQL = (
-    "WITH targets(batch_id, group_ref, piece_key) AS ("
-    "  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') "
+    "WITH targets(batch_id, group_ref) AS ("
+    "  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') "
     "  FROM json_each(?)"
     ") "
-    "SELECT o.id, o.batch_id, o.piece_id, o.seq, o.supplier_id, "
+    "SELECT o.id, o.batch_id, o.seq, o.supplier_id, "
     "c.part_no, c.sequence, c.template_operation_id, c.template_operation_ref, "
     "c.template_status, c.group_ref, c.merge_mode, c.total_us, "
     "c.supplier_id AS ctx_supplier_id "
@@ -188,8 +187,8 @@ _MERGED_MEMBER_CONTEXTS_SQL = (
     "CROSS JOIN BatchOperations o ON o.batch_id = b.batch_id "
     "CROSS JOIN BatchExternalContexts c ON c.operation_id = o.id "
     "WHERE c.merge_mode = 'merged' "
-    "AND (o.batch_id, c.group_ref, COALESCE(o.piece_id, '')) "
-    "IN (SELECT batch_id, group_ref, piece_key FROM targets)"
+    "AND (o.batch_id, c.group_ref) "
+    "IN (SELECT batch_id, group_ref FROM targets)"
 )
 
 
@@ -295,20 +294,18 @@ class WorkbenchOutsourcingSourceRepository:
                     continue
                 op = facts.operation(target["operation_refs"][0])
                 if op is not None:
-                    row = op["row"]
-                    key = row["batch_id"], row["piece_id"]
-                    if key not in facts._routes:
-                        facts._routes[key] = self.route_rows(*key)
+                    batch_id = op["row"]["batch_id"]
+                    if batch_id not in facts._routes:
+                        facts._routes[batch_id] = self.route_rows(batch_id)
         return facts
 
-    def route_rows(self, batch_id, piece_id):
-        """Actual operation order for one piece, including shared batch operations."""
+    def route_rows(self, batch_id: str):
+        """Actual operation order for one batch."""
         return [
             row[0]
             for row in self.conn.execute(
-                "SELECT id FROM BatchOperations "
-                "WHERE batch_id=? AND (? IS NULL OR piece_id IS ? OR piece_id IS NULL) ORDER BY seq,id",
-                (batch_id, piece_id, piece_id),
+                "SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq,id",
+                (batch_id,),
             )
         ]
 
@@ -325,7 +322,7 @@ class WorkbenchOutsourcingSourceRepository:
                 + " "
                 + _TARGET_SEARCH_PREDICATE
             )
-            filter_params = params + (query.casefold(),) * 8
+            filter_params = params + (query.casefold(),) * 7
         else:
             from_where = "FROM BatchOperations o WHERE o.source='external'" + batch_where
             filter_params = params
@@ -357,14 +354,13 @@ class WorkbenchOutsourcingSourceRepository:
         return {row["operation_ref"]: dict(row) for row in rows}
 
     def external_contexts_for_operations(self, target_rows):
-        """按命中工序的 o.id 批量读取 BatchExternalContexts；对命中合并段的工序按去重精确 (batch_id, group_ref, piece_key)
-        三元组通过单次 SQL 补齐同批同分件同段全部成员：外层先由去重 batch_id 驱动 idx_batch_operations_batch 每批仅扫一次，
-        再用行值 IN（COALESCE(o.piece_id, '') 区分整批 NULL 与非空分件、保真前导零字符串）精确过滤，
-        同三元组内改供应商的成员照常读出交给供应商一致性核对。"""
+        """按命中工序的 o.id 批量读取 BatchExternalContexts；对命中合并段的工序按去重精确 (batch_id, group_ref)
+        二元组通过单次 SQL 补齐同批同段全部成员：外层先由去重 batch_id 驱动 idx_batch_ops_batch_seq_unique 每批仅扫一次，
+        再用行值 IN 精确过滤，同二元组内改供应商的成员照常读出交给供应商一致性核对。"""
         op_ids = list(dict.fromkeys(row["operation_id"] for row in target_rows))
         if not op_ids:
             return {}, []
-        identity_by_op_id = {row["operation_id"]: (row["batch_id"], row["piece_id"]) for row in target_rows}
+        batch_by_op_id = {row["operation_id"]: row["batch_id"] for row in target_rows}
         context_rows = self.conn.execute(
             "SELECT operation_id, part_no, sequence, template_operation_id, template_operation_ref, "
             "template_status, group_ref, merge_mode, total_us, supplier_id "
@@ -375,11 +371,7 @@ class WorkbenchOutsourcingSourceRepository:
         contexts_by_op_id = {row["operation_id"]: dict(row) for row in context_rows}
         merged_tuples = list(
             dict.fromkeys(
-                (
-                    identity_by_op_id[op_id][0],
-                    ctx["group_ref"],
-                    "" if identity_by_op_id[op_id][1] is None else identity_by_op_id[op_id][1],
-                )
+                (batch_by_op_id[op_id], ctx["group_ref"])
                 for op_id, ctx in contexts_by_op_id.items()
                 if ctx["merge_mode"] == "merged" and ctx["group_ref"] is not None
             )
@@ -410,28 +402,11 @@ class WorkbenchOutsourcingSourceRepository:
                 {
                     "id": op_id,
                     "batch_id": row["batch_id"],
-                    "piece_id": row["piece_id"],
                     "seq": row["seq"],
                     "supplier_id": row["supplier_id"],
                 }
             )
         return contexts_by_op_id, merged_member_ops
-
-    def registered_operation_refs(self, operation_refs: Sequence[str]) -> FrozenSet[str]:
-        """Subset of candidate operation refs already present in WorkbenchOutsourcingMembers."""
-        unique_refs = list(dict.fromkeys(operation_refs))
-        if not unique_refs:
-            return frozenset()
-        found: Set[str] = set()
-        sql = (
-            "SELECT m.operation_ref "
-            "FROM json_each(?) j "
-            "CROSS JOIN WorkbenchOutsourcingMembers m ON m.operation_ref = j.value"
-        )
-        for offset in range(0, len(unique_refs), 2000):
-            chunk = unique_refs[offset : offset + 2000]
-            found.update(row[0] for row in self.conn.execute(sql, (json.dumps(chunk),)))
-        return frozenset(found)
 
     def completed_external_operation_refs(self, operation_refs: Sequence[str]) -> FrozenSet[str]:
         """Subset of candidate active external operations already confirmed complete in the execution ledger."""

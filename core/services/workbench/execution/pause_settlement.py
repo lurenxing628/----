@@ -61,6 +61,7 @@ def _open_pause_dto(pause: Mapping[str, Any]) -> OperationOpenPause:
 
 
 def settle_operation_pause(
+    before: ExecutionProjection,
     after: ExecutionProjection,
     latest_pause: Optional[Mapping[str, Any]],
 ) -> OperationPauseSettlement:
@@ -83,18 +84,26 @@ def settle_operation_pause(
     elif latest_pause is not None:
         paused_at = latest_pause["paused_at"]
         closed_kind = latest_pause["closed_kind"]
-        has_post_pause_start = any(
-            report.actual_start is not None and report.actual_start >= paused_at for report in after.reports
-        )
         if closed_kind is None:
-            if has_post_pause_start:
+            starts_before = {report.report_ref: report.actual_start for report in before.reports}
+            introduced_start = any(
+                report.actual_start is not None
+                and report.actual_start >= paused_at
+                and starts_before.get(report.report_ref) != report.actual_start
+                for report in after.reports
+            )
+            if introduced_start:
                 close_pause_ref = latest_pause["pause_ref"]
                 close_kind = ExecutionPauseClosedKind.RESUMED.value
             else:
                 after_open_pause = _open_pause_dto(latest_pause)
-        elif not has_post_pause_start:
-            reopen_pause_ref = latest_pause["pause_ref"]
-            after_open_pause = _open_pause_dto(latest_pause)
+        else:
+            has_post_pause_start = any(
+                report.actual_start is not None and report.actual_start >= paused_at for report in after.reports
+            )
+            if not has_post_pause_start:
+                reopen_pause_ref = latest_pause["pause_ref"]
+                after_open_pause = _open_pause_dto(latest_pause)
 
     estimate = after.finish_estimate
     clear_estimate = estimate is not None and (
@@ -144,6 +153,7 @@ def apply_settlement_to_projection(
 def settle_batch_pauses(
     pinned_batch_ids: Callable[[Tuple[str, ...]], FrozenSet[str]],
     facts: Mapping[str, Any],
+    before_projections: Mapping[str, ExecutionProjection],
     projections: Mapping[str, ExecutionProjection],
     *,
     fact_ops: Collection[str],
@@ -157,7 +167,7 @@ def settle_batch_pauses(
     for op_ref in steps_by_op:
         if op_ref not in fact_ops or (op_ref not in latest_pauses and op_ref not in finish_estimates):
             continue
-        item = settle_operation_pause(projections[op_ref], latest_pauses.get(op_ref))
+        item = settle_operation_pause(before_projections[op_ref], projections[op_ref], latest_pauses.get(op_ref))
         if item.reopen_pause_ref is not None:
             reopen_ops.append(op_ref)
         if item.has_writes:

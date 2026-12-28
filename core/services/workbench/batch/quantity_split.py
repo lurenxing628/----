@@ -1,14 +1,16 @@
 """Quantity lots numbered by the company's card rule: read-only proposal followed by one guarded atomic command."""
 
-from decimal import Decimal
+from __future__ import annotations
+
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from core.errors import ValidationError
 from core.models.batch import Batch
+from core.models.exact_qty import ExactQty
 from core.models.workbench_batch import normalize_batch_fields, number, object_fields, text
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_preflight import local_date
-from core.services.material.stage_availability import MaterialReadiness, MaterialRelease, covers_quantity
+from core.services.material.stage_availability import MaterialReadiness, MaterialRelease
 from core.services.scheduler.template_lineage import TemplateLineageWriter
 from data.repositories.batch_material_repo import BatchMaterialRepository
 from data.repositories.batch_material_stage_repo import BatchMaterialStageRepository
@@ -17,9 +19,6 @@ from .facts import index_relations, require_splittable, split_tier
 from .materials import reduce_material_readiness
 from .scope import BatchFactScope
 from .service import BatchChange, WorkbenchBatchService, stored_batch_values
-
-#: 拆批物料份额的计量单位至少精确到 6 位小数。
-_MIN_SHARE_PLACES = 6
 
 
 def normalize_split(payload):
@@ -33,64 +32,102 @@ def normalize_split(payload):
     return {"as_of_date": None if day is None else local_date(day, "as_of_date").isoformat(), "quantity": count}
 
 
-Arrivals = Tuple[Tuple[str, Decimal], ...]
+class ArrivalSlice(NamedTuple):
+    """一条分批到料切片：保留稳定主键 ``id``、同源谱系 ``origin_id`` 与是否由本次子半首建谱系。"""
+
+    id: Optional[int]
+    arrival_date: str
+    qty: ExactQty
+    origin_id: Optional[int]
+    split_origin_from_child: bool = False
+
+
+Arrivals = Tuple[ArrivalSlice, ...]
 
 
 class Portion(NamedTuple):
-    """一批分到的一份物料：需求量、初始到料与逐笔分日到料 ``(到料日, 数量)``，都是十进制数。"""
+    """一批分到的一份物料：需求量、初始到料与逐笔分日到料，均为精确有理数 ExactQty。"""
 
-    required: Decimal
-    initial: Decimal
+    required: ExactQty
+    initial: ExactQty
     arrivals: Arrivals
 
 
 class MaterialShare(NamedTuple):
-    """一条物料需求拆成的两份：``source`` 留原批，``child`` 归新卡，两份的各量都是同一计量单位的整数倍。拆批预检的显示、
+    """一条物料需求拆成的两份：``source`` 留原批，``child`` 归新卡，两份按精确有理数相加恒等于原值。拆批预检的显示、
     确认的写入与两边的齐套都用这一份。"""
 
     requirement: Mapping[str, Any]
     operation_id: Optional[int]
+    original_arrivals: Arrivals
     source: Portion
     child: Portion
 
 
-def share_requirement(requirement, operation_id, whole: Portion, count, original, day) -> MaterialShare:
-    """按件数比例 ``count / original`` 拆一条物料需求 ``whole``。计量单位取 10^-k，k = max(6, 这条需求的需求量、初始到料与
-    各笔分日到料现有的小数位数)：新卡的需求量是原需求量按比例向下取到整单位，原批留余数（十进制相减）；新卡的需求量就是它
-    分到料的预算，先扣初始到料，再按到料日先后逐笔扣 ``day`` 以前到的，其余都留原批。所有份额都是这个单位的整数倍，父子
-    两份以及此后任意一组卡按十进制相加都正好是原值，所以撤销拆批直接相加就守恒。
+def _check_storable(qty: ExactQty) -> None:
+    if not qty.is_storable():
+        raise WorkbenchCommandRejected(
+            "constraint_conflict", "连续拆分后的物料份额超出系统精确表示范围，请先人工核对实称后再拆分。"
+        )
 
-    物料数量在唯一录入边界已定型为最多 6 位小数且单笔小于 10 亿（不超过 10^15 个最小单位，远低于双精度精确整数上限），
-    落库 SQLite REAL 回读后按最短文本取十进制（``Decimal(str(x))``）天然原样还原全部份额与部分和。新卡分到的需求量
-    向下取整后为 0 时，拒绝并指向拆出数量字段。"""
-    amounts = (whole.required, whole.initial, *(amount for _day, amount in whole.arrivals))
-    places = max(_MIN_SHARE_PLACES, *(-int(amount.as_tuple().exponent) for amount in amounts))
-    child_required = Decimal(int(whole.required.scaleb(places)) * count // original).scaleb(-places)
-    if not child_required:
-        raise ValidationError("拆出数量过少，按比例分到的物料需求量为 0，请增加拆出数量。", field="quantity")
+
+def share_requirement(requirement, operation_id, whole: Portion, count, original, day) -> MaterialShare:
+    """按件数比例 ``count / original`` 精确拆一条物料需求 ``whole``：新卡需求量按 ``ExactQty.scale_ratio`` 精确分摊，
+    原批留精确余量；新卡按需扣初始到料与 ``day`` 以前分批到料，首次切开的到料标记由子半自增主键首建同源谱系。"""
+    child_required = whole.required.scale_ratio(count, original)
+    source_required = whole.required - child_required
     child_initial = min(whole.initial, child_required)
+    source_initial = whole.initial - child_initial
     remaining = child_required - child_initial
-    child_arrivals: List[Tuple[str, Decimal]] = []
-    source_arrivals: List[Tuple[str, Decimal]] = []
-    for arrival_date, amount in whole.arrivals:
-        used = min(amount, remaining) if arrival_date <= day else Decimal(0)
-        if used:
-            child_arrivals.append((arrival_date, used))
-        if amount > used:
-            source_arrivals.append((arrival_date, amount - used))
-        remaining -= used
-    if remaining and not covers_quantity(child_required - remaining, child_required):
-        raise WorkbenchCommandRejected("material_not_ready", "可用物料不足，请重新预检可开工数量。")
+    child_arrivals: List[ArrivalSlice] = []
+    source_arrivals: List[ArrivalSlice] = []
+    for item in whole.arrivals:
+        used = min(item.qty, remaining) if item.arrival_date <= day else ExactQty.ZERO
+        if used.is_zero:
+            source_arrivals.append(ArrivalSlice(item.id, item.arrival_date, item.qty, item.origin_id))
+        elif used == item.qty:
+            child_arrivals.append(ArrivalSlice(None, item.arrival_date, item.qty, item.origin_id))
+        else:
+            split_from_child = item.origin_id is None
+            source_arrivals.append(
+                ArrivalSlice(item.id, item.arrival_date, item.qty - used, item.origin_id, split_from_child)
+            )
+            child_arrivals.append(ArrivalSlice(None, item.arrival_date, used, item.origin_id, split_from_child))
+        remaining = remaining - used
+    for qty in (
+        source_required,
+        child_required,
+        source_initial,
+        child_initial,
+        *(item.qty for item in source_arrivals),
+        *(item.qty for item in child_arrivals),
+    ):
+        _check_storable(qty)
     return MaterialShare(
         requirement,
         operation_id,
-        Portion(whole.required - child_required, whole.initial - child_initial, tuple(source_arrivals)),
+        whole.arrivals,
+        Portion(source_required, source_initial, tuple(source_arrivals)),
         Portion(child_required, child_initial, tuple(child_arrivals)),
     )
 
 
-def _arrival_rows(entries: Arrivals) -> List[Dict[str, Any]]:
-    return [{"arrival_date": arrival_date, "quantity": float(amount)} for arrival_date, amount in entries]
+def _arrival_preview_rows(entries: Arrivals) -> List[Dict[str, Any]]:
+    return [
+        {
+            "arrival_date": item.arrival_date,
+            "quantity": item.qty.to_display_float(),
+            "quantity_fraction": item.qty.fraction_text(),
+        }
+        for item in entries
+    ]
+
+
+def _arrival_storage_rows(entries: Arrivals) -> List[Dict[str, Any]]:
+    return [
+        {"id": item.id, "arrival_date": item.arrival_date, "qty": item.qty, "origin_id": item.origin_id}
+        for item in entries
+    ]
 
 
 def _card_code(tier, relations, facts):
@@ -142,6 +179,7 @@ class WorkbenchQuantitySplitService:
         split = self._compute_split(scope, ref, payload)
         batch = split.batch
         names = {row["material_id"]: row["name"] for row in split.facts["Materials"]}
+        ops_by_id = {op["id"]: op for op in split.operations}
         return {
             "entity_ref": ref,
             "operation": "batch.split_confirm",
@@ -159,12 +197,17 @@ class WorkbenchQuantitySplitService:
                 {
                     "business_code": share.requirement["material_id"],
                     "label": names[share.requirement["material_id"]],
-                    "source_required": float(share.source.required),
-                    "child_required": float(share.child.required),
-                    "child_available": float(share.child.initial),
-                    "source_available": float(share.source.initial),
-                    "child_arrivals": _arrival_rows(share.child.arrivals),
-                    "source_arrivals": _arrival_rows(share.source.arrivals),
+                    "sequence": None if share.operation_id is None else ops_by_id[share.operation_id]["seq"],
+                    "source_required": share.source.required.to_display_float(),
+                    "source_required_fraction": share.source.required.fraction_text(),
+                    "child_required": share.child.required.to_display_float(),
+                    "child_required_fraction": share.child.required.fraction_text(),
+                    "child_available": share.child.initial.to_display_float(),
+                    "child_available_fraction": share.child.initial.fraction_text(),
+                    "source_available": share.source.initial.to_display_float(),
+                    "source_available_fraction": share.source.initial.fraction_text(),
+                    "child_arrivals": _arrival_preview_rows(share.child.arrivals),
+                    "source_arrivals": _arrival_preview_rows(share.source.arrivals),
                 }
                 for share in split.shares
             ],
@@ -178,8 +221,6 @@ class WorkbenchQuantitySplitService:
         relations = index_relations(facts)[batch["batch_id"]]
         parent_is_child = facts["split_parent_is_child"]
         require_splittable(batch, relations, parent_is_child)
-        if any(op["piece_id"] is not None for op in relations["operations"]):
-            raise WorkbenchCommandRejected("constraint_conflict", "仅支持已有整批工序、尚未排产和开工的批次拆分数量。")
         tier = split_tier(relations, parent_is_child)
         code = _card_code(tier, relations, facts)
         original = batch["quantity"]
@@ -201,9 +242,12 @@ class WorkbenchQuantitySplitService:
                     row,
                     release.stages.get(row["id"]),
                     Portion(
-                        readiness.amount(row, "required_qty"),
-                        readiness.amount(row, "available_qty"),
-                        readiness.arrival_entries(row),
+                        readiness.amount(row, "required_"),
+                        readiness.amount(row, "available_"),
+                        tuple(
+                            ArrivalSlice(arr_id, arrival_date, qty, origin_id)
+                            for arr_id, arrival_date, qty, origin_id in readiness.arrival_records(row)
+                        ),
                     ),
                     count,
                     original,
@@ -256,25 +300,24 @@ class WorkbenchQuantitySplitService:
             for share in split.shares:
                 source_rows.append(
                     {
-                        "required_qty": share.source.required,
-                        "available_qty": share.source.initial,
-                        "arrival_entries": share.source.arrivals,
+                        "required": share.source.required,
+                        "available": share.source.initial,
+                        "arrival_entries": [(item.arrival_date, item.qty) for item in share.source.arrivals],
                     }
                 )
                 child_rows.append(
                     {
-                        "required_qty": share.child.required,
-                        "available_qty": share.child.initial,
-                        "arrival_entries": share.child.arrivals,
+                        "required": share.child.required,
+                        "available": share.child.initial,
+                        "arrival_entries": [(item.arrival_date, item.qty) for item in share.child.arrivals],
                     }
                 )
             source_ready = reduce_material_readiness(source_rows, split.facts["material_day"])
             child_ready = reduce_material_readiness(child_rows, split.facts["material_day"])
-            ready_date = max(filter(None, (inherited_fields["ready_date"], split.day)))
         else:
             # 没有物料需求时齐套是手工维护的：原批与新卡都沿用原批的齐套标记与齐套日期。
             source_ready = child_ready = batch["ready_status"]
-            ready_date = inherited_fields["ready_date"]
+        ready_date = inherited_fields["ready_date"]
         created_batch = Batch(
             batch_id=code,
             part_no=batch["part_no"],
@@ -290,34 +333,48 @@ class WorkbenchQuantitySplitService:
         writer = TemplateLineageWriter(self.conn)
         prepared = writer.prepare_instances(split.operations, facts=split.facts)
         batch_outcome = self.domain.apply_prepared(BatchChange("create", code, None, {}, created_batch))
-        copied_ids = writer.copy_prepared_instances(code, prepared)
+        copied_ids = writer.copy_prepared_instances_many(((code, prepared),))[code]
         mapping = {op["id"]: op_id for op, op_id in zip(split.operations, copied_ids)}
         repo, stages = BatchMaterialRepository(self.conn), BatchMaterialStageRepository(self.conn)
         for share, source_row, child_row in zip(split.shares, source_rows, child_rows):
             created_id = repo.add(
                 code,
                 share.requirement["material_id"],
-                required_qty=float(share.child.required),
-                available_qty=float(share.child.initial),
+                required_qty=share.child.required,
+                available_qty=share.child.initial,
                 ready_status=child_row["ready_status"],
                 reviewed_batch_quantity=count,
                 quantity_review_required=0,
             )
             if share.operation_id is not None:
                 stages.bind(created_id, mapping[share.operation_id])
+            eff_origin: Optional[int] = None
             if share.child.arrivals:
-                stages.replace_arrivals(created_id, _arrival_rows(share.child.arrivals))
+                child_ids = stages.insert_arrivals(created_id, _arrival_storage_rows(share.child.arrivals))
+                for idx, item in enumerate(share.child.arrivals):
+                    if item.split_origin_from_child:
+                        eff_origin = child_ids[idx]
+                        stages.set_arrival_origin(eff_origin, eff_origin)
             requirement_id = share.requirement["id"]
             repo.update_qty(
                 requirement_id,
-                required_qty=float(share.source.required),
-                available_qty=float(share.source.initial),
+                required_qty=share.source.required,
+                available_qty=share.source.initial,
                 ready_status=source_row["ready_status"],
                 reviewed_batch_quantity=remaining,
                 quantity_review_required=0,
             )
             if share.child.arrivals:
-                stages.replace_arrivals(requirement_id, _arrival_rows(share.source.arrivals))
+                new_source_rows = [
+                    {
+                        "id": item.id,
+                        "arrival_date": item.arrival_date,
+                        "qty": item.qty,
+                        "origin_id": eff_origin if item.split_origin_from_child else item.origin_id,
+                    }
+                    for item in share.source.arrivals
+                ]
+                stages.sync_arrivals(requirement_id, _arrival_storage_rows(share.original_arrivals), new_source_rows)
         self.domain.repo.update(batch["batch_id"], {"quantity": remaining, "ready_status": source_ready})
         stages.record_split(batch["batch_id"], code, batch["quantity"], count, split.day)
         return WorkbenchCommandOutcome(

@@ -2,20 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple, cast
 
-from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 
 if TYPE_CHECKING:
     from .facts import BatchFacts
-
-
-def facts_fingerprint(revisions: Mapping[str, Any], material_day: str) -> str:
-    """批次事实的快照指纹：只由来源修订与物料日决定，与这次读了哪些表无关。读快照、列表查询、写入守卫，
-    以及导出预检签票与下载验票都由这里算。"""
-    return content_text(["batch-facts-v3", revisions, material_day])
 
 
 class BatchFactScope:
@@ -24,22 +17,17 @@ class BatchFactScope:
         reader: BatchFacts,
         *,
         command: bool = False,
-        fingerprint: Optional[str] = None,
         mode: str = "collection",
         target_ref: Optional[str] = None,
         target_refs: Optional[Tuple[str, ...]] = None,
         query_filter: Optional[Mapping[str, Any]] = None,
         extra_refs: Sequence[str] = (),
     ):
-        """``fingerprint`` is the one a detached read snapshot bound before reading its tables; other scopes
-        fingerprint the source revisions they read themselves."""
         if mode == "batch_closure" and target_refs is None:
             raise ValueError("Mode 'batch_closure' requires target_refs")
         self.reader = reader
         self.command = command
         self.facts: Optional[Dict[str, Any]] = None
-        self.snapshot_fingerprint = fingerprint
-        self.revisions: Optional[Dict[str, Any]] = None
         self.material_day = reader.material_day
         self.mode = mode
         self.target_ref = target_ref
@@ -50,11 +38,6 @@ class BatchFactScope:
         self.lookups: Dict[str, Dict[Any, Dict[str, Any]]] = {}
         self.resolved_identity: Optional[Tuple[str, str, WorkbenchEntityIdentity]] = None
         self.resolved_batch: Optional[Tuple[str, WorkbenchEntityIdentity, Dict[str, Any]]] = None
-
-    def include_extra_refs(self, refs: Iterable[str]) -> None:
-        merged = tuple(dict.fromkeys((*self.extra_refs, *refs)))
-        if merged != self.extra_refs:
-            self.extra_refs = merged
 
     def current_facts(self) -> Optional[Dict[str, Any]]:
         if (
@@ -70,7 +53,6 @@ class BatchFactScope:
     def clear(self) -> None:
         self.facts = None
         self.stamp = None
-        self.revisions = None
         self.resolved_identity = None
         self.resolved_batch = None
         self.lookups.clear()
@@ -95,26 +77,6 @@ class BatchFactScope:
         if facts is None:
             facts = self.reader.load_for_scope(self)
         return facts
-
-    def fingerprint(self) -> str:
-        if self.snapshot_fingerprint is not None:
-            return self.snapshot_fingerprint
-        facts = self.current_facts()
-        if facts is not None:
-            revisions = facts["revisions"]
-        elif (
-            self.revisions is not None
-            and self.stamp is not None
-            and self.reader.conn.in_transaction
-            and self.reader.conn.total_changes == self.stamp
-        ):
-            revisions = self.revisions
-        else:
-            revisions = self.reader.read_revisions()
-            if self.command and self.reader.conn.in_transaction:
-                self.revisions = revisions
-                self.stamp = self.reader.conn.total_changes
-        return facts_fingerprint(revisions, self.material_day)
 
     def _can_cache_unloaded(self) -> bool:
         if not self.command:

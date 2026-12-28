@@ -1,22 +1,24 @@
 """Bounded dashboard catalog and details; no GET mutates identities or facts."""
 
+import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import (
     DashboardQuery,
-    dashboard_item_identity,
     empty_handling,
     page,
     parse_dashboard_item_ref,
 )
 from core.models.workbench_dashboard_input import transition_rules
-from core.shared.strict_json import clone_json
+from core.services.workbench.execution.ledger import ExecutionLedgerService
+from core.shared.pagination import page_count
+from core.shared.strict_json import canonical_json, clone_json
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
 from .chassis import DashboardBoard, DashboardPlanChassis
@@ -28,7 +30,7 @@ from .compact_rows import (
     task_downtime_dicts,
 )
 from .downtime import build_downtime_observation, downtime
-from .execution import actual, project_actual_assessment
+from .execution import actual, evaluate_actual_operation, project_actual_assessment
 from .external import load_external_item
 from .external_handling import project_external_item
 from .facts import DashboardFacts
@@ -138,8 +140,8 @@ CommandItemCapture = Union[ExternalItemCapture, MaterialItemCapture, PlanItemCap
 
 
 class WorkbenchDashboardService:
-    def __init__(self, conn, *, context_factory=None):
-        self.conn, self.context_factory = conn, context_factory
+    def __init__(self, conn):
+        self.conn = conn
         self.repo = WorkbenchDashboardRepository(conn)
 
     @contextmanager
@@ -216,7 +218,7 @@ class WorkbenchDashboardService:
             )
             if projected is None:
                 raise self._not_found()
-            return self._decorate(projected, saved, identity, now)
+            return self._decorate(projected, saved, now)
         if isinstance(captured, MaterialItemCapture):
             found = captured.observations
         elif identity["category"] == "delivery":
@@ -234,7 +236,7 @@ class WorkbenchDashboardService:
             if saved is None:
                 raise self._not_found()
             item = self._not_currently_evaluated(saved)
-        return self._decorate(item, saved, identity, now)
+        return self._decorate(item, saved, now)
 
     def project_detail_item(self, captured: CommandItemCapture, query):
         """Project one detail item and verify it matches ``query``'s status and search filters."""
@@ -258,7 +260,7 @@ class WorkbenchDashboardService:
         item["navigation"] = navigation(item, current=False)
         return item
 
-    def _decorate(self, item, saved, identity, now):
+    def _decorate(self, item, saved, now):
         handling = saved["handling"] if saved else empty_handling()
         guard_source = item["source"]
         if item["category"] == "delivery" and item["risk"]["code"] == "unscheduled_overdue":
@@ -267,21 +269,26 @@ class WorkbenchDashboardService:
                 **guard_source,
                 "evaluation": {key: value for key, value in ev.items() if key not in ("delay_hours", "delay_days")},
             }
-        item["_guard"] = {
-            "source_state": item["source_state"],
-            "source_revision": item["_guard"]["source_revision"],
-            "identity": identity,
-            "revision": saved["revision"] if saved else 0,
-            "source": guard_source,
-            "risk": item["risk"],
-            "handling": handling,
-        }
+        handling_revision = saved["revision"] if saved else 0
+        source_digest = hashlib.sha256(
+            canonical_json(
+                {
+                    "source_revision": item["_guard"]["source_revision"],
+                    "source": guard_source,
+                    "risk": item["risk"],
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+        item["_baseline"] = (handling_revision, item["source_state"], item["risk"]["code"], source_digest)
         item.update(
             handling=_handling_view(saved, now),
+            handling_revision=handling_revision,
+            source_digest=source_digest,
             transition_rules=transition_rules(handling["status"]),
             _handling=handling,
         )
-        item["write_context"] = None
+        item["capabilities"] = {action: True for action in self.item_actions(item)}
+        item["blocked_reasons"] = []
         return item
 
     @staticmethod
@@ -289,10 +296,7 @@ class WorkbenchDashboardService:
         return ["reopen"] if item["handling"]["status"] == "closed" else ["transition"]
 
     def public_item(self, item):
-        public = {key: value for key, value in item.items() if not key.startswith("_") and key != "anchor_ref"}
-        if self.context_factory:
-            public["write_context"] = self.context_factory(item["item_ref"], self.item_actions(item), item["_guard"])
-        return public
+        return {key: value for key, value in item.items() if not key.startswith("_") and key != "anchor_ref"}
 
     def _materialize_board_entry(
         self,
@@ -300,17 +304,15 @@ class WorkbenchDashboardService:
         chassis: DashboardPlanChassis,
         entry: DashboardListEntry,
         origins_by_ref: Mapping[str, str],
+        unreported_actual_facts: Optional[Mapping[str, Any]],
     ) -> Dict[str, Any]:
-        identity = dashboard_item_identity(entry.category, entry.anchor_ref)
         if entry.source_state == "not_currently_evaluated" and entry.category != "external":
             assert entry.saved is not None
             saved_with_origin = {
                 **entry.saved,
                 "origin": read_stored_json(origins_by_ref[entry.item_ref], dict),
             }
-            return self._decorate(
-                self._not_currently_evaluated(saved_with_origin), saved_with_origin, identity, board.as_of
-            )
+            return self._decorate(self._not_currently_evaluated(saved_with_origin), saved_with_origin, board.as_of)
         if entry.category == "delivery":
             assert chassis.item_plan_ref is not None
             ev = entry.payload_key
@@ -340,6 +342,18 @@ class WorkbenchDashboardService:
         elif entry.category == "actual":
             task_idx, assessment = entry.payload_key
             task = chassis.planned_tasks[task_idx]
+            if assessment is None:
+                assert unreported_actual_facts is not None
+                assessment = evaluate_actual_operation(
+                    unreported_actual_facts,
+                    board.as_of,
+                    operation_ref=task.operation_ref,
+                    source=task.source,
+                    start_us=task.start_us,
+                    end_us=task.end_us,
+                    basis_unit_us=task.basis_unit_us,
+                    basis_quantity=task.basis_quantity,
+                )
             obs = project_actual_assessment(assessment, *task_actual_dicts(task, chassis.item_plan_ref))
         elif entry.category == "material":
             obs = project_material_batch_fact(entry.payload_key)
@@ -348,9 +362,9 @@ class WorkbenchDashboardService:
                 entry.item_ref, entry.payload_key, board.external_receipts[entry.payload_key], entry.saved
             )
             assert obs is not None
-            return self._decorate(obs, entry.saved, identity, board.as_of)
+            return self._decorate(obs, entry.saved, board.as_of)
         item = dict(obs, item_ref=entry.item_ref, navigation=navigation(obs), source_state="current")
-        return self._decorate(item, entry.saved, identity, board.as_of)
+        return self._decorate(item, entry.saved, board.as_of)
 
     def prepare_workspace(
         self,
@@ -359,7 +373,7 @@ class WorkbenchDashboardService:
         *,
         chassis: DashboardPlanChassis,
         check_item_ref: Optional[str] = None,
-    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    ) -> Dict[str, Any]:
         """Filter, sort, paginate lightweight board entries and materialize ONLY the current page (<= query.size)."""
         term = query.query.strip().casefold()
         selected = [
@@ -380,8 +394,9 @@ class WorkbenchDashboardService:
             return value is None, value, entry.item_ref
 
         selected.sort(key=sort_key, reverse=query.direction == "desc")
+        effective_number = min(query.number, page_count(len(selected), query.size))
         page_entries, pagination = page(
-            selected, query.number, query.size, [{"field": query.sort, "direction": query.direction}]
+            selected, effective_number, query.size, [{"field": query.sort, "direction": query.direction}]
         )
         missing_origin_refs = [
             entry.item_ref
@@ -389,7 +404,30 @@ class WorkbenchDashboardService:
             if entry.source_state == "not_currently_evaluated" and entry.category != "external"
         ]
         origins_by_ref = self.repo.stored_origins_by_refs(missing_origin_refs) if missing_origin_refs else {}
-        page_items = [self._materialize_board_entry(board, chassis, entry, origins_by_ref) for entry in page_entries]
+        missing_actual_op_refs = [
+            chassis.planned_tasks[entry.payload_key[0]].operation_ref
+            for entry in page_entries
+            if entry.category == "actual" and entry.source_state == "current" and entry.payload_key[1] is None
+        ]
+        unreported_actual_facts: Optional[Dict[str, Any]] = None
+        if missing_actual_op_refs:
+            ledger = ExecutionLedgerService(self.conn, current_plan_provider=None)
+            with ledger.read_snapshot() as scope:
+                unreported_ops = ledger.operation_rows(scope, missing_actual_op_refs)
+            unreported_actual_facts = {
+                "operations": unreported_ops,
+                "active_loaded": set(unreported_ops),
+                "active_reports": {},
+                "current_tasks": {},
+                "comparison_tasks": {},
+                "latest_pauses": {},
+                "finish_estimates": {},
+                "plan": None,
+            }
+        page_items = [
+            self._materialize_board_entry(board, chassis, entry, origins_by_ref, unreported_actual_facts)
+            for entry in page_entries
+        ]
         result: Dict[str, Any] = {
             "plan": clone_json(chassis.plan),
             "as_of": board.as_of_text,
@@ -404,4 +442,4 @@ class WorkbenchDashboardService:
                 "item_ref": check_item_ref,
                 "in_scope": any(entry.item_ref == check_item_ref for entry in selected),
             }
-        return result, page_items
+        return result

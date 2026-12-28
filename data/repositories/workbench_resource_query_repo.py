@@ -20,6 +20,16 @@ def _public_status(kind):
     return public_status_sql(kind, "source.status", reason)
 
 
+def _choice_item(kind: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "ref": row["ref"],
+        "business_code": row["business_code"],
+        "label": row["label"],
+        "status": None if kind == "op_type" else row["status"],
+        "fields": {"category": row["category"]} if kind == "op_type" else {},
+    }
+
+
 class WorkbenchResourceQueryRepository(BaseRepository):
     """``order`` 参数都来自表格列定义（``facts.table_columns.sql_order``）：只有能在 SQL 里排的列才会到这里。"""
 
@@ -59,7 +69,7 @@ class WorkbenchResourceQueryRepository(BaseRepository):
             )
         )
 
-    def _scope(self, query, keys: Optional[Sequence[str]] = None):
+    def _scope(self, query):
         table, key = _TABLES[query.kind]
         source = f" FROM {table} AS source"
         if query.kind == "operator":
@@ -77,16 +87,13 @@ class WorkbenchResourceQueryRepository(BaseRepository):
                 "(source.category=? OR source.category='both')" if query.kind == "op_type" else "source.category=?"
             )
             params.append(query.category)
-        if keys is not None:
-            conditions.append(f"source.{key} IN (SELECT value FROM json_each(?))")
-            params.append(json.dumps(keys))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         return key, source, where, params
 
-    def status_counts(self, query, keys: Optional[Sequence[str]] = None) -> Dict[str, int]:
-        """工具栏范围（列筛选时再限到命中的 ``keys``）按对外状态计数：每种状态都有键，total 是各状态之和；
-        设备另数实际绑定的设备组，人员另数技能登记条数。工种不走这里，它的能力计数在内存里算。"""
-        key, source, where, params = self._scope(query, keys)
+    def status_counts(self, query) -> Dict[str, int]:
+        """工具栏范围按对外状态计数：每种状态都有键，total 是各状态之和；
+        设备另数实际绑定的设备组，人员另数技能登记条数。工种与格子索引路径均在内存聚合。"""
+        key, source, where, params = self._scope(query)
         counts: Dict[str, int] = dict.fromkeys(PUBLIC_STATUS_VALUES[query.kind], 0)
         status_rows = self.fetchall(
             f"SELECT {_public_status(query.kind)} AS status_key, COUNT(*) AS cnt{source}{where} GROUP BY status_key",
@@ -166,38 +173,32 @@ class WorkbenchResourceQueryRepository(BaseRepository):
             params + [query.size, (query.number - 1) * query.size],
         )
 
-    def create_relations(self, kind):
-        """Only choice facts that can affect this kind's new record.
+    def choice_rows(self, query, order: SqlOrder) -> List[Dict[str, Any]]:
+        key, source, where, params = self._scope(query)
+        join = (
+            " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
+        )
+        extra = "source.category AS category" if query.kind == "op_type" else f"{_public_status(query.kind)} AS status"
+        order_sql = self._order(query, order, key)
+        rows = self.fetchall(
+            f"SELECT refs.ref, source.{key} AS business_code, source.name AS label, {extra}"
+            f"{source}{join}{where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            [query.kind] + params + [query.size, (query.number - 1) * query.size],
+        )
+        return [_choice_item(query.kind, row) for row in rows]
 
-        New business-code/name uniqueness is checked in the write transaction;
-        existing entities and unrelated collection counts are not prerequisites.
-        """
-        relations = {
-            "machine": ("op_type", "machine_group"),
-            "operator": ("op_type", "shift_profile"),
-            "supplier": ("op_type",),
-        }.get(kind, ())
-        if not relations:
-            return None
-        result = {}
-        for relation in relations:
-            table, key = _TABLES[relation]
-            condition = ""
-            if relation == "op_type":
-                category = "external" if kind == "supplier" else "internal"
-                condition = " WHERE source.category IN ('" + category + "','both')"
-            result[relation] = self.fetchall(
-                f"SELECT source.*,refs.ref FROM {table} source CROSS JOIN WorkbenchEntityRefs refs "
-                f"ON refs.kind=? AND refs.active=1 AND refs.entity_key=source.{key}"
-                + condition
-                + f" ORDER BY source.{key}",
-                (relation,),
-            )
+    def choice_rows_by_refs(self, kind: str, refs: Sequence[str]) -> List[Dict[str, Any]]:
+        table, key = _TABLES[kind]
+        source = f" FROM WorkbenchEntityRefs AS refs CROSS JOIN {table} AS source ON source.{key} = refs.entity_key"
         if kind == "operator":
-            result["shift_pattern"] = self.fetchall(
-                "SELECT * FROM WorkbenchShiftPatternDays ORDER BY profile_id,day_offset"
-            )
-        return result
+            source += f" LEFT JOIN WorkbenchOperatorProfiles AS profile ON profile.{key} = source.{key}"
+        extra = "source.category AS category" if kind == "op_type" else f"{_public_status(kind)} AS status"
+        rows = self.fetchall(
+            f"SELECT refs.ref, source.{key} AS business_code, source.name AS label, {extra}"
+            f"{source} WHERE refs.kind = ? AND refs.active = 1 AND refs.ref IN (SELECT value FROM json_each(?))",
+            (kind, json.dumps(list(refs))),
+        )
+        return [_choice_item(kind, row) for row in rows]
 
     def summary(self):
         return {

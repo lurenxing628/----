@@ -8,8 +8,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 from core.models.content import content_text
 from core.models.duration import HOUR_US
 from core.models.hours import HourTotals, public_hours, stored_exact_hours, sum_hours
-from core.models.target_quantity import target_quantity
-from core.models.workbench_calibration import MAX_SAMPLES, CalibrationLineage, issue
+from core.models.workbench_calibration import MAX_SAMPLES, CalibrationCandidate, CalibrationLineage, issue
 from core.models.workbench_execution_input import processing_hours_apply
 from core.services.execution import projection as execution_projection
 from core.services.scheduler.template_lineage_query import lineage_problems
@@ -58,16 +57,9 @@ def quantize_us(hours: Fraction) -> int:
     return _round_thousandths(hours) * QUANTUM_US
 
 
-def _lineage_reasons(lineage, template, *, has_reports: bool, operation_source: str):
+def _lineage_reasons(lineage: CalibrationLineage, template, *, has_reports: bool, operation_source: str):
     reasons = []
-    if lineage is None:
-        reasons.append(
-            issue(
-                "template_lineage_missing",
-                "这条报工记录没有记下它是按哪道模板工序、哪个版本建的；同零件或同工序号不算对得上。",
-            )
-        )
-    elif lineage.template_revision != template.revision:
+    if lineage.template_revision != template.revision:
         reasons.append(issue("template_revision_mismatch", "来源模板的版本和当前版本不同，不能混用。"))
     elif template.source != "internal":
         return [issue("processing_basis_unconfirmed", "来源模板不是已确认的自制加工工序。")]
@@ -135,7 +127,7 @@ def _collect_eligibility_reasons(
     execution_state: str,
     confirmed_finish_dt: Optional[datetime],
     operation_source: str,
-    lineage: Optional[CalibrationLineage],
+    lineage: CalibrationLineage,
     problems: list,
     template,
     as_of: datetime,
@@ -172,7 +164,7 @@ def sample_revision_state(
     data_gaps: list,
     quantity: int,
     finish: Optional[str],
-    lineage: Optional[CalibrationLineage],
+    lineage: CalibrationLineage,
     operation_source: str,
 ) -> Dict[str, Any]:
     return {
@@ -181,7 +173,7 @@ def sample_revision_state(
         "data_gaps": data_gaps,
         "quantity": quantity,
         "finish": finish,
-        "lineage": vars(lineage) if lineage is not None else None,
+        "lineage": vars(lineage),
         "operation_source": operation_source,
     }
 
@@ -190,36 +182,16 @@ def template_snapshot_text(operation_ref: str, revision: int) -> str:
     return content_text({"source_ref": operation_ref, "revision": revision})
 
 
-def active_sample_reports(sample):
-    """Materialize a sample's active reports without wide correction histories for first-screen detail pages."""
-    reports = sample["reports"]
-    if reports:
-        hours_applicable = sample["processing_hours_applicable"]
-        sample["reports"] = [
-            {
-                **report.to_dict(),
-                "processing_hours_applicable": hours_applicable,
-            }
-            for report in reports
-        ]
-    return sample
-
-
-def ensure_sample_reports(sample, *, report_histories):
-    """Materialize a freshly projected sample's reports with already-validated correction histories."""
-    reports = sample["reports"]
-    if reports:
-        histories = report_histories[sample["sample_ref"]]
-        hours_applicable = sample["processing_hours_applicable"]
-        sample["reports"] = [
-            {
-                **report.to_dict(),
-                "processing_hours_applicable": hours_applicable,
-                "correction_history": execution_projection.validated_correction_history(histories[report.report_ref]),
-            }
-            for report in reports
-        ]
-    return sample
+def sample_reports(projection, histories, *, hours_applicable: bool) -> List[Dict[str, Any]]:
+    """Project one sample's effective reports with already-validated correction histories."""
+    return [
+        {
+            **report.to_dict(),
+            "processing_hours_applicable": hours_applicable,
+            "correction_history": execution_projection.validated_correction_history(histories[report.report_ref]),
+        }
+        for report in projection.reports
+    ]
 
 
 def _state_data_quality(row, *, target: int, records_complete: bool) -> str:
@@ -240,13 +212,10 @@ def lineage_from_row(row) -> CalibrationLineage:
     )
 
 
-def project_instance_lineage(row) -> Tuple[Optional[CalibrationLineage], list]:
-    if row["lineage_ref"] is None:
-        return None, []
+def project_instance_lineage(row) -> Tuple[CalibrationLineage, list]:
     lineage = lineage_from_row(row)
     problems = lineage_problems(
         source_eligible=lineage.source_eligible,
-        operation_active=True,
         instance_modified=lineage.instance_modified,
     )
     return lineage, problems
@@ -254,14 +223,14 @@ def project_instance_lineage(row) -> Tuple[Optional[CalibrationLineage], list]:
 
 def review_state_sample(
     row, *, by_ref, as_of: datetime, has_effective_pause: bool
-) -> Tuple[SampleOutcome, Optional[CalibrationLineage], Optional[datetime]]:
+) -> Tuple[SampleOutcome, CalibrationLineage, Optional[datetime]]:
     """Evaluate one candidate instance from OperationExecutionStates without building a public sample dict."""
     ref = row["operation_ref"]
     source = row["source"]
     active_count = row["active_report_count"]
     known_qty = row["known_completed_quantity"]
     unknown_qty = row["unknown_quantity_count"]
-    target: int = target_quantity(row["piece_id"], row["batch_quantity"])[1]
+    target: int = row["batch_quantity"]
     records_complete = bool(row["external_complete_flag"] if source == "external" else row["internal_complete_flag"])
     execution_state = execution_projection.classify_execution_state(
         has_reports=active_count > 0,
@@ -281,7 +250,7 @@ def review_state_sample(
         row["unknown_hour_count"],
     ).total
     lineage, problems = project_instance_lineage(row)
-    template = by_ref[lineage.template_operation_ref] if lineage is not None else None
+    template = by_ref[lineage.template_operation_ref]
     processing_reasons, exact_ratio, _ = _processing_reasons(
         has_reports=active_count > 0,
         total_hours=total_hours,
@@ -311,7 +280,9 @@ def review_state_sample(
     return outcome, lineage, confirmed_finish_dt
 
 
-def review_sample(candidate, *, template, as_of: datetime, problems, has_effective_pause: bool) -> Dict[str, Any]:
+def review_sample(
+    candidate: CalibrationCandidate, *, template, as_of: datetime, problems, has_effective_pause: bool
+) -> Dict[str, Any]:
     projection = candidate.execution
     lineage = candidate.lineage
     has_reports = bool(projection.reports)
@@ -355,14 +326,13 @@ def review_sample(candidate, *, template, as_of: datetime, problems, has_effecti
         "sample_ref": projection.operation_ref,
         "batch_code": candidate.batch_code,
         "operation_code": candidate.operation_code,
-        "template_operation_ref": lineage.template_operation_ref if lineage else None,
-        "template_revision": lineage.template_revision if lineage else None,
-        "lineage_evidence_ref": lineage.evidence_ref if lineage else None,
+        "template_operation_ref": lineage.template_operation_ref,
+        "template_revision": lineage.template_revision,
+        "lineage_evidence_ref": lineage.evidence_ref,
         "sample_revision": content_text(state),
         "report_refs": [row.report_ref for row in projection.reports],
         "report_revision_refs": revision_refs,
         "confirmed_finish": projection.confirmed_finish,
-        "reports": projection.reports,
         "data_gaps": projection.data_gaps,
         "completed_quantity": projection.known_completed_quantity,
         "unknown_record_count": projection.unknown_record_count,

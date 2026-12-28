@@ -8,8 +8,9 @@ replay that original intent before resolving an expired preview.
 
 Document shape: {operation, request, rows, summary, notices}. Rows contain
 {row, business_code, action, input, expected, result, changes, errors,
-requires_confirmation}; expected holds identity, every original material column,
-and full BatchMaterials rows, or None for a new material.
+requires_confirmation}; expected holds identity and the active material row
+(including requirement_count), or identity/material None with identity_history
+for a new material, or None when unresolved.
 """
 
 from __future__ import annotations

@@ -7,13 +7,14 @@ from flask import Response
 from core.services.workbench.system.exports import diagnostic_zip, logs_csv
 
 from .system_context import system_endpoint
-from .system_reads import admit_collection_request, collection
+from .system_reads import admit_collection_request
 
 
 @system_endpoint
 def system_log_export(format_name):
     admitted = admit_collection_request("logs", require_snapshot=True)
-    rows, sources, _query, snapshot = collection(admitted=admitted)
+    assert admitted.log_window is not None
+    rows, sources, snapshot = admitted.log_window
     if format_name == "csv":
         data, mime, name, ascii_name = (
             logs_csv(rows),

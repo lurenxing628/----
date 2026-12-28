@@ -27,39 +27,48 @@ class ProcessRouteFileOperations:
 
     def preview_rows(self, file_rows: List[RouteFileRow], scope: ProcessFactScope, target_ref):
         """The rows, the public extra, the referenced shared-dictionary subset (``None`` when no route is saved) and
-        what ``apply_rows`` writes: each row with the plan of the new route it saves, ``None`` for a row saving none.
-        A file that saves no new route depends on its parts' closure only."""
+        what ``apply_rows`` writes: each row with the plan of the new route it saves (``None`` for a row saving none)
+        and the plan used to build its display summary. A file that saves no new route depends on its parts' closure
+        only."""
         preview = RouteFilePreview(scope, target_ref)
         planned = [preview.row(file_row) for file_row in file_rows]
-        plans = [plan for _row, plan in planned if plan is not None]
+        plans = [plan for _row, plan, _shown_plan in planned if plan is not None]
         extra = {"affected_groups": preview.affected_groups(plans)}
-        return [row for row, _plan in planned], extra, preview.shared_references(plans), planned
+        return [row for row, _plan, _shown_plan in planned], extra, preview.shared_references(plans), planned
 
     def apply_rows(self, planned, *, now: datetime):
         """Write each ``planned`` row with its plan (``RouteFilePreview.row``), then settle workflow stamps once
-        for all affected parts using ``now``."""
+        for all parts whose route changed using ``now``."""
+        part_repo = PartRepository(self.conn)
+        created_refs = part_repo.create_many(
+            [
+                new_part(row["input"], route_parsed="no" if plan is None else "yes")
+                for row, plan, _shown_plan in planned
+                if row["action"] == "create"
+            ]
+        )
         results, affected_refs, touched_parts = [], set(), set()
-        for row, plan in planned:
-            result = self._apply_row(row, plan)
+        for row, plan, _shown_plan in planned:
+            result = self._apply_row(part_repo, row, plan, created_refs)
             results.append(result)
             affected_refs.add(result["entity_ref"])
-            if row["action"] == "create" or plan is not None:
+            if plan is not None:
                 touched_parts.add(row["business_code"])
-        settle_part_workflows(self.conn, touched_parts, now=now)
+        if touched_parts:
+            settle_part_workflows(self.conn, touched_parts, now=now)
         return results, sorted(affected_refs)
 
-    def _apply_row(self, row, plan: Optional[RoutePlan]):
+    def _apply_row(self, part_repo: PartRepository, row, plan: Optional[RoutePlan], created_refs):
         fields = {}
         if row["action"] == "create":
-            part = new_part(row["input"], route_parsed="no" if plan is None else "yes")
-            ref = PartRepository(self.conn).create(part)
+            ref = created_refs[row["business_code"]]
         else:
             ref = row["entity_ref"]
             fields = self._text_fields(row)
         if plan is not None:
             apply_route_plan(self.conn, row["business_code"], plan, part_fields=fields)
         elif fields:
-            PartRepository(self.conn).update(row["business_code"], fields)
+            part_repo.update(row["business_code"], fields)
         return {
             "row": row["row"],
             "result": "unchanged" if row["result"] == "unchanged" else "committed",

@@ -26,7 +26,6 @@ from .workbench_execution_ledger_schema import (
 )
 from .workbench_execution_progress_schema import execution_progress_objects
 from .workbench_execution_void_schema import execution_void_objects
-from .workbench_history_schema import workbench_history_objects
 from .workbench_metadata_schema import canonical_sql, metadata_objects
 from .workbench_outsourcing_schema import workbench_outsourcing_objects
 from .workbench_plan_identity_schema import plan_identity_objects
@@ -80,10 +79,12 @@ def _ddl_module(
     return SchemaModule(objects_fn, check)
 
 
-# 顺序即建库顺序：SchemaVersion 与核心被引用表先建，性能索引建在全部表之后。
+# 顺序即建库顺序：SchemaVersion 与核心被引用表（含聚合根子表）先建，性能索引建在全部表之后。
 _MODULES: Tuple[SchemaModule, ...] = (
     _ddl_module(schema_version_objects, "missing_schema_version: ", "bad_schema_version: "),
     _ddl_module(core_objects, "missing_core_schema: ", "bad_core_schema: "),
+    _ddl_module(batch_external_context_objects, "missing_batch_external_context:", "invalid_batch_external_context:"),
+    _ddl_module(material_stages_objects, "missing_material_stages:", "invalid_material_stages:"),
     _ddl_module(metadata_objects, "missing_workbench_metadata: ", "bad_workbench_metadata: "),
     _ddl_module(resource_objects, "missing_workbench_resource: ", "bad_workbench_resource: "),
     _ddl_module(process_objects, "missing_workbench_process: ", "bad_workbench_process: "),
@@ -100,14 +101,11 @@ _MODULES: Tuple[SchemaModule, ...] = (
     _ddl_module(plan_impacts_objects, "missing_plan_impacts:", "invalid_plan_impacts:"),
     _ddl_module(template_lineage_objects, "missing_template_lineage:", "invalid_template_lineage:"),
     _ddl_module(workbench_trial_objects, "missing_trial_schema:", "invalid_trial_schema:"),
-    _ddl_module(workbench_history_objects, "missing_history_schema:", "invalid_history_schema:"),
     _ddl_module(calibration_adoption_objects, "missing_calibration_adoption:", "invalid_calibration_adoption:"),
     _ddl_module(workbench_outsourcing_objects, "missing_outsourcing_schema:", "invalid_outsourcing_schema:"),
     _ddl_module(workbench_dashboard_objects, "missing_dashboard_schema:", "invalid_dashboard_schema:"),
-    _ddl_module(batch_external_context_objects, "missing_batch_external_context:", "invalid_batch_external_context:"),
     _ddl_module(calendar_periods_objects, "missing_calendar_periods:", "invalid_calendar_periods:"),
     _ddl_module(machine_capabilities_objects, "missing_machine_capabilities:", "invalid_machine_capabilities:"),
-    _ddl_module(material_stages_objects, "missing_material_stages:", "invalid_material_stages:"),
     SchemaModule(source_revisions_objects, source_revisions_contract_issues, source_revisions_initialization_sql),
     _ddl_module(single_pass_index_objects, "bad_index: ", "bad_index: "),
 )

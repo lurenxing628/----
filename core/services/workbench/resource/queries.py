@@ -20,6 +20,7 @@ from .scope import ResourceFactScope
 from .states import ResourceChangePreparation
 from .suppliers import WorkbenchSupplierService
 from .table_facts import capture_change_facts
+from .table_states import resource_table_states
 
 
 class WorkbenchResourceQueryService:
@@ -36,20 +37,13 @@ class WorkbenchResourceQueryService:
             self.domain = WorkbenchResourceService(conn, kind, logger=logger)
 
     @contextmanager
-    def read_snapshot(self, *, capture_fingerprint: bool = True) -> Iterator[ResourceFactScope]:
+    def read_snapshot(self) -> Iterator[ResourceFactScope]:
         tx = nullcontext() if self.conn.in_transaction else TransactionManager(self.conn).transaction()
         with tx:
-            scope = ResourceFactScope(
+            yield ResourceFactScope(
                 reader=self,
                 metrics=WorkbenchResourceMetricsService(self.conn, self.logger),
-                capture_fingerprint=bool(capture_fingerprint),
             )
-            if scope.capture_fingerprint:
-                scope.state_fingerprint()
-            yield scope
-
-    def create_relations_snapshot(self):
-        return self.repo.create_relations(self.kind)
 
     def preparation(
         self,
@@ -129,4 +123,9 @@ class WorkbenchResourceQueryService:
             known_identities=[identity],
             known_records={self.kind: [record]},
         )
-        return identity, preparation.state(self.kind, identity.entity_key)
+        if self.kind == "op_type":
+            return identity, preparation.state(self.kind, identity.entity_key)
+        return (
+            identity,
+            resource_table_states(preparation.facts, self.kind, [identity.entity_key])[identity.entity_key],
+        )

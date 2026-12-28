@@ -8,20 +8,20 @@ from .base_repo import BaseRepository
 
 
 class WorkbenchMaterialFileRepository(BaseRepository):
-    def _capture_requirements(self, materials):
-        requirements = {}
+    def _capture_requirement_counts(self, materials):
+        counts = {}
         if materials:
             for row in self.fetchall(
-                "SELECT * FROM BatchMaterials WHERE material_id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                "SELECT material_id, COUNT(*) AS cnt FROM BatchMaterials "
+                "WHERE material_id IN (SELECT value FROM json_each(?)) GROUP BY material_id",
                 (json.dumps(list(materials)),),
             ):
-                requirements.setdefault(row["material_id"], []).append(row)
+                counts[row["material_id"]] = row["cnt"]
         for code, row in materials.items():
-            row["requirement_count"] = len(requirements.get(code, ()))
-        return requirements
+            row["requirement_count"] = counts.get(code, 0)
 
     def capture_by_codes(self, codes):
-        """Capture current active material rows, requirements, and identity history for missing import codes."""
+        """Capture current active material rows (with requirement_count) and identity history for missing codes."""
         requested_codes = list(codes)
         materials = {}
         histories = {}
@@ -43,15 +43,14 @@ class WorkbenchMaterialFileRepository(BaseRepository):
                     histories.setdefault(row["entity_key"], []).append(
                         {key: row[key] for key in ("ref", "revision", "active")}
                     )
-        requirements = self._capture_requirements(materials)
+        self._capture_requirement_counts(materials)
         return {
             "materials": materials,
             "identity_history": histories,
-            "requirements": requirements,
         }
 
     def capture_by_refs(self, refs):
-        """Capture active material rows and requirements for bulk delete."""
+        """Capture active material rows (with requirement_count) for bulk delete."""
         materials = {}
         if refs:
             for row in self.fetchall(
@@ -63,8 +62,5 @@ class WorkbenchMaterialFileRepository(BaseRepository):
                 (json.dumps(list(refs)),),
             ):
                 materials[row["material_id"]] = row
-        requirements = self._capture_requirements(materials)
-        return {
-            "materials": materials,
-            "requirements": requirements,
-        }
+        self._capture_requirement_counts(materials)
+        return materials

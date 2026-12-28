@@ -76,9 +76,6 @@ class OperationOpenPause:
     paused_at: str
     reason: str
 
-    def to_dict(self) -> Dict[str, Any]:
-        return _snapshot_value(self)
-
 
 @dataclass(frozen=True)
 class ExecutionProjection:

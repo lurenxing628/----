@@ -8,13 +8,10 @@ from dataclasses import dataclass
 from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, cast
 
 from core.infrastructure.connection_guards import query_only
-from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.material.stage_availability import MaterialReadiness, fold_batch_arrivals
-from core.services.workbench import messages
 from core.services.workbench.execution.ledger import ExecutionLedgerService
-from core.services.workbench.facts.source_revisions import DASHBOARD_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.plan.delivery import (
     OfficialDeliveryCache,
     PlanDelivery,
@@ -214,18 +211,6 @@ class DashboardFacts:
         self.analysis_machines: Dict[str, Tuple[str, str]] = {}
         self._plan_version: Optional[int] = None
         self.pending_batch_count: int = 0
-
-    @staticmethod
-    def precheck_binding(conn, scope, binding, *, source_keys=DASHBOARD_SOURCE_KEYS) -> Dict[str, int]:
-        """This snapshot's source revisions; a token issued under another scope or other revisions is stale before
-        anything loads.
-
-        Every dashboard-scope token binds the revisions its read was admitted under (``ReadBinding.revisions``), and
-        equal revisions mean equal source facts: a binding that passes here is rebound without comparing again."""
-        revisions = read_source_revisions(conn, source_keys)
-        if binding is not None and (binding.scope != content_text(scope) or binding.revisions != revisions):
-            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-        return revisions
 
     def load(self):
         """Read sources under the caller's snapshot; downstream projections work on them without SQLite."""

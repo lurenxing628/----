@@ -1,8 +1,8 @@
 """Retained decoded report rows and read-only preflight; one atomic ledger command.
 
 The import preflight takes no page read ticket: its targets do not depend on the page's filters or version. It binds
-the current official plan's state (``FieldWorkspaceService.prepare_read`` of the unfiltered scope) into the retained
-preflight, and confirming checks that state again after replaying by the original request key. Both read the file's
+the current official plan_ref (which may be None) and ``EXECUTION_SOURCE_KEYS`` revisions into the retained preflight,
+and confirming checks that state again after replaying by the original request key. Both read the file's
 targets and every fact checking its rows needs inside one short read snapshot and check the rows after it closes,
 still inside the read slot; what the check itself turns out to need reads at that snapshot's write stamp. When the
 database moved past it, confirming reads and checks again under ``execute_prefetched`` and the preflight under
@@ -12,6 +12,7 @@ snapshot (``read_file_batch``)."""
 
 from datetime import datetime
 from io import BytesIO
+from types import MappingProxyType
 from typing import Dict
 
 from flask import current_app, g, send_file
@@ -19,7 +20,6 @@ from flask import current_app, g, send_file
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_field_report_file import BYTE_LIMIT, ROW_LIMIT
 from core.models.workbench_field_report_source import PreparedFieldReportSource
-from core.services.workbench import messages
 from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.execution.field_file_cohort import FieldFileCohortService
 from core.services.workbench.execution.field_report_files import ISSUE_LOCATORS, FieldReportFileService, report_issues
@@ -28,34 +28,49 @@ from core.services.workbench.execution.field_workspace import FieldWorkspaceServ
 from core.services.workbench.execution.field_workspace_scope import normalize_scope
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.services.workbench.facts.file_issues_csv import import_issues_csv
-from core.shared.key_sets import keys_conform
+from core.services.workbench.facts.source_revisions import (
+    EXECUTION_SOURCE_KEYS,
+    read_source_revisions,
+)
 from core.shared.strict_parse import parse_bounded_positive_int
 from web.api_responses import json_response, query_success
+from web.public_token_registry import preview_digest
 from web.routes.workbench.api_responses import api_endpoint
 from web.routes.workbench.read_budget import PLAN_READ_SLOTS
-from web.routes.workbench.read_context import current_snapshot_time, fact_value, rebind_read_snapshot, unbound_snapshot
-from web.routes.workbench.request_json import read_upload_file, read_upload_form, single_value_arguments
-from web.routes.workbench.resource_action_context import (
-    admit_retained_context,
-    file_response,
-    read_endpoint,
-    resolve_context,
-    retain_context,
+from web.routes.workbench.request_json import (
+    BodyTexts,
+    preview_confirm_body,
+    read_upload_file,
+    read_upload_form,
+    single_value_arguments,
 )
-from web.routes.workbench.write_context import preview_write_context
+from web.routes.workbench.request_params import current_snapshot_time
+from web.routes.workbench.resource_action_context import file_response, read_endpoint
+from web.routes.workbench.write_context import admit_preview, retain_preview
 from web.runtime_host import wall_clock
 
-from .execution_request import field_command, field_read
+from .execution_request import field_read
 
 # 报工文件弹窗：没有预检结果时按钮叫「开始预检」，出了预检结果后改为「重新预检」；换文件要点「选择文件」。
 PREVIEW_NAMESPACE = "workbench-field-file-preview-v1"
-# 导入不看页面筛选与所看版本：按当前正式计划的不带筛选的范围绑定预检状态。
-IMPORT_SCOPE = normalize_scope({})
+_CONFIRM_UNREADABLE = "提交的内容格式不正确，请刷新页面后重新填写。"
+_CONFIRM_BODY = BodyTexts(
+    transport=_CONFIRM_UNREADABLE,
+    malformed=_CONFIRM_UNREADABLE,
+    incomplete="提交的内容不完整或有多余项，请刷新页面后重新填写。",
+)
+_PREVIEW_STALE = "预检结果已过期，请点「重新预检」。"
 
 
-def _import_state(reader, ws_scope):
-    """导入预检绑定的状态：当前正式计划不带筛选的范围与它的来源修订（``prepare_read``）。"""
-    return fact_value(reader.prepare_read(ws_scope, IMPORT_SCOPE).state)
+def _import_state(reader, ws_scope) -> str:
+    """导入预检绑定的状态摘要：无筛选当前正式计划编号（可空）与现场来源修订。"""
+    current_plan = reader.ledger.current_plan(ws_scope.ledger_scope)
+    return preview_digest(
+        {
+            "plan_ref": current_plan["plan_ref"] if current_plan is not None else None,
+            "revisions": read_source_revisions(reader.conn, EXECUTION_SOURCE_KEYS),
+        }
+    )
 
 
 def _classify_and_targets(files, cohorts, ws_scope, source):
@@ -93,44 +108,47 @@ def field_file_preview():
         "can_confirm": preview["can_confirm"],
         "issues": report_issues(classified.rows),
     }
-    ref, expiry = retain_context(PREVIEW_NAMESPACE, document, source, key=source.source_ref)
-    context = preview_write_context(ref, expiry, ["import_confirm"])
-    if not preview["can_confirm"]:
+    ref = retain_preview(
+        PREVIEW_NAMESPACE,
+        target_identity=source.source_ref,
+        normalized_input=(MappingProxyType(document), source),
+        preview_output_digest=read_facts,
+    )
+    if preview["can_confirm"]:
+        capabilities = {"import_confirm": True}
+        blocked_reasons = []
+    else:
         reason = (
             "文件存在未通过检查的行，请修正后重新选择并预检。"
             if preview["summary"]["rejected"] > 0
             else "文件里没有可导入的实际记录，请填写后重新选择并预检。"
         )
-        context.update(
-            capabilities={"import_confirm": False}, blocked_reasons=[{"code": "constraint_conflict", "message": reason}]
-        )
-    preview.update(preview_ref=ref, expires_at=expiry, write_context=context)
-    return query_success(preview, unbound_snapshot(as_of))
+        capabilities = {"import_confirm": False}
+        blocked_reasons = [{"code": "constraint_conflict", "message": reason}]
+    preview.update(preview_ref=ref, capabilities=capabilities, blocked_reasons=blocked_reasons)
+    return query_success(preview, as_of)
 
 
 @api_endpoint
 def field_file_confirm():
-    body = field_command()
-    if not keys_conform(body["input"], ("preview_ref",)):
-        raise WorkbenchCommandRejected("invalid_input", "只能确认刚才预检过的那份文件，请点「重新预检」。", 400)
+    body = preview_confirm_body(
+        _CONFIRM_BODY,
+        stale_ref=_PREVIEW_STALE,
+        mismatch="只能确认刚才预检过的那份文件，请点「重新预检」。",
+    )
     ref = body["input"]["preview_ref"]
-    # Replay must remain possible after the retained source and edit tokens expire.
+    record = admit_preview(PREVIEW_NAMESPACE, ref, stale_message=_PREVIEW_STALE)
+    document, _source = record.normalized_input
+    if not document["can_confirm"]:
+        raise WorkbenchCommandRejected("stale_write", _PREVIEW_STALE)
     service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app))
     files = FieldReportFileService(g.db, production=service)
     reader = FieldWorkspaceService(g.db, ledger=service.ledger)
     cohorts = FieldFileCohortService(service.ledger)
 
-    def admit_preview():
-        # Step 0: resolve preview document/source once, verify write_token and confirmability before prefetch/lock.
-        ticket = admit_retained_context(PREVIEW_NAMESPACE, ref, body["write_token"])
-        document, _source = ticket.value
-        if not document["can_confirm"]:
-            raise WorkbenchCommandRejected("stale_write", "预检结果已过期，请点「重新预检」。")
-        return ticket
-
     def read_items(ws_scope, retained):
-        document, source = retained
-        if _import_state(reader, ws_scope) != document["read_state"]:
+        retained_document, source = retained
+        if _import_state(reader, ws_scope) != retained_document["read_state"]:
             raise WorkbenchCommandRejected("stale_write", "预检之后报工记录有变化，请点「重新预检」。")
         classified, targets = _classify_and_targets(files, cohorts, ws_scope, source)
         return files.read_confirm(ws_scope.ledger_scope, classified, targets)
@@ -140,7 +158,8 @@ def field_file_confirm():
         service.execute_import(
             ref,
             request_key=body["request_key"],
-            admit_preview=admit_preview,
+            retained=record.normalized_input,
+            confirm_live=lambda: admit_preview(PREVIEW_NAMESPACE, ref, stale_message=_PREVIEW_STALE),
             read_items=read_items,
             prepare_items=files.check_confirm,
             admission=PLAN_READ_SLOTS.slot,
@@ -151,18 +170,19 @@ def field_file_confirm():
 
 @read_endpoint
 def field_file_errors():
-    arguments = single_value_arguments(
-        {"preview_ref"}, required={"preview_ref"}, message="预检结果已过期，请点「重新预检」。"
-    )
-    document, _ = resolve_context(PREVIEW_NAMESPACE, arguments["preview_ref"], "snapshot_stale")
+    arguments = single_value_arguments({"preview_ref"}, required={"preview_ref"}, message=_PREVIEW_STALE)
+    try:
+        record = admit_preview(PREVIEW_NAMESPACE, arguments["preview_ref"], stale_message=_PREVIEW_STALE)
+    except WorkbenchCommandRejected as exc:
+        raise WorkbenchCommandRejected("snapshot_stale", _PREVIEW_STALE) from exc
+    document, _ = record.normalized_input
     return file_response(import_issues_csv("报工", document["issues"], locators=ISSUE_LOCATORS))
 
 
 def download(template):
     args = field_read()
-    token = args.get("snapshot_ref")
-    if not token:
-        raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
+    as_of = current_snapshot_time()
+    as_of_text = as_of.isoformat(timespec="seconds")
     scope_args = dict(args)
     new_rows_per_operation = 1
     if template:
@@ -178,7 +198,6 @@ def download(template):
     with PLAN_READ_SLOTS.slot():
         with reader.read_snapshot() as ws_scope:
             read_state = reader.prepare_read(ws_scope, normalize_scope(scope_args))
-            snapshot = rebind_read_snapshot({"kind": "field", **read_state.scope.filters}, read_state.state, token)
             cohort = reader.export_cohort(
                 ws_scope,
                 read_state,
@@ -197,7 +216,7 @@ def download(template):
         max_age=0,
     )
     response.headers["X-Workbench-Row-Count"] = str(count)
-    response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+    response.headers["X-Workbench-As-Of"] = as_of_text
     return response
 
 

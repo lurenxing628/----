@@ -5,6 +5,8 @@ receipt, row caps) lives here; the repository only reads.
 """
 
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple, cast
 
 from core.infrastructure.transaction import TransactionManager
@@ -14,12 +16,6 @@ from core.models.workbench_outsourcing import (
     pagination,
     reference,
     reject,
-)
-from core.services.workbench.facts.source_revisions import (
-    OUTSOURCING_DETAIL_SOURCE_KEYS,
-    OUTSOURCING_SOURCE_KEYS,
-    OUTSOURCING_TARGET_SOURCE_KEYS,
-    read_source_revisions,
 )
 from data.repositories.workbench_outsourcing_repo import WorkbenchOutsourcingRepository
 
@@ -32,6 +28,57 @@ from .source import (
 )
 
 
+@dataclass(frozen=True)
+class VerifiedReceipt:
+    """Time-independent verified receipt facts shared by outsourcing catalog/detail and dashboard L1/L2."""
+
+    header: Dict[str, Any]
+    latest: Dict[str, Any]
+    registered: Optional[RegisteredTarget]
+    issues: Tuple[Dict[str, Any], ...]
+
+    @property
+    def target_quantity(self) -> Optional[int]:
+        return None if self.registered is None else self.registered.target_quantity
+
+    @property
+    def source_state(self) -> str:
+        return "current" if self.registered is not None else "source_unavailable"
+
+    def project(self, now: datetime) -> Dict[str, Any]:
+        result = receipt(
+            self.header,
+            self.latest,
+            now,
+            target_quantity=self.target_quantity,
+            source_state=self.source_state,
+            issues=list(self.issues),
+        )
+        result["can_preview"] = self.registered is not None
+        return result
+
+
+def verify_receipt(sources, header: Dict[str, Any], latest: Dict[str, Any]) -> VerifiedReceipt:
+    """Verify a receipt's registered target once in the caller's snapshot without baking ``now``."""
+    try:
+        registered = sources.registered_target(header["target"])
+    except WorkbenchCommandRejected as exc:
+        if exc.code not in ("entity_not_found", "constraint_conflict"):
+            raise
+        return VerifiedReceipt(
+            header=header,
+            latest=latest,
+            registered=None,
+            issues=({"code": exc.code, "message": str(exc)},),
+        )
+    return VerifiedReceipt(
+        header=header,
+        latest=latest,
+        registered=registered,
+        issues=(),
+    )
+
+
 class WorkbenchOutsourcingService:
     def __init__(self, conn):
         self.conn = conn
@@ -42,15 +89,10 @@ class WorkbenchOutsourcingService:
 
     def admitted_receipt(self, ref) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         raw = self.repo.receipt_facts([ref])[ref]
-        header = self.header_from_row(raw["header"])
-        return header, cast(Dict[str, Any], raw["latest"])
-
-    @staticmethod
-    def header_from_row(header: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Admit a receipt header without reading its members again."""
+        header = raw["header"]
         if header is None:
             reject("找不到这条外协登记，请刷新后重新选择。", "entity_not_found", 404)
-        return header
+        return header, cast(Dict[str, Any], raw["latest"])
 
     # ---- snapshots and projections ----
 
@@ -59,60 +101,26 @@ class WorkbenchOutsourcingService:
         with TransactionManager(self.conn).transaction():
             yield
 
-    def _bind_revisions(self, bind_snapshot, keys=OUTSOURCING_SOURCE_KEYS) -> None:
-        """Bind the read to the outsourcing source revisions, once, before anything else loads: a continuation's
-        changed sources reject it here, ahead of a missing receipt or batch. Every public read enters here before
-        its first query, so this is where the caller-owned snapshot is required. A receipt's detail and history
-        also read their members' reported quantities, so they bind ``OUTSOURCING_DETAIL_SOURCE_KEYS``."""
+    def _require_snapshot(self) -> None:
         if not self.conn.in_transaction:
             raise RuntimeError("Outsourcing reads require a caller-owned snapshot")
-        bind_snapshot({"revisions": read_source_revisions(self.conn, keys)})
 
-    @staticmethod
-    def _receipt_item(header, latest, now, *, target_quantity, state: str, issues: list) -> Dict[str, Any]:
-        result = receipt(header, latest, now, target_quantity=target_quantity, source_state=state, issues=issues)
-        result["can_preview"] = state == "current"
-        return result
-
-    def receipt_from_facts(self, header, latest, now, *, sources) -> Tuple[Dict[str, Any], Optional[RegisteredTarget]]:
-        """Project a receipt DTO after validating its registered target in the caller's snapshot, with the validated
-        target for a caller that signs it; a receipt whose source is unavailable has none."""
-        try:
-            registered = sources.registered_target(header["target"])
-        except WorkbenchCommandRejected as exc:
-            if exc.code not in ("entity_not_found", "constraint_conflict"):
-                raise
-            issues = [{"code": exc.code, "message": str(exc)}]
-            item = self._receipt_item(
-                header, latest, now, target_quantity=None, state="source_unavailable", issues=issues
-            )
-            return item, None
-        item = self._receipt_item(
-            header, latest, now, target_quantity=registered.target_quantity, state="current", issues=[]
-        )
-        return item, registered
-
-    def _read_detail(self, ref, *, as_of, bind_snapshot):
+    def _read_detail(self, ref, *, as_of):
         """One receipt with each member's reported quantity in the execution ledger, next to the pieces returned."""
         reference(ref)
-        self._bind_revisions(bind_snapshot, OUTSOURCING_DETAIL_SOURCE_KEYS)
+        self._require_snapshot()
         header, latest = self.admitted_receipt(ref)
-        item, _ = self.receipt_from_facts(
-            header,
-            latest,
-            as_of,
-            sources=self.sources.capture([header["target"]]),
-        )
+        item = verify_receipt(self.sources.capture([header["target"]]), header, latest).project(as_of)
         item["reported_quantities"] = self.repo.reported_quantities(header["target"]["operation_refs"])
         return item, latest
 
-    def detail(self, ref, *, as_of, bind_snapshot):
-        item, _latest = self._read_detail(ref, as_of=as_of, bind_snapshot=bind_snapshot)
+    def detail(self, ref, *, as_of):
+        item, _latest = self._read_detail(ref, as_of=as_of)
         return {"item": item}
 
-    def history(self, ref, *, number=1, size=20, as_of, bind_snapshot):
+    def history(self, ref, *, number=1, size=20, as_of):
         pagination(number, size)
-        item, latest = self._read_detail(ref, as_of=as_of, bind_snapshot=bind_snapshot)
+        item, latest = self._read_detail(ref, as_of=as_of)
         rows, paging = self.repo.history(ref, number, size, total=latest["sequence"])
         return {"item": item, "history": {"items": [fact(row, latest) for row in rows], "page": paging}}
 
@@ -122,7 +130,7 @@ class WorkbenchOutsourcingService:
             reject("查找内容须为不超过 200 字的文字。", status=400)
         return query.strip()
 
-    def receipts(self, *, batch_ref=None, status="all", query="", number=1, size=20, as_of, bind_snapshot):
+    def receipts(self, *, batch_ref=None, status="all", query="", number=1, size=20, as_of):
         if batch_ref is not None:
             reference(batch_ref)
         if status not in ("all", "awaiting", "overdue", "returned"):
@@ -130,7 +138,7 @@ class WorkbenchOutsourcingService:
         query = self._validate_query(query)
         pagination(number, size)
         as_of_text = as_of.isoformat(timespec="seconds")
-        self._bind_revisions(bind_snapshot)
+        self._require_snapshot()
         raw_items, total = self.repo.receipt_page(
             batch_ref=batch_ref,
             status=status,
@@ -141,7 +149,7 @@ class WorkbenchOutsourcingService:
         )
         if raw_items:
             sources = self.sources.capture([header["target"] for header, _ in raw_items])
-            rows = [self.receipt_from_facts(header, latest, as_of, sources=sources)[0] for header, latest in raw_items]
+            rows = [verify_receipt(sources, header, latest).project(as_of) for header, latest in raw_items]
         else:
             rows = []
         return {
@@ -158,14 +166,13 @@ class WorkbenchOutsourcingService:
         query="",
         number=1,
         size=20,
-        bind_snapshot,
         check_operation_refs=None,
     ):
         if batch_ref is not None:
             reference(batch_ref)
         query = self._validate_query(query)
         pagination(number, size)
-        self._bind_revisions(bind_snapshot, OUTSOURCING_TARGET_SOURCE_KEYS)
+        self._require_snapshot()
         page_rows, total = self.sources.target_page(batch_ref, query, number=number, size=size)
         page_refs = {row["operation_ref"] for row in page_rows}
         missing_check_refs = (

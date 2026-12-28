@@ -86,7 +86,7 @@ class ProcessTablePageRequest:
 
 
 def process_table_request(value):
-    """Parse a list scope; transport owns snapshot_ref and duplicate-key decoding."""
+    """Parse a list scope; transport owns duplicate-key decoding."""
     if not keys_conform(value, (), _SCOPE_FIELDS | {"page", "size"}):
         raise WorkbenchCommandRejected("invalid_input", "工艺列表的查询条件含有不支持的项，请刷新页面后重试。", 400)
     fields = dict(value)
@@ -95,11 +95,11 @@ def process_table_request(value):
     return ProcessTablePageRequest(**fields)
 
 
-def process_scope_request(value, *, size=20):
-    """An action/export scope (no page number) as the viewed list's request; size is that list's page size."""
+def process_scope_request(value):
+    """An action/export scope (no page number) as the viewed list's request."""
     if not keys_conform(value, (), _SCOPE_FIELDS):
         raise WorkbenchCommandRejected("invalid_input", "工艺动作范围只接受搜索、阶段、排序和列筛选，不接受分页。", 400)
-    return ProcessTablePageRequest(**value, size=size)
+    return ProcessTablePageRequest(**value)
 
 
 def wire_process_scope(request):
@@ -114,15 +114,3 @@ def validate_process_facet_request(column, search, number, size):
         raise WorkbenchCommandRejected("invalid_input", "筛选值搜索最多200字。", 400)
     if type(number) is not int or not 1 <= number <= 1000000 or type(size) is not int or not 1 <= size <= 200:
         raise WorkbenchCommandRejected("invalid_input", "筛选值页码或条数不正确，每页最多200条。", 400)
-
-
-def process_facet_scope(query, column, search, size):
-    """Bind facets to toolbar AND other columns, never the queried column itself; arguments are already validated."""
-    filters = {key: value for key, value in query.column_filters.items() if key != column}
-    scope = {
-        "kind": "part",
-        "query": query.query,
-        "stage": query.stage,
-        **({"column_filters": filters} if filters else {}),
-    }
-    return {"kind": "process_table_facets", "scope": scope, "column": column, "query": search, "size": size}

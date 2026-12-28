@@ -226,29 +226,16 @@ class BatchFactReads(BaseRepository):
             ),
         }
 
-    def _fetch_entity_refs_by_refs(
-        self,
-        refs: Iterable[str],
-        *,
-        kind: Optional[str] = None,
-        active_only: bool = False,
-    ) -> List[Dict[str, Any]]:
+    def _fetch_entity_refs_by_refs(self, refs: Iterable[str]) -> List[Dict[str, Any]]:
         ref_list = list(refs)
         if not ref_list:
             return []
-        clauses = ["r.ref = j.value"]
-        params: List[Any] = [json.dumps(ref_list)]
-        if kind is not None:
-            clauses.append("r.kind = ?")
-            params.append(kind)
-        if active_only:
-            clauses.append("r.active = 1")
         return self.fetchall(
             "SELECT r.* FROM json_each(?) AS j "
             'CROSS JOIN "WorkbenchEntityRefs" AS r '
-            f"ON {' AND '.join(clauses)} "
+            "ON r.ref = j.value AND r.active = 1 "
             "ORDER BY r.rowid",
-            tuple(params),
+            (json.dumps(ref_list),),
         )
 
     def _fetch_active_entity_refs_by_pairs(

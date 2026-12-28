@@ -13,7 +13,7 @@ from web.api_responses import encode_json_bytes, failure_payload, json_response,
 
 from .assets import WorkbenchAssetsUnavailable, read_asset_manifest
 from .navigation_metadata import NAVIGATION_RULES, VIEW_ALIASES, VIEW_TITLES, navigation_groups
-from .read_context import current_snapshot_time, unbound_snapshot
+from .request_params import current_snapshot_time
 
 bp = Blueprint("workbench", __name__)
 # 恢复维护页里「查看这条结果」「导出维护诊断」用的查询条件；维护结束、软件重启后这些链接会落到普通入口。
@@ -170,5 +170,4 @@ def system_overview():
             },
             status=500,
         )
-    # 概况是一次性的本机检查，没有可回绑的读取快照。
-    return query_success(data, unbound_snapshot(as_of))
+    return query_success(data, as_of)

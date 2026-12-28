@@ -71,14 +71,14 @@ NUMERIC_FIELDS = {"default_days", "max_concurrent_machines"}
 NULLABLE = {"remark", "default_merge_mode", "group_code", "shift_profile_code"}
 RELATIONS = {
     "machine": {
-        "op_type_codes": ("op_type_refs", "op_type", "internal"),
-        "group_code": ("group_ref", "machine_group", None),
+        "op_type_codes": ("op_type", "internal"),
+        "group_code": ("machine_group", None),
     },
     "operator": {
-        "skill_codes": ("skill_refs", "op_type", "internal"),
-        "shift_profile_code": ("shift_profile_ref", "shift_profile", None),
+        "skill_codes": ("op_type", "internal"),
+        "shift_profile_code": ("shift_profile", None),
     },
-    "supplier": {"op_type_codes": ("op_type_refs", "op_type", "external")},
+    "supplier": {"op_type_codes": ("op_type", "external")},
     "op_type": {},
 }
 #: 填编号的列：本表编号和引用别的资料的编号列。读文件时先转成文字（facts/file_source.code_text），再按编号查库。
@@ -313,8 +313,8 @@ def table_descriptor(kind, *, category=None):
             value_hint = _READONLY_HINTS[key] if readonly else _VALUE_HINTS[key]
             error_hint = "这一列不校验" if readonly else _ERROR_HINTS[key]
             relation = RELATIONS[kind].get(key)
-            if relation and relation[1] == "op_type":
-                source = ENUM_LABELS["category"][relation[2]]
+            if relation and relation[0] == "op_type":
+                source = ENUM_LABELS["category"][relation[1]]
                 value_hint += "；适用归属为" + source + "或" + ENUM_LABELS["category"]["both"]
                 error_hint += "，或工种归属不支持" + source
             enum_values = ENUMS[kind].get(key) if not readonly else None
@@ -348,9 +348,7 @@ def table_descriptor(kind, *, category=None):
 def _page_only_columns(kind):
     """引用了没有文件导入的资源（不在 ACTION_KINDS 里，如设备组、班次）的列名：换到新库时这些记录要先在页面上建。"""
     return tuple(
-        column_label(kind, key)
-        for key, (_ref, target, _category) in RELATIONS[kind].items()
-        if target not in ACTION_KINDS
+        column_label(kind, key) for key, (target, _category) in RELATIONS[kind].items() if target not in ACTION_KINDS
     )
 
 

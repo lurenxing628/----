@@ -1,9 +1,9 @@
 """The prepared shapes of one snapshot's process-template facts, all built from ``ProcessFactScope`` rows.
 
-``ProcessRawFacts`` is the template rows (each carrying its own active ``ref``/``revision``); ``PartWorkflows`` is their
-parts' workflows from the persisted confirmation stamps alone; a ``ReferenceCatalog`` is one tier of the shared
-dictionaries those rows name, the op types or the outsourcing catalogs; ``ProcessWorkflowFacts`` adds the supplier and
-external-group source rules to ``PartWorkflows``.
+``ProcessRawFacts`` is the template rows (each carrying its own active ``ref``/``revision``); a ``ReferenceCatalog`` is
+one tier of the shared dictionaries those rows name, the op types or the outsourcing catalogs; ``ProcessWorkflowFacts``
+holds their parts' workflows from the persisted confirmation stamps alongside the supplier and external-group source
+rules their operations are judged by.
 """
 
 from collections import defaultdict
@@ -34,19 +34,11 @@ class PartWorkflow:
 
 
 @dataclass(frozen=True)
-class PartWorkflows:
-    """Every part's stage workflow and operation confirmations, read from the persisted stamps alone."""
+class ProcessWorkflowFacts:
+    """Every part's stage workflow and operation confirmations alongside the supplier and external-group source rules
+    their operations are judged by."""
 
     parts: Dict[str, PartWorkflow]
-
-    def confirmation(self, operation: Mapping[str, Any]) -> Row:
-        return self.parts[operation["part_no"]].confirmations[operation["id"]]
-
-
-@dataclass(frozen=True)
-class ProcessWorkflowFacts(PartWorkflows):
-    """The workflows with the supplier and external-group source rules their operations are judged by."""
-
     source_facts: TemplateSourceFacts
 
 
@@ -58,29 +50,26 @@ class ReferenceCatalog:
     identities: List[Row]
 
 
-def part_workflows(rows: ProcessRawFacts) -> PartWorkflows:
-    """The workflows of ``rows``' parts; no catalog is read."""
-    by_part = defaultdict(list)
-    for op in rows.operations:
-        by_part[op["part_no"]].append(op)
-    parts = {}
-    for part in rows.parts:
-        operations = by_part[part["part_no"]]
-        parts[part["part_no"]] = PartWorkflow(
-            project_part_workflow(part),
-            {op["id"]: project_operation_confirmation(op) for op in operations},
-        )
-    return PartWorkflows(parts)
-
-
 def workflow_facts(rows: ProcessRawFacts, suppliers: Mapping[str, List[Row]]) -> ProcessWorkflowFacts:
     """Source rules and workflow of ``rows``' parts; ``suppliers`` holds the Suppliers and WorkbenchSupplierOpTypes rows
     those rules read."""
-    active = [op for op in rows.operations if op["status"] == "active"]
+    by_part = defaultdict(list)
+    active = []
+    for op in rows.operations:
+        by_part[op["part_no"]].append(op)
+        if op["status"] == "active":
+            active.append(op)
+    parts = {
+        part["part_no"]: PartWorkflow(
+            project_part_workflow(part),
+            {op["id"]: project_operation_confirmation(op) for op in by_part[part["part_no"]]},
+        )
+        for part in rows.parts
+    }
     source_facts = TemplateSourceFacts(
         active,
         rows.groups,
         suppliers["Suppliers"],
         suppliers["WorkbenchSupplierOpTypes"],
     )
-    return ProcessWorkflowFacts(parts=part_workflows(rows).parts, source_facts=source_facts)
+    return ProcessWorkflowFacts(parts=parts, source_facts=source_facts)

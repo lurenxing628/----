@@ -22,6 +22,6 @@ def read_process_json(label, maximum):
     )
 
 
-def process_command_body(label, maximum, *, incomplete, stale):
+def process_command_body(label, maximum, *, incomplete):
     """A process command envelope under the label's transport texts and byte limit; ``incomplete`` names a wrong envelope."""
-    return command_body(_texts(label, incomplete), stale=stale, limit=_limit(label, maximum))
+    return command_body(_texts(label, incomplete), limit=_limit(label, maximum))

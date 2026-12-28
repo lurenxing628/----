@@ -75,11 +75,11 @@ def _active_refs(catalog: ReferenceCatalog) -> Dict[str, str]:
 
 def _judged_rows(
     raw: ProcessRawFacts, op_types: ReferenceCatalog, outsourcing: ReferenceCatalog
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str], Dict[str, str]]:
     """``raw``'s operations and groups with the op type and supplier each names joined in from the ``op_types`` and
-    ``outsourcing`` catalogs, under the column names the projections read; a row naming none joins ``None``. The
-    operation and group columns' foreign keys keep every row they name in the same snapshot, and each such row carries
-    its active ref."""
+    ``outsourcing`` catalogs, under the column names the projections read, together with the active ref maps for both
+    catalogs; a row naming none joins ``None``. The operation and group columns' foreign keys keep every row they name
+    in the same snapshot, and each such row carries its active ref."""
     types = {row["op_type_id"]: row for row in op_types.references["OpTypes"]}
     suppliers = {row["supplier_id"]: row for row in outsourcing.references["Suppliers"]}
     op_type_refs, supplier_refs = _active_refs(op_types), _active_refs(outsourcing)
@@ -99,7 +99,7 @@ def _judged_rows(
         {**row, **op_type_columns(row), **_supplier_columns_of(row, suppliers, supplier_refs)} for row in raw.operations
     ]
     groups = join_group_suppliers(raw.groups, suppliers, supplier_refs)
-    return operations, groups
+    return operations, groups, op_type_refs, supplier_refs
 
 
 def _bound_state(
@@ -331,7 +331,7 @@ class ProcessFactScope:
 
     def page(self, query):
         if query.column_filters:
-            return {**self.table(query).page(query), "create_context": None}
+            return {**self.table(query).page(query), "capabilities": {"process.create": True}, "blocked_reasons": []}
         counts, rows = self.repo.page_parts(query)
         total = counts["total"]
         return {
@@ -344,7 +344,8 @@ class ProcessFactScope:
                 "sort": query.ordering(),
             },
             "metrics": {"scope": "filtered", "counts": counts},
-            "create_context": None,
+            "capabilities": {"process.create": True},
+            "blocked_reasons": [],
         }
 
     def resolved_detail(self):
@@ -353,10 +354,9 @@ class ProcessFactScope:
         may choose."""
         rows = self.raw_facts()
         op_types, outsourcing = self.op_type_catalog(), self.outsourcing_catalog()
-        operations, groups = _judged_rows(rows, op_types, outsourcing)
+        operations, groups, op_type_refs, supplier_refs = _judged_rows(rows, op_types, outsourcing)
         workflow = workflow_facts(ProcessRawFacts(rows.parts, operations, groups), outsourcing.references)
         entity = self._project_detail(self.part_row(), operations, groups, workflow)
-        op_type_refs, supplier_refs = _active_refs(op_types), _active_refs(outsourcing)
         entity["supplier_candidates"] = {
             op_type_refs[op_type_id]: [supplier_refs[supplier_id] for supplier_id in suppliers]
             for op_type_id, suppliers in self.availability.candidates.items()

@@ -25,7 +25,6 @@ from core.models.workbench_resource_input import (
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.services.workbench.facts.file_codec import read_resource_file
 from data.repositories.workbench_resource_file_repo import WorkbenchResourceFileRepository
-from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
 
 from .entities import WorkbenchResourceService
 from .file_input import ResourceFileInput, proposed_fields, same_value
@@ -114,7 +113,7 @@ class WorkbenchResourceFileService:
 
     def _capture_import(self, source, codes, file_labels):
         selected = {}
-        for field, (_target, kind, _category) in RELATIONS[self.kind].items():
+        for field, (kind, _category) in RELATIONS[self.kind].items():
             for item in source:
                 value = item["values"].get(field)
                 if value is not None:
@@ -265,28 +264,21 @@ class WorkbenchResourceFileService:
         return WorkbenchCommandOutcome(result, {"rows": results, "summary": document["summary"]})
 
     def preview_export(self, scope: ResourceFactScope, selection, *, request, selected_refs=None):
-        """Export arguments holding the validated request (and any explicit refs), with their row count."""
+        """Export arguments holding the validated request (and any explicit identities), with their row count."""
         if not self.conn.in_transaction:
             raise RuntimeError("资源导出预览必须在已验证的查询快照事务中执行。")
         if selection == "selected":
             refs = resource_refs(selected_refs, allow_empty=True)
             identities = self.reader.resolve_refs(refs)
-            if self.kind == "op_type" and request.category is not None and identities:
-                repo = WorkbenchResourceTableRepository(self.conn, self.reader.logger)
-                rows = {
-                    row["op_type_id"]: row for row in repo.raw_rows("op_type", [item.entity_key for item in identities])
-                }
-                for identity in identities:
-                    check_category(self.kind, rows[identity.entity_key], request.category)
-            return {"request": request, "selected_refs": refs}, len(refs)
+            return {"request": request, "selected_identities": identities}, len(identities)
         effective = ResourcePageRequest(kind=self.kind, category=request.category) if selection == "all" else request
         return {"request": effective}, scope.count_matching(effective)
 
-    def export_rows(self, scope: ResourceFactScope, *, request, selected_refs=None):
+    def export_rows(self, scope: ResourceFactScope, *, request, selected_identities=None):
         """在已验证的读快照里读完整份导出行；编码文件由调用方用 write_resource_file 在读事务结束后做。"""
         if not self.conn.in_transaction:
             raise RuntimeError("资源导出必须在已验证的查询快照事务中执行。")
-        if selected_refs is None:
+        if selected_identities is None:
             identities = scope.matching_identities(request)
             facts = capture_scoped_export_facts(
                 self.conn,
@@ -296,10 +288,13 @@ class WorkbenchResourceFileService:
                 scope.table_facts_for(request),
             )
         else:
-            identities = self.reader.resolve_refs(selected_refs)
+            identities = selected_identities
             facts = capture_export_facts(
                 self.conn, self.reader.logger, self.kind, [item.entity_key for item in identities]
             )
+            if self.kind == "op_type" and request.category is not None:
+                for identity in identities:
+                    check_category(self.kind, facts.raw_record("op_type", identity.entity_key), request.category)
         return list(self._export_rows(identities, facts))
 
     def _export_rows(self, identities, facts):

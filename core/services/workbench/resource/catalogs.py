@@ -56,14 +56,15 @@ class WorkbenchResourceCatalogService:
                 "constraint_conflict",
                 "还有在岗人员正在使用这个班次，不能停用。请先在人员资料中为在岗人员更换班次或解除班次绑定后再停用。",
             )
-        if self.kind == "shift_profile" and (
-            pattern is None
-            and action == "create"
-            or desired["cycle_days"] != len(pattern if pattern is not None else old_pattern)
+        if self.kind == "shift_profile" and desired["cycle_days"] != len(
+            pattern if pattern is not None else old_pattern
         ):
             raise ValidationError("轮换周期与逐日规则条数不一致，请补齐每一天。", field="fields.pattern")
         related = {}
-        if pattern is not None and pattern != [shift_pattern_fields(row) for row in old_pattern]:
+        if pattern is not None and (
+            len(pattern) != len(old_pattern)
+            or any(new != shift_pattern_fields(old) for new, old in zip(pattern, old_pattern))
+        ):
             related["pattern"] = pattern
         changes = (
             {"status": "active", **fields}

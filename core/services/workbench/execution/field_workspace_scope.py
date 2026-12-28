@@ -38,7 +38,7 @@ _STRICT_EMPTY_FILTERS = frozenset(
         "plan_finish_date_to",
     )
 )
-PARAMETERS = FILTERS + ("page", "size", "snapshot_ref", "source", "task_ref", "operation_ref")
+PARAMETERS = FILTERS + ("page", "size", "source", "task_ref", "operation_ref")
 LIST_PARAMETERS = PARAMETERS + ("check_task_ref",)
 
 
@@ -76,7 +76,6 @@ class FieldReadState:
 
     plan_ref: Optional[str]
     scope: FieldScope
-    state: str
 
 
 def _references(result):

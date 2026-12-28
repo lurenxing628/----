@@ -92,8 +92,7 @@ class WorkbenchMaterialService:
         """Turn normalized input and this transaction's facts into the actual write."""
         if action == "create":
             code = payload["business_code"]
-            material = self._query.get_raw(code) if checked is None else checked["material"]
-            if material is not None:
+            if self._query.get_raw(code) is not None:
                 raise BusinessError(ErrorCode.DUPLICATE_ENTRY, f"物料“{code}”已存在")
             return PreparedMaterialChange(action, None, code, build_create_material_values(payload))
         current = checked["identity"]

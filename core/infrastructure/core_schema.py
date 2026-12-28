@@ -32,13 +32,12 @@ from core.models.enums import (
     efficiency_bp_check,
     enum_check,
     enum_predicate,
+    exact_qty_columns_sql,
     external_cycle_us_check,
     flag_check,
     integer_range_check,
     material_review_state_check,
     nonblank_text_check,
-    nonnegative_amount_check,
-    nullable_business_code_check,
     nullable_calendar_date_check,
     nullable_demand_us_check,
     nullable_enum_check,
@@ -46,7 +45,6 @@ from core.models.enums import (
     nullable_nonblank_text_check,
     nullable_nonnegative_amount_check,
     nullable_time_us_check,
-    positive_amount_check,
     positive_count_check,
     time_us_check,
 )
@@ -209,7 +207,6 @@ _CORE_OBJECTS: Dict[str, str] = {
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     op_code         TEXT NOT NULL UNIQUE {business_code_check("op_code")},
     batch_id        TEXT NOT NULL,
-    piece_id        TEXT {nullable_business_code_check("piece_id")},
     seq             INTEGER NOT NULL {positive_count_check("seq")},
     op_type_id      TEXT,
     op_type_name    TEXT NOT NULL {nonblank_text_check("op_type_name")},
@@ -255,8 +252,16 @@ _CORE_OBJECTS: Dict[str, str] = {
     operation_effort_json        TEXT,
     plan_start_time              TEXT NOT NULL,
     plan_end_time                TEXT NOT NULL,
-    end_includes_point           INTEGER NOT NULL {flag_check("end_includes_point")}
+    end_includes_point           INTEGER NOT NULL {flag_check("end_includes_point")},
+    receipt_ref                  TEXT NOT NULL CHECK(length(receipt_ref) = 32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
+    committed_at_utc             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 )""",
+    "idx_sh_adopted_desc": (
+        "CREATE INDEX idx_sh_adopted_desc ON ScheduleHistory("
+        "adopted_at DESC, version DESC, plan_ref, source_kind, source_ref, run_ref, draft_ref, "
+        "baseline_version, baseline_ref, declared_operator, schedule_time, committed_at_utc, receipt_ref, request_key)"
+    ),
+    "idx_sh_source": "CREATE INDEX idx_sh_source ON ScheduleHistory(source_kind, source_ref)",
     "Schedule": f"""CREATE TABLE Schedule (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     version            INTEGER NOT NULL,
@@ -271,7 +276,6 @@ _CORE_OBJECTS: Dict[str, str] = {
     is_point_event     INTEGER NOT NULL,
     batch_id           TEXT NOT NULL,
     batch_priority     TEXT NOT NULL {enum_check("batch_priority", BATCH_PRIORITY_VALUES)},
-    piece_id           TEXT,
     seq                INTEGER NOT NULL {positive_count_check("seq")},
     op_type_name       TEXT NOT NULL,
     op_type_ref        TEXT,
@@ -283,7 +287,6 @@ _CORE_OBJECTS: Dict[str, str] = {
     remaining_quantity INTEGER,
     batch_quantity     INTEGER,
     quantity_basis     TEXT NOT NULL {enum_check("quantity_basis", SCHEDULE_QUANTITY_BASIS_VALUES)},
-    quantity_reason    TEXT,
     machine_id         TEXT,
     machine_ref        TEXT,
     machine_label      TEXT,
@@ -354,13 +357,8 @@ _CORE_OBJECTS: Dict[str, str] = {
     "idx_batches_part_no": "CREATE INDEX idx_batches_part_no ON Batches(part_no)",
     "idx_batches_priority": "CREATE INDEX idx_batches_priority ON Batches(priority)",
     "idx_batches_due_date": "CREATE INDEX idx_batches_due_date ON Batches(due_date)",
-    "idx_batch_operations_batch": "CREATE INDEX idx_batch_operations_batch ON BatchOperations(batch_id)",
-    "idx_batch_ops_whole_unique": (
-        "CREATE UNIQUE INDEX idx_batch_ops_whole_unique ON BatchOperations(batch_id, seq) WHERE piece_id IS NULL"
-    ),
-    "idx_batch_ops_piece_unique": (
-        "CREATE UNIQUE INDEX idx_batch_ops_piece_unique ON BatchOperations(batch_id, seq, piece_id) "
-        "WHERE piece_id IS NOT NULL"
+    "idx_batch_ops_batch_seq_unique": (
+        "CREATE UNIQUE INDEX idx_batch_ops_batch_seq_unique ON BatchOperations(batch_id, seq)"
     ),
     "idx_batches_plan_code": "CREATE INDEX idx_batches_plan_code ON Batches(plan_code) WHERE plan_code IS NOT NULL",
     "idx_schedule_machine": "CREATE INDEX idx_schedule_machine ON Schedule(machine_id)",
@@ -394,8 +392,8 @@ _CORE_OBJECTS: Dict[str, str] = {
     id                       INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id                 TEXT NOT NULL,
     material_id              TEXT NOT NULL,
-    required_qty             REAL NOT NULL {positive_amount_check("required_qty")},
-    available_qty            REAL NOT NULL DEFAULT 0 {nonnegative_amount_check("available_qty")},
+    {exact_qty_columns_sql("required_", positive=True)},
+    {exact_qty_columns_sql("available_", positive=False, default_zero=True)},
     ready_status             TEXT NOT NULL DEFAULT 'no' {enum_check("ready_status", READY_STATUS_VALUES)},
     reviewed_batch_quantity  INTEGER,
     quantity_review_required INTEGER NOT NULL DEFAULT 0,

@@ -38,17 +38,6 @@ from core.infrastructure.safe_files import (
 from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
 from core.infrastructure.sqlite_integrity import run_sqlite_integrity_check as _run_sqlite_integrity_check
 
-__all__ = [
-    "AdmittedBackup",
-    "BackupManager",
-    "BackupPrePublishError",
-    "COPY_LOCK_WAIT_SECONDS",
-    "MIN_KEEP_BACKUPS",
-    "admit_backup",
-    "backup_file_io_lock",
-    "copy_database_snapshot",
-]
-
 
 class BackupPrePublishError(OSError):
     """备份在正式文件发布（os.replace）落地前失败；保证未生成正式备份文件且原数据库未改动。"""
@@ -143,14 +132,6 @@ def _copy_to_rollback_snapshot(source: sqlite3.Connection, dest: sqlite3.Connect
     """把 source 整库复制到 dest 并复位为单文件回滚日志模式，避免备份或交付快照携带 WAL 头。"""
     _copy_database(source, dest)
     dest.execute("PRAGMA journal_mode=DELETE")
-
-
-def copy_database_snapshot(source: sqlite3.Connection, dest_path: str) -> None:
-    """把已准入只读连接 source 的一致快照整库复制到新建的 dest_path 文件，并复位为单文件回滚日志模式。"""
-    fd = create_fixed_file_exclusive(dest_path)
-    os.close(fd)
-    with closing(_open_database_file(dest_path, "rw")) as dest:
-        _copy_to_rollback_snapshot(source, dest)
 
 
 def admit_backup(path: str) -> AdmittedBackup:

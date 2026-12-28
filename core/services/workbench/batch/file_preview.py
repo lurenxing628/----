@@ -127,6 +127,7 @@ class AdmittedImportRow:
     part_no: Optional[str] = None
     fields: Optional[Dict[str, Any]] = None
     create: bool = False
+    will_generate: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,7 +227,8 @@ def admit_import_rows(
             part_no = source["图号"]
             if mode != "replace" and plan_code is not None:
                 plan_part_pairs.add((plan_code, part_no))
-            if project_part_workflow(parts[part_no])["ready"]:
+            will_generate = project_part_workflow(parts[part_no])["ready"]
+            if will_generate:
                 template_part_nos.add(part_no)
             admitted.append(
                 AdmittedImportRow(
@@ -238,6 +240,7 @@ def admit_import_rows(
                     part_no=part_no,
                     fields=fields,
                     create=True,
+                    will_generate=will_generate,
                 )
             )
             continue
@@ -275,10 +278,10 @@ class BatchImportPreview:
     def __init__(self, facts, mode):
         self.facts = facts
         self.mode = mode
-        self.parts = {row["part_no"]: row for row in facts["Parts"]}
+        self.parts = {row["part_no"]: row for row in facts["Parts"]} if mode == "replace" else {}
         self.refs = active_entity_refs(facts)
         self._relations_index = None
-        self.existing = {row["batch_id"]: row for row in facts["Batches"]}
+        self.existing = {row["batch_id"]: row for row in facts["Batches"]} if mode == "replace" else {}
         # 新建行要生成工序的零件的现用模板工序，与批头同一读快照读出（``AdmittedImportBatch.template_part_nos``）。
         self.templates = templates_by_part(facts["PartOperations"])
         # 清除重导先删全部旧批次，新建行只和文件里其他行比计划号与图号。
@@ -335,7 +338,7 @@ class BatchImportPreview:
             except BusinessError as exc:
                 row["errors"] = [exc.message]
                 return row
-            generates = project_part_workflow(self.parts[item.part_no])["ready"]
+            generates = item.will_generate
             if generates:
                 try:
                     require_template_demand(self.templates[item.part_no], item.fields["quantity"])

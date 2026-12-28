@@ -155,6 +155,14 @@ def is_working_row(row: Mapping[str, Any], periods: Sequence[Mapping[str, Any]])
     return bool(periods) and (row["allow_normal"] == "yes" or row["allow_urgent"] == "yes")
 
 
+def schedulable_hours(row: Mapping[str, Any], facts: PeriodFacts) -> float:
+    """「可排工时」取值（小时）：这一天能排产（``is_working_row``）才是工作时段的工时，排不了就是 0。
+
+    日历文件与资料总览共用这一份：登记的时段照常在时段列展示，可排工时反映实际能否排产。
+    """
+    return facts.hours if is_working_row(row, facts.periods) else 0
+
+
 def owned_effective_scaled(entry: GlobalDay, owned_us: int) -> int:
     """一天归属工时的有效量（微秒 × 万分比）。"""
     return owned_us * entry.policy.eff_bp

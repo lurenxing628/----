@@ -7,7 +7,6 @@
 """
 
 from dataclasses import dataclass
-from datetime import date
 from operator import attrgetter
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
@@ -49,7 +48,7 @@ from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQue
 from data.repositories.workbench_resource_file_repo import WorkbenchResourceFileRepository
 
 from ..calendar_admin import CalendarAdmin
-from ..calendar_reading import is_working_row
+from ..calendar_reading import is_working_row, schedulable_hours
 from ..operator_calendars import WorkbenchOperatorCalendarService
 from ..queries import WorkbenchResourceQueryService
 from .file_codec import read_calendar_file, read_clock, read_date
@@ -60,13 +59,11 @@ from .files import (
     PreparedCalendarRow,
     PreparedImportConfirm,
     calendar_row_note,
-    check_calendar_file_span,
     file_error_field,
     import_outcome,
     materialize_prepared_row,
     prepare_static_calendar_rows,
     row_blocked,
-    schedulable_hours,
 )
 
 KIND = "operator_calendar"
@@ -223,8 +220,6 @@ class WorkbenchOperatorCalendarFileService:
         """按精确 (工号, 日期) 成对分块读回日历和永久编号历史（含墓碑）。"""
         if not specs:
             return {}
-        active_days = [cast(date, spec.parsed_day) for spec in specs]
-        check_calendar_file_span(min(active_days), max(active_days))
         return self._states_for_pairs([(spec.values["operator_code"], spec.values["date"]) for spec in specs])
 
     def _states_for_pairs(self, pairs: Sequence[Tuple[str, str]]) -> Dict[str, Dict[str, Dict[str, Any]]]:

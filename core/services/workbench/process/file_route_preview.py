@@ -8,8 +8,9 @@ from the stored active operations via ``plan_route(..., None, ...)`` (with ``rew
 retaining already-bound operations and stored ``route_raw`` bytes while binding previously unbound operations when a
 matching op type is now registered. The preview of a row hands over the plan of the new route it saves: the
 confirmation, which previews the same file again under its write lock, writes the plans its own preview made. A route
-summary is display alone (``DISPLAY_KEYS``): a row saving a route binds the plan's reading the summary is read off
-(``related``), and a row saving none binds no reading, so renaming a supplier it shows leaves its ticket current."""
+summary is assembled only for the preview display view (never stored in the bound confirmation document): a row saving
+a route binds the plan's reading the summary is read off (``related``), and a row saving none binds no reading, so
+renaming a supplier it shows leaves its ticket current."""
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -26,10 +27,9 @@ from core.models.workbench_resource_input import PYTHON38_ISSPACE_CHARS
 from .route_plan import RoutePlan, plan_route, project_affected_groups, route_references
 from .route_preview import ProcessRoutePreviewService
 
-#: A preview row with the plan of the new route it saves, ``None`` for a row that saves none.
-PlannedRow = Tuple[Dict[str, Any], Optional[RoutePlan]]
-#: The row keys a route-file preview shows that its document, and so its ticket, does not bind.
-DISPLAY_KEYS = ("route_summary",)
+#: A preview row with the plan of the new route it saves (``None`` when saving none) and the plan whose summary the
+#: preview displays (``None`` when no route was planned).
+PlannedRow = Tuple[Dict[str, Any], Optional[RoutePlan], Optional[RoutePlan]]
 
 
 @dataclass(frozen=True)
@@ -111,10 +111,11 @@ def canonical_part(part):
 _SHOWN_OPERATION = ("source_suggestion", "supplier_label", "external_days", "basis", "pending", "issues")
 
 
-def _route_summary(check, differences):
-    """The row's route check: the ``counts``, ``diagnostics`` and ``can_confirm_route`` of ``check`` (a plan's preview)
-    and one row per difference (``RoutePlan.differences``), each carrying what is shown of the operation the route names
-    there, ``None`` for a removal."""
+def route_summary(plan: RoutePlan) -> Dict[str, Any]:
+    """The row's route check: the ``counts``, ``diagnostics`` and ``can_confirm_route`` of ``plan.preview`` and one
+    row per difference (``RoutePlan.differences``), each carrying what is shown of the operation the route names there,
+    ``None`` for a removal."""
+    check = plan.preview
     shown = [
         {
             "sequence": seq,
@@ -123,7 +124,7 @@ def _route_summary(check, differences):
             "after": None if operation is None else operation["op_type_name"],
             "operation": None if operation is None else {key: operation[key] for key in _SHOWN_OPERATION},
         }
-        for seq, change, before, operation in differences
+        for seq, change, before, operation in plan.differences
     ]
     return {
         "counts": check["counts"],
@@ -133,7 +134,7 @@ def _route_summary(check, differences):
     }
 
 
-#: 已有零件的名称或备注一格只填了空格：名称不能清除，留空就是保留；备注可以填“清除”来清除。
+#: 名称或备注一格只填了空格：名称不能清除，备注可以填“清除”来清除。
 _WHITESPACE_MESSAGES = {
     "label": "只填了空格。已有名称留空表示保留，要修改请填写有效名称。",
     "remark": "留空格不算清除，要清除请在格子里填“清除”。",
@@ -172,20 +173,21 @@ class RouteFilePreview:
         return self.parser
 
     def row(self, prepared: RouteFileRow) -> PlannedRow:
-        """The preview row of file row ``prepared`` with the plan of the new route it saves; a row that changes part
-        text alone, repeats or respells its stored route, or is rejected saves none."""
+        """The preview row of file row ``prepared`` with the plan of the new route it saves and the plan shown in its
+        preview summary; a row that changes part text alone, repeats or respells its stored route, or is rejected saves
+        none."""
         source = prepared.source
         row = action_row(source["row"])
         # 认不出图号的行说不上有没有批次引用。
-        row.update(errors=list(source["errors"]), related={"route": None}, route_summary=None, has_batch_reference=None)
+        row.update(errors=list(source["errors"]), related={"route": None}, has_batch_reference=None)
         values = source["values"]
         if "business_code" not in values:
             _, route_error = prepared.resolve_route(None, has_active_ops=False)
             if route_error is not None:
                 row["errors"].append(route_error)
             # 解码层已报过图号这一格的错，认不出是哪个零件。
-            return _route_file_row(row), None
-        plan = None
+            return _route_file_row(row), None, None
+        write_plan = shown_plan = None
         try:
             code = values["business_code"]
             row["business_code"] = code
@@ -195,12 +197,10 @@ class RouteFilePreview:
                 row["errors"].append(route_error)
             self._resolve(row, part)
             if not row["errors"]:
-                plan = self._propose(row, values, part, route_source)
+                write_plan, shown_plan = self._propose(row, values, part, route_source)
         except ValidationError as exc:
             reject_action_row(row, exc.message, field=exc.field)
-        except WorkbenchCommandRejected as exc:
-            reject_action_row(row, str(exc), field="route_raw", code=exc.code)
-        return _route_file_row(row), plan
+        return _route_file_row(row), write_plan, shown_plan
 
     def _resolve(self, row, part):
         self._check_target(part)
@@ -216,11 +216,13 @@ class RouteFilePreview:
         if self.target_ref is not None and part is None:
             raise ValidationError("详情导入的每一行都必须属于当前零件，不能替换为其他图号。", field="business_code")
 
-    def _propose(self, row, values, part, route_source: RouteSource) -> Optional[RoutePlan]:
+    def _propose(self, row, values, part, route_source: RouteSource) -> Tuple[Optional[RoutePlan], Optional[RoutePlan]]:
         before = row["before"]
         after = self._proposed_fields(row, values, part)
         row.update(input=after, after=after)
-        plan = self._route(row, part, route_source) if route_source is not None else None
+        write_plan, shown_plan = self._route(row, part, route_source) if route_source is not None else (None, None)
+        if row["errors"]:
+            return None, shown_plan
         row["changes"] = (
             {}
             if before is None
@@ -230,30 +232,33 @@ class RouteFilePreview:
                 if before[key] != after[key]
             }
         )
-        row["result"] = "new" if part is None else "update" if (row["changes"] or plan is not None) else "unchanged"
-        return plan
+        row["result"] = (
+            "new" if part is None else "update" if (row["changes"] or write_plan is not None) else "unchanged"
+        )
+        return write_plan, shown_plan
 
     @staticmethod
     def _proposed_fields(row, values, part):
         before = row["before"]
-        supplied = {key: value for key, value in values.items() if key != "business_code"}
+        supplied = {}
+        for key, value in values.items():
+            if key == "business_code":
+                continue
+            if before is not None and value == before[key]:
+                continue
+            if key != "route_raw" and value is not None:
+                value = value.strip(PYTHON38_ISSPACE_CHARS)
+                if not value:
+                    raise ValidationError(_WHITESPACE_MESSAGES[key], field=key)
+            supplied[key] = value
         if part is None:
             header = admit_decoded_part_header(row["business_code"], supplied.get("label"), supplied.get("remark"))
-            after = {**header, "route_raw": supplied.get("route_raw")}
-        else:
-            after = dict(before)
-            for key, value in supplied.items():
-                if value == before[key]:
-                    continue
-                if key != "route_raw" and value is not None:
-                    value = value.strip(PYTHON38_ISSPACE_CHARS)
-                    if not value:
-                        raise ValidationError(_WHITESPACE_MESSAGES[key], field=key)
-                after[key] = value
-        return after
+            return {**header, "route_raw": supplied.get("route_raw")}
+        return {**before, **supplied}
 
-    def _route(self, row, part, route_source: _ActiveRouteSource) -> Optional[RoutePlan]:
-        """The plan of the new route ``row`` saves, ``None`` for another spelling of the stored route."""
+    def _route(self, row, part, route_source: _ActiveRouteSource) -> Tuple[Optional[RoutePlan], RoutePlan]:
+        """The plan of the new route ``row`` saves (``None`` when rejected or another spelling of the stored route) and
+        the planned route used to display its summary."""
         code = row["business_code"]
         parser = self._parser()
         # 与表单入口同一取法：拿这个零件的原模板比对新路线。
@@ -262,18 +267,21 @@ class RouteFilePreview:
         plan = plan_route(
             parser, request, part=part, operations=operations, groups=groups, rewrite_synonymous_raw=False
         )
-        row["route_summary"] = _route_summary(plan.preview, plan.differences)
         if not plan.can_confirm:
-            raise WorkbenchCommandRejected(
-                "route_invalid", "工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。", 422
+            reject_action_row(
+                row,
+                "工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。",
+                field="route_raw",
+                code="route_invalid",
             )
+            return None, plan
         if plan.synonymous:
             # Readable export or identical text never rewrites stored route_raw; only unbound operations bind in place.
             row["after"]["route_raw"] = row["before"]["route_raw"]
             if not plan.binds_unbound:
-                return None
+                return None, plan
         row["related"] = {"route": plan.binding}
-        return plan
+        return plan, plan
 
     def affected_groups(self, plans: List[RoutePlan]):
         """The external groups the saved routes' ``plans`` discard, each with its part."""

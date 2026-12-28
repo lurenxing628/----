@@ -25,7 +25,7 @@ def _navigation(ref, current):
     ]
 
 
-def _observation(ref, captured, gap, scoped_source):
+def _observation(ref, captured, gap, scoped_source, supplier_name):
     header = captured["header"]
     source = _source(header)
     risk = dict(captured["risk"])
@@ -39,10 +39,11 @@ def _observation(ref, captured, gap, scoped_source):
     else:
         current = True
         source["receipt"] = clone_json(captured["receipt"])
-        # Source identities and revisions already express this receipt's dependencies.
         source_revision = {
             "latest_fact_ref": captured["latest"]["fact_ref"],
-            **scoped_source,
+            "identity": scoped_source["identity"],
+            "operations": scoped_source["revisions"]["operations"],
+            "supplier_name": supplier_name,
         }
     label = header["origin"]["batch"]["business_code"]
     operations = " / ".join(row["business_code"] for row in header["origin"]["operations"])
@@ -69,5 +70,11 @@ def project_external_item(item_ref, outsourcing_ref, entry, saved):
     awaiting = gap_row is None and entry["receipt"]["awaiting_return"]
     if not (awaiting or saved):
         return None
-    scoped = None if gap_row is not None else entry["registered"].scoped_source()
-    return dict(_observation(outsourcing_ref, entry, gap_row, scoped), item_ref=item_ref)
+    if gap_row is None:
+        registered = entry["registered"]
+        scoped = registered.scoped_source()
+        supplier_name = registered.supplier["row"]["name"]
+    else:
+        scoped = None
+        supplier_name = None
+    return dict(_observation(outsourcing_ref, entry, gap_row, scoped, supplier_name), item_ref=item_ref)

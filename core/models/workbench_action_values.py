@@ -18,12 +18,10 @@ class AtomicActionPreview:
     rejected_message: ClassVar[str] = "预检里有不通过的行，这一批没有写入任何数据。请改好后重新预检。"
 
     @classmethod
-    def build(cls, operation, request, rows, notices=(), *, source=None, display_keys=()):
+    def build(cls, operation, request, rows, notices=(), *, source=None):
         """``request``, ``rows`` and ``notices`` are already JSON scalars and containers: file cells are typed by
         their codec and admitted by the domain before they reach a row, and stored values are projected as text and
-        numbers. Notices belong to the confirmed document, just like the selected rows. ``display_keys`` name the row
-        keys the preview shows (``as_dict``) that its document, which a ticket binds, leaves out: what a row shows
-        either follows from facts the document binds or is current status of a row that writes nothing."""
+        numbers. Notices belong to the confirmed document, just like the selected rows."""
         summary = {
             key: sum(row["result"] == key for row in rows)
             for key in ("new", "update", "unchanged", "delete", "rejected")
@@ -35,16 +33,14 @@ class AtomicActionPreview:
             "summary": summary,
             "notices": list(notices),
         }
-        document = (
-            body
-            if not display_keys
-            else {
-                **body,
-                "rows": [{key: value for key, value in row.items() if key not in display_keys} for row in rows],
-            }
-        )
-        instance = cls(canonical_json(document), source)
+        instance = cls(canonical_json(body), source)
         object.__setattr__(instance, "_parsed", body)
+        return instance
+
+    def with_display_rows(self, rows) -> "AtomicActionPreview":
+        """Return a display view carrying ``rows`` while keeping the bound confirmation ``document`` unchanged."""
+        instance = type(self)(self.document, self.source)
+        object.__setattr__(instance, "_parsed", {**self._parsed, "rows": rows})
         return instance
 
     def as_dict(self) -> Dict[str, Any]:
@@ -59,14 +55,6 @@ class AtomicActionPreview:
         if body["summary"]["rejected"]:
             raise WorkbenchCommandRejected("constraint_conflict", self.rejected_message)
         return body
-
-
-@dataclass(frozen=True)
-class StagedWriteSnapshot:
-    """Two-stage write-context snapshot: lightweight scalar head checked before heavy reads, full facts after."""
-
-    head_snapshot: Any
-    full_snapshot: Any
 
 
 @dataclass(frozen=True)

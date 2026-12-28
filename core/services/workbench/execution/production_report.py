@@ -1,21 +1,21 @@
-"""Ordinary report commands: one outer transaction and one immutable receipt.
+"""Ordinary report commands: one outer transaction and explicit receipt refs.
 
 A report form is prepared inside its write transaction; a report file is read inside a short read transaction and
 prepared after it (``read_file_batch`` then ``prepare_file_batch``), its write transaction only writing it."""
 
 import getpass
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Mapping, Optional, Sequence
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.models.workbench_execution_input import reject
-from core.services.execution.ledger_reader import ExecutionLedgerReadScope
+from core.models.workbench_execution_input import admit_create_command_input, reject, require_local_operator
+from core.services.execution.ledger_reader import ExecutionLedgerReadScope, project_loaded_operation
 from core.services.workbench.command_prefetch import read_at_stamp
-from core.services.workbench.commands import WorkbenchCommandService, current_command_receipt_ref
-from core.services.workbench.facts.execution_projection import ExecutionContextFactory
+from core.services.workbench.commands import WorkbenchCommandService
 
 from .ledger import ExecutionLedgerService
 from .production_report_commit import commit_prepared_reports
@@ -25,11 +25,11 @@ from .production_report_prepare import (
     ReportBatchReads,
     normalize_items,
     prepare_admitted_report,
+    prepare_outsourcing_batch,
     prepare_report_batch,
     read_report_batch,
 )
-from .production_report_resources import ReportResourceValidator
-from .production_report_validation import admit_report_target, read_now
+from .production_report_validation import admit_report_target
 from .production_report_void import WorkbenchReportVoidService
 
 
@@ -60,15 +60,11 @@ class WorkbenchProductionReportService:
         self.commands = WorkbenchCommandService(conn)
 
     def _actor(self) -> str:
-        actor = self.actor_provider()
-        if not isinstance(actor, str) or not actor.strip():
-            raise ValueError("Local application operator must be supplied by the server.")
-        return actor
+        return require_local_operator(self.actor_provider)
 
-    def preview_void(self, ref, payload, *, now, context_factory: ExecutionContextFactory):
-        """Read-only withdrawal preview at ``now``, the request's one clock reading; only this preview signs a write
-        context, with ``context_factory``."""
-        return self._void_service().preview(ref, payload, now=now, context_factory=context_factory)
+    def preview_void(self, ref, payload, *, now, preview_retainer):
+        """Read-only withdrawal preview at ``now``, the request's one clock reading."""
+        return self._void_service().preview(ref, payload, now=now, preview_retainer=preview_retainer)
 
     def _void_service(self):
         return WorkbenchReportVoidService(self.ledger, self.commands, self.actor_provider, self.clock)
@@ -118,63 +114,77 @@ class WorkbenchProductionReportService:
             self.ledger,
             read.ledger_scope,
             read.items,
-            self._actor(),
+            "" if collect_preview_deltas else self._actor(),
             operation_refs=read.operation_refs,
             before=read.before,
             closed_out=read.closed_out,
             parsed_times=read.parsed_times,
             now=read.evaluated_at,
             supplement_targets=read.supplement_targets,
-            from_file=True,
             resources=read.reads.resources,
             dependencies=read.reads.dependencies,
             read_later=partial(read_at_stamp, read.ledger_scope.conn, read.reads.stamp),
             collect_preview_deltas=collect_preview_deltas,
         )
 
-    def prepare_loaded_batch(
+    def prepare_outsourcing_arrival_reports(
         self,
         ledger_scope: ExecutionLedgerReadScope,
-        items: List[Dict[str, Any]],
         *,
         operation_refs: Sequence[str],
+        actual_start: str,
+        actual_end: str,
+        completed_quantity: int,
+        declared_operator: str,
+        actor: str,
         before: Dict[str, Any],
         parsed_times: Dict[str, datetime],
         dependencies: Optional[ReportDependencies],
         now: datetime,
     ) -> PreparedReportBatch:
-        """Prepare an outsourcing arrival's new completion reports ``items`` inside ``ledger_scope``'s read snapshot
-        on facts the caller already loaded, without loading them again; what the check needs besides is read on first
-        use. Their operations are external: they name no machine or operator to preload and check.
-
-        ``items`` passed ``normalize_items`` (with ``parsed_times``) and ``operation_refs`` aligns with them row by row.
-        ``before`` is ``self.ledger.load`` of those operations in ``ledger_scope``, with history; a caller may snapshot
-        it for its write ticket before preparing. ``dependencies`` hands over the routes the caller already read, if any.
-        ``now`` is the arrival's own judgment time, the one clock reading its preview or confirmation took."""
-        return prepare_report_batch(
+        """Prepare an outsourcing arrival's completion reports directly from typed scalars inside ``ledger_scope``'s
+        read snapshot on facts the caller already loaded, without re-normalizing sparse items or synthesizing task
+        refs. ``actor`` is ``""`` for read-only preview and the validated local operator for confirmation."""
+        return prepare_outsourcing_batch(
             self.ledger,
             ledger_scope,
-            items,
-            self._actor(),
             operation_refs=operation_refs,
+            actual_start=actual_start,
+            actual_end=actual_end,
+            completed_quantity=completed_quantity,
+            declared_operator=declared_operator,
+            actor=actor,
             before=before,
             closed_out=self.ledger.closed_out_operation_refs(ledger_scope, before),
             parsed_times=parsed_times,
-            now=now,
-            supplement_targets=[None] * len(items),
-            from_file=False,
-            resources=ReportResourceValidator(self.conn),
             dependencies=dependencies,
-            read_later=read_now,
+            now=now,
         )
 
-    def execute(self, action, ref, payload, *, request_key, admit_context):
+    def execute(self, action, ref, payload, *, request_key, preview_admitter=None):
         if action == "report_void":
-            return self._void_service().execute(ref, payload, request_key=request_key, admit_context=admit_context)
+            if (
+                preview_admitter is None
+                or type(payload) is not dict
+                or set(payload) != {"preview_ref"}
+                or type(payload["preview_ref"]) is not str
+            ):
+                reject("只能确认刚才查看过影响的那次撤销，请重新查看撤销影响。", status=400)
+            return self._void_service().execute(
+                ref,
+                payload["preview_ref"],
+                request_key=request_key,
+                preview_admitter=preview_admitter,
+            )
+        baseline = None
+        report_payload = payload
+        if action == "create":
+            baseline, report_payload = admit_create_command_input(ref, payload)
         parsed_times = {}
-        items = normalize_items([{"action": action, "ref": ref, "payload": payload}], parsed_times=parsed_times)
+        items = normalize_items([{"action": action, "ref": ref, "payload": report_payload}], parsed_times=parsed_times)
+        receipt_ref = uuid.uuid4().hex
 
-        def guard(ticket):
+        def guard():
             item = items[0]
             with self.ledger.read_snapshot() as ledger_scope:
                 if action == "create":
@@ -193,13 +203,38 @@ class WorkbenchProductionReportService:
                     )
                 before_facts = self.ledger.load(ledger_scope, [operation_ref])
                 closed_out = self.ledger.closed_out_operation_refs(ledger_scope, before_facts)
-                # ① 404 与 ② 不可逆永久禁令（结案批次禁止新增、已撤销报工禁止补齐/更正）先于事实核票；
-                # 随正式计划换版变化的安排检查留在核票之后的 _BatchRows.add，保住旧票复提先返 409 stale_write。
+                # ① 404 与 ② 不可逆永久禁令（结案批次禁止新增、已撤销报工禁止补齐/更正）先于 5 标量实绩摘要核对。
                 target = admit_report_target(
                     item, operation_ref, before_facts, closed_out, supplement_target=None, from_file=False
                 )
-                ticket.confirm(self.ledger.fact_snapshot(before_facts, operation_ref))
-                return prepare_admitted_report(
+                if baseline is not None:
+                    if (
+                        baseline.report_ref is not None
+                        and self.ledger.repo.report_header(report_ref=baseline.report_ref) is not None
+                    ):
+                        raise WorkbenchCommandRejected(
+                            "request_key_conflict",
+                            "这条报工已经提交，请刷新页面核对最新记录。",
+                            409,
+                            row_number=1,
+                        )
+                    before_proj = project_loaded_operation(before_facts, operation_ref)
+                    actual_pause_ref = None if before_proj.open_pause is None else before_proj.open_pause.pause_ref
+                    if (
+                        before_proj.current_task_ref != baseline.task_ref
+                        or before_proj.execution_state != baseline.execution_state
+                        or len(before_proj.reports) != baseline.active_report_count
+                        or before_proj.known_completed_quantity != baseline.known_completed_quantity
+                        or before_proj.unknown_record_count != baseline.unknown_quantity_count
+                        or actual_pause_ref != baseline.open_pause_ref
+                    ):
+                        raise WorkbenchCommandRejected(
+                            "stale_write",
+                            "这道工序的报工实绩或暂停状态已变化，请刷新页面核对后再报工。",
+                            409,
+                            row_number=1,
+                        )
+                prepared = prepare_admitted_report(
                     self.ledger,
                     ledger_scope,
                     item,
@@ -211,15 +246,16 @@ class WorkbenchProductionReportService:
                     parsed_times=parsed_times,
                     now=self.clock(),
                 )
+                if baseline is not None and baseline.report_ref is not None and prepared.appended:
+                    prepared.appended[0]["report_ref"] = baseline.report_ref
+                    prepared.rows[0]["report_ref"] = baseline.report_ref
+                return prepared
 
         return self.commands.execute(
-            request_key=request_key,
             action="execution." + action,
-            context_ref=ref,
-            normalized_input=items,
-            admit_ticket=lambda: admit_context(ref, action),
             guard=guard,
-            mutate=self._mutate(request_key),
+            mutate=self._mutate(request_key, receipt_ref),
+            receipt_ref=receipt_ref,
         )
 
     @staticmethod
@@ -232,49 +268,46 @@ class WorkbenchProductionReportService:
         preview_ref,
         *,
         request_key,
-        admit_preview,
+        retained,
+        confirm_live: Callable[[], Any],
         read_items: Callable[[Any, Any], ReadReportFileBatch],
         prepare_items: Callable[[ReadReportFileBatch], PreparedReportBatch],
         admission: Callable[[], ContextManager],
         read_snapshot: Callable[[], ContextManager],
     ):
-        """Replay before admitting the retained preview, with the same intent hash.
+        """Confirm a retained file import preview under ``execute_prefetched``.
 
-        ``admit_preview()`` resolves and validates the preview ticket once in Step 0 before prefetch or write lock.
-        Inside the read slot ``admission()``, ``read_items(scope, value)`` reads the file's rows in one read snapshot
-        (``read_snapshot()``) from that admitted value without re-resolving the token registry, and
-        ``prepare_items(read)`` prepares them after it; the write lock re-checks only that the ticket is live and
-        commits while the database is unchanged since the read. Permanent refs are assigned during preparation, while
-        recording times are stamped at commit.
-        """
+        Inside the read slot ``admission()``, ``read_items(scope, retained)`` reads the file's rows in one read
+        snapshot (``read_snapshot()``), and ``prepare_items(read)`` prepares them after it; the write lock re-checks
+        ``confirm_live()`` and commits while the database is unchanged since the read."""
         self._batch_context(preview_ref)
-        intent = {"preview_ref": preview_ref}
+        receipt_ref = uuid.uuid4().hex
 
-        def prefetch(ticket):
+        def prefetch():
             with admission():
                 with read_snapshot() as scope:
-                    read = read_items(scope, ticket.value)
+                    read = read_items(scope, retained)
                 return prepare_items(read), read.reads.stamp
 
+        def confirm_in_lock(_prepared):
+            confirm_live()
+
         return self.commands.execute_prefetched(
-            request_key=request_key,
             action="execution.import_confirm",
-            context_ref=preview_ref,
-            normalized_input=intent,
-            admit_ticket=admit_preview,
             prefetch=prefetch,
-            confirm_in_lock=lambda ticket: ticket.confirm_live(),
-            mutate=self._mutate(request_key),
+            confirm_in_lock=confirm_in_lock,
+            mutate=self._mutate(request_key, receipt_ref),
+            receipt_ref=receipt_ref,
         )
 
-    def _mutate(self, request_key):
+    def _mutate(self, request_key, receipt_ref):
         def mutate(prepared: PreparedReportBatch):
             # 全部行都与已存报工相同（如导出原表重传）时不分配单号、不写报工，也不归约执行状态。
             result = commit_prepared_reports(
                 self.conn,
                 prepared,
                 request_key=request_key,
-                receipt_ref=current_command_receipt_ref(),
+                receipt_ref=receipt_ref,
                 now=self.clock(),
             )
             return WorkbenchCommandOutcome("committed" if prepared.appended else "unchanged", result)

@@ -15,14 +15,15 @@ from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
 from .operator_machine_permissions import register_operator_machine_routes
-from .read_context import current_snapshot_time, rebind_read_snapshot, unbound_snapshot
 from .request_json import preview_confirm_body, read_upload_file, read_upload_form
+from .request_params import current_snapshot_time
 from .resource_action_context import (
     BODY,
     CONFIRM_MISMATCH_MESSAGE,
     EXPIRED_MESSAGE,
     PREVIEW_SCOPE,
     STALE_REF_MESSAGE,
+    admit_action_preview_record,
     import_issues_response,
     issue_preview,
     json_body,
@@ -30,8 +31,7 @@ from .resource_action_context import (
     retained_import_preview,
     scope_input,
 )
-from .resource_file_exports import resource_export, resource_export_preview, resource_template
-from .write_context import admit_action_preview
+from .resource_file_exports import resource_export, resource_template
 
 _MISMATCH_MESSAGE = "预检结果和这次操作或这条记录对不上，数据没有改动。请点「重新预检」。"
 
@@ -39,20 +39,20 @@ _MISMATCH_MESSAGE = "预检结果和这次操作或这条记录对不上，数�
 @read_endpoint
 def resource_bulk_preview(kind):
     action_kind(kind)
-    body = json_body({"action", "refs", "scope", "snapshot_ref"}, {"page_size"})
+    body = json_body({"action", "refs", "scope"})
     if body["action"] != "delete":
         raise WorkbenchCommandRejected(
             "invalid_input", "批量操作只支持删除选中的记录，这次没有改动任何记录。请先勾选要删除的记录。", 400
         )
-    page_request, query_scope, token = scope_input(kind, body)
+    page_request = scope_input(kind, body)
+    as_of = current_snapshot_time()
     reader = WorkbenchResourceQueryService(g.db, kind, current_app.logger)
-    with reader.read_snapshot() as scope:
-        snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), token)
+    with reader.read_snapshot():
         preview = WorkbenchResourceBulkService(g.db, kind, current_app.logger, reader=reader).preview_delete(
             body["refs"], scope=page_request
         )
         data = issue_preview(kind, preview)
-    return query_success(data, snapshot)
+    return query_success(data, as_of)
 
 
 def _upload(kind):
@@ -77,7 +77,7 @@ def _upload(kind):
 
 
 def _import_response(kind, preview, as_of):
-    return query_success(issue_preview(kind, preview), unbound_snapshot(as_of), preview.as_dict()["notices"])
+    return query_success(issue_preview(kind, preview), as_of)
 
 
 @read_endpoint
@@ -116,21 +116,17 @@ def resource_action_confirm(kind, action):
     action_kind(kind)
     body = preview_confirm_body(BODY, stale_ref=STALE_REF_MESSAGE, mismatch=CONFIRM_MISMATCH_MESSAGE)
     ref, operation = body["input"]["preview_ref"], kind + "." + action
+    preview = admit_action_preview_record(
+        PREVIEW_SCOPE,
+        ref,
+        operation,
+        stale_message=EXPIRED_MESSAGE,
+        mismatch_message=_MISMATCH_MESSAGE,
+    )
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
         action=operation,
-        context_ref=ref,
-        normalized_input={"preview_ref": ref},
-        admit_ticket=lambda: admit_action_preview(
-            PREVIEW_SCOPE,
-            ref,
-            operation,
-            body["write_token"],
-            expired_message=EXPIRED_MESSAGE,
-            mismatch_message=_MISMATCH_MESSAGE,
-        ),
-        guard=lambda ticket: ticket.confirm_live(),
-        mutate=lambda preview: _apply(kind, action, preview),
+        guard=lambda: preview,
+        mutate=lambda current_preview: _apply(kind, action, current_preview),
     )
     return json_response(outcome)
 
@@ -151,6 +147,5 @@ def register_resource_action_routes(bp):
             defaults={"action": action},
             methods=["POST"],
         )
-    bp.add_url_rule(base + "/exports/<kind>/preview", view_func=resource_export_preview, methods=["POST"])
-    bp.add_url_rule(base + "/exports/<kind>", view_func=resource_export, methods=["GET"])
+    bp.add_url_rule(base + "/exports/<kind>", view_func=resource_export, methods=["POST"])
     bp.add_url_rule(base + "/templates/<kind>", view_func=resource_template, methods=["GET"])

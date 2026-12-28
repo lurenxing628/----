@@ -12,7 +12,6 @@ from core.services.workbench.facts.run_input_readonly import candidate_read_snap
 from data.repositories.operation_execution_progress_repo import OperationExecutionProgressRepository
 from data.repositories.workbench_batch_membership_repo import WorkbenchBatchMembershipRepository
 
-_BULK_CONTEXT_REF = "batch:bulk_pin"
 MAX_PIN_ACTION_REFS = 100
 
 PIN_BLOCKER_MESSAGES: Mapping[str, str] = {
@@ -222,12 +221,8 @@ class WorkbenchBatchPinService:
             )
 
         return self.commands.execute(
-            request_key=request_key,
             action="batch.pin",
-            context_ref=batch_ref,
-            normalized_input={"pinned": pinned},
-            admit_ticket=lambda: None,
-            guard=lambda _ticket: self._guard_targets((batch_ref,), pinned=pinned),
+            guard=lambda: self._guard_targets((batch_ref,), pinned=pinned),
             mutate=mutate,
         )
 
@@ -243,11 +238,7 @@ class WorkbenchBatchPinService:
             )
 
         return self.commands.execute(
-            request_key=request_key,
             action="batch.bulk_pin",
-            context_ref=_BULK_CONTEXT_REF,
-            normalized_input={"refs": list(refs), "pinned": pinned},
-            admit_ticket=lambda: None,
-            guard=lambda _ticket: self._guard_targets(refs, pinned=pinned),
+            guard=lambda: self._guard_targets(refs, pinned=pinned),
             mutate=mutate,
         )

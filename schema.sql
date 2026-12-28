@@ -6,7 +6,7 @@ CREATE TABLE SchemaVersion (
     version     INTEGER NOT NULL,
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-INSERT INTO SchemaVersion (id, version) VALUES (1, 57);
+INSERT INTO SchemaVersion (id, version) VALUES (1, 58);
 CREATE TABLE Operators (
     operator_id     TEXT PRIMARY KEY NOT NULL CHECK(typeof(operator_id) = 'text' AND length(operator_id) > 0 AND instr(operator_id, char(0)) = 0 AND trim(operator_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = operator_id),
     name            TEXT NOT NULL,
@@ -164,7 +164,6 @@ CREATE TABLE BatchOperations (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     op_code         TEXT NOT NULL UNIQUE CHECK(typeof(op_code) = 'text' AND length(op_code) > 0 AND instr(op_code, char(0)) = 0 AND trim(op_code, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = op_code),
     batch_id        TEXT NOT NULL,
-    piece_id        TEXT CHECK(piece_id IS NULL OR (typeof(piece_id) = 'text' AND length(piece_id) > 0 AND instr(piece_id, char(0)) = 0 AND trim(piece_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = piece_id)),
     seq             INTEGER NOT NULL CHECK(typeof(seq) = 'integer' AND seq BETWEEN 1 AND 9007199254740991),
     op_type_id      TEXT,
     op_type_name    TEXT NOT NULL CHECK(typeof(op_type_name) = 'text' AND instr(op_type_name, char(0)) = 0 AND length(trim(op_type_name, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) > 0),
@@ -210,8 +209,12 @@ CREATE TABLE ScheduleHistory (
     operation_effort_json        TEXT,
     plan_start_time              TEXT NOT NULL,
     plan_end_time                TEXT NOT NULL,
-    end_includes_point           INTEGER NOT NULL CHECK(end_includes_point IN (0, 1))
+    end_includes_point           INTEGER NOT NULL CHECK(end_includes_point IN (0, 1)),
+    receipt_ref                  TEXT NOT NULL CHECK(length(receipt_ref) = 32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
+    committed_at_utc             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+CREATE INDEX idx_sh_adopted_desc ON ScheduleHistory(adopted_at DESC, version DESC, plan_ref, source_kind, source_ref, run_ref, draft_ref, baseline_version, baseline_ref, declared_operator, schedule_time, committed_at_utc, receipt_ref, request_key);
+CREATE INDEX idx_sh_source ON ScheduleHistory(source_kind, source_ref);
 CREATE TABLE Schedule (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     version            INTEGER NOT NULL,
@@ -226,7 +229,6 @@ CREATE TABLE Schedule (
     is_point_event     INTEGER NOT NULL,
     batch_id           TEXT NOT NULL,
     batch_priority     TEXT NOT NULL CHECK(batch_priority IN ('normal', 'urgent', 'critical')),
-    piece_id           TEXT,
     seq                INTEGER NOT NULL CHECK(typeof(seq) = 'integer' AND seq BETWEEN 1 AND 9007199254740991),
     op_type_name       TEXT NOT NULL,
     op_type_ref        TEXT,
@@ -238,7 +240,6 @@ CREATE TABLE Schedule (
     remaining_quantity INTEGER,
     batch_quantity     INTEGER,
     quantity_basis     TEXT NOT NULL CHECK(quantity_basis IN ('run_admission', 'trial_creation')),
-    quantity_reason    TEXT,
     machine_id         TEXT,
     machine_ref        TEXT,
     machine_label      TEXT,
@@ -309,9 +310,7 @@ CREATE TABLE SystemJobState (
 CREATE INDEX idx_batches_part_no ON Batches(part_no);
 CREATE INDEX idx_batches_priority ON Batches(priority);
 CREATE INDEX idx_batches_due_date ON Batches(due_date);
-CREATE INDEX idx_batch_operations_batch ON BatchOperations(batch_id);
-CREATE UNIQUE INDEX idx_batch_ops_whole_unique ON BatchOperations(batch_id, seq) WHERE piece_id IS NULL;
-CREATE UNIQUE INDEX idx_batch_ops_piece_unique ON BatchOperations(batch_id, seq, piece_id) WHERE piece_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_batch_ops_batch_seq_unique ON BatchOperations(batch_id, seq);
 CREATE INDEX idx_batches_plan_code ON Batches(plan_code) WHERE plan_code IS NOT NULL;
 CREATE INDEX idx_schedule_machine ON Schedule(machine_id);
 CREATE INDEX idx_schedule_operator ON Schedule(operator_id);
@@ -344,8 +343,12 @@ CREATE TABLE BatchMaterials (
     id                       INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id                 TEXT NOT NULL,
     material_id              TEXT NOT NULL,
-    required_qty             REAL NOT NULL CHECK(typeof(required_qty) IN ('integer', 'real') AND required_qty > 0 AND required_qty <= 9007199254740991),
-    available_qty            REAL NOT NULL DEFAULT 0 CHECK(typeof(available_qty) IN ('integer', 'real') AND available_qty >= 0 AND available_qty <= 9007199254740991),
+    required_micro INTEGER NOT NULL CHECK(typeof(required_micro) = 'integer' AND required_micro >= 0 AND required_micro < 1000000000000000),
+    required_rem INTEGER NOT NULL DEFAULT 0 CHECK(typeof(required_rem) = 'integer' AND required_rem >= 0),
+    required_den INTEGER NOT NULL DEFAULT 1 CHECK(typeof(required_den) = 'integer' AND required_den BETWEEN 1 AND 9007199254740991) CHECK(required_rem < required_den AND (required_rem > 0 OR required_den = 1) AND (required_micro > 0 OR required_rem > 0)),
+    available_micro INTEGER NOT NULL DEFAULT 0 CHECK(typeof(available_micro) = 'integer' AND available_micro >= 0 AND available_micro < 1000000000000000),
+    available_rem INTEGER NOT NULL DEFAULT 0 CHECK(typeof(available_rem) = 'integer' AND available_rem >= 0),
+    available_den INTEGER NOT NULL DEFAULT 1 CHECK(typeof(available_den) = 'integer' AND available_den BETWEEN 1 AND 9007199254740991) CHECK(available_rem < available_den AND (available_rem > 0 OR available_den = 1)),
     ready_status             TEXT NOT NULL DEFAULT 'no' CHECK(ready_status IN ('yes', 'no', 'partial')),
     reviewed_batch_quantity  INTEGER,
     quantity_review_required INTEGER NOT NULL DEFAULT 0,
@@ -358,6 +361,54 @@ CREATE INDEX idx_schedule_version_page ON Schedule(version, start_us ASC, id ASC
 CREATE INDEX idx_schedule_version_span ON Schedule(version, end_us, start_us);
 CREATE INDEX idx_schedule_version_batch ON Schedule(version, batch_id);
 CREATE INDEX idx_schedule_operation_ref_version ON Schedule(operation_ref, version);
+CREATE TABLE BatchExternalContexts (
+            operation_id INTEGER PRIMARY KEY,
+            part_no TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(typeof(sequence) = 'integer' AND sequence BETWEEN 1 AND 9007199254740991),
+            template_operation_id INTEGER, template_status TEXT,
+            group_id TEXT,
+            start_sequence INTEGER CHECK(start_sequence IS NULL OR (typeof(start_sequence) = 'integer' AND start_sequence BETWEEN 1 AND 9007199254740991)),
+            end_sequence INTEGER CHECK(end_sequence IS NULL OR (typeof(end_sequence) = 'integer' AND end_sequence BETWEEN 1 AND 9007199254740991)),
+            merge_mode TEXT CHECK(merge_mode IS NULL OR merge_mode IN ('separate', 'merged')),
+            total_us INTEGER CHECK(total_us IS NULL OR (typeof(total_us) = 'integer' AND total_us BETWEEN 1 AND 3153600000000000)), supplier_id TEXT, group_ref TEXT,
+            template_operation_ref TEXT,
+            origin TEXT NOT NULL CHECK(origin IN ('template_copy', 'instance_copy')),
+            captured_at TEXT NOT NULL,
+            CHECK ((start_sequence IS NULL) = (end_sequence IS NULL) AND (start_sequence IS NULL OR start_sequence <= end_sequence)),
+            FOREIGN KEY(operation_id) REFERENCES BatchOperations(id) ON DELETE CASCADE);
+CREATE TABLE BatchMaterialStages (
+            requirement_id INTEGER PRIMARY KEY REFERENCES BatchMaterials(id) ON DELETE CASCADE,
+            operation_id INTEGER NOT NULL REFERENCES BatchOperations(id) ON DELETE RESTRICT);
+CREATE INDEX idx_material_stage_operation ON BatchMaterialStages(operation_id);
+CREATE TRIGGER batch_material_stages_same_batch_insert
+            BEFORE INSERT ON BatchMaterialStages
+            WHEN (SELECT batch_id FROM BatchMaterials WHERE id = NEW.requirement_id)
+              <> (SELECT batch_id FROM BatchOperations WHERE id = NEW.operation_id)
+            BEGIN SELECT RAISE(ABORT, 'material stage must bind requirement and operation of the same batch'); END;
+CREATE TRIGGER batch_material_stages_same_batch_update
+            BEFORE UPDATE OF requirement_id, operation_id ON BatchMaterialStages
+            WHEN (SELECT batch_id FROM BatchMaterials WHERE id = NEW.requirement_id)
+              <> (SELECT batch_id FROM BatchOperations WHERE id = NEW.operation_id)
+            BEGIN SELECT RAISE(ABORT, 'material stage must bind requirement and operation of the same batch'); END;
+CREATE TABLE BatchMaterialArrivals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            requirement_id INTEGER NOT NULL REFERENCES BatchMaterials(id) ON DELETE CASCADE,
+            arrival_date TEXT NOT NULL,
+            qty_micro INTEGER NOT NULL CHECK(typeof(qty_micro) = 'integer' AND qty_micro >= 0 AND qty_micro < 1000000000000000),
+    qty_rem INTEGER NOT NULL DEFAULT 0 CHECK(typeof(qty_rem) = 'integer' AND qty_rem >= 0),
+    qty_den INTEGER NOT NULL DEFAULT 1 CHECK(typeof(qty_den) = 'integer' AND qty_den BETWEEN 1 AND 9007199254740991) CHECK(qty_rem < qty_den AND (qty_rem > 0 OR qty_den = 1) AND (qty_micro > 0 OR qty_rem > 0)),
+            origin_id INTEGER CHECK(origin_id IS NULL OR (typeof(origin_id) = 'integer' AND origin_id > 0)));
+CREATE INDEX idx_material_arrival_requirement ON BatchMaterialArrivals(requirement_id);
+CREATE TABLE BatchQuantitySplits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_batch_id TEXT NOT NULL REFERENCES Batches(batch_id),
+            child_batch_id TEXT NOT NULL UNIQUE REFERENCES Batches(batch_id),
+            original_quantity INTEGER NOT NULL CHECK(typeof(original_quantity) = 'integer' AND original_quantity BETWEEN 1 AND 9007199254740991),
+            split_quantity INTEGER NOT NULL CHECK(typeof(split_quantity) = 'integer' AND split_quantity BETWEEN 1 AND 9007199254740991),
+            allocation_date TEXT NOT NULL CHECK(allocation_date >= '0001-01-01' AND date(allocation_date, '+0 days') IS allocation_date),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(split_quantity < original_quantity),
+            CHECK(source_batch_id <> child_batch_id));
+CREATE INDEX idx_batch_quantity_splits_source ON BatchQuantitySplits(source_batch_id);
 CREATE TABLE WorkbenchEntityRefs (
         ref TEXT PRIMARY KEY NOT NULL CHECK(length(ref) = 48 AND ref NOT GLOB '*[^0-9a-f]*'),
         kind TEXT NOT NULL,
@@ -366,19 +417,9 @@ CREATE TABLE WorkbenchEntityRefs (
         active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
         created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
-CREATE TABLE WorkbenchCommandReceipts (
-        request_key TEXT PRIMARY KEY NOT NULL CHECK(length(request_key) BETWEEN 16 AND 128),
-        receipt_ref TEXT NOT NULL UNIQUE CHECK(length(receipt_ref) = 32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
-        action TEXT NOT NULL,
-        context_ref TEXT NOT NULL,
-        outcome_json TEXT NOT NULL,
-        input_json TEXT NOT NULL,
-        committed_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    );
 CREATE UNIQUE INDEX idx_workbench_refs_active_key ON WorkbenchEntityRefs(kind, entity_key) WHERE active = 1;
 CREATE INDEX idx_workbench_refs_kind ON WorkbenchEntityRefs(kind, active);
 CREATE INDEX idx_workbench_batch_materials_material ON BatchMaterials(material_id);
-CREATE INDEX idx_wb_command_receipts_committed ON WorkbenchCommandReceipts(committed_at_utc, request_key);
 CREATE TRIGGER wb_ref_part_insert AFTER INSERT ON "Parts" BEGIN
             INSERT INTO WorkbenchEntityRefs(ref, kind, entity_key)
                 VALUES(lower(hex(randomblob(24))), 'part', CAST(NEW."part_no" AS TEXT));
@@ -479,13 +520,109 @@ CREATE TRIGGER wb_ref_batch_insert AFTER INSERT ON "Batches" BEGIN
             INSERT INTO WorkbenchEntityRefs(ref, kind, entity_key)
                 VALUES(lower(hex(randomblob(24))), 'batch', CAST(NEW."batch_id" AS TEXT));
         END;
-CREATE TRIGGER wb_ref_batch_update AFTER UPDATE ON "Batches" BEGIN
+CREATE TRIGGER wb_ref_batch_update AFTER UPDATE OF "batch_id", "part_no", "part_name", "quantity", "due_date", "priority", "ready_status", "ready_date", "remark", "created_at", "updated_at", "plan_code" ON "Batches" BEGIN
             UPDATE WorkbenchEntityRefs SET entity_key = CAST(NEW."batch_id" AS TEXT), revision = revision + 1
                 WHERE kind = 'batch' AND entity_key = CAST(OLD."batch_id" AS TEXT) AND active = 1;
         END;
 CREATE TRIGGER wb_ref_batch_delete AFTER DELETE ON "Batches" BEGIN
             UPDATE WorkbenchEntityRefs SET active = 0, revision = revision + 1
                 WHERE kind = 'batch' AND entity_key = CAST(OLD."batch_id" AS TEXT) AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchoperations_insert AFTER INSERT ON "BatchOperations" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = NEW."batch_id" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchoperations_update AFTER UPDATE ON "BatchOperations" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (OLD."batch_id", NEW."batch_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchoperations_delete AFTER DELETE ON "BatchOperations" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = OLD."batch_id" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterials_insert AFTER INSERT ON "BatchMaterials" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = NEW."batch_id" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterials_update AFTER UPDATE ON "BatchMaterials" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (OLD."batch_id", NEW."batch_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterials_delete AFTER DELETE ON "BatchMaterials" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = OLD."batch_id" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchquantitysplits_insert AFTER INSERT ON "BatchQuantitySplits" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (NEW."source_batch_id", NEW."child_batch_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchquantitysplits_update AFTER UPDATE ON "BatchQuantitySplits" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (OLD."source_batch_id", OLD."child_batch_id", NEW."source_batch_id", NEW."child_batch_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchquantitysplits_delete AFTER DELETE ON "BatchQuantitySplits" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (OLD."source_batch_id", OLD."child_batch_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_partoperations_insert AFTER INSERT ON "PartOperations" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'part' AND entity_key = NEW."part_no" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_partoperations_update AFTER UPDATE OF "id", "part_no", "seq", "op_type_id", "op_type_name", "source", "supplier_id", "ext_us", "ext_group_id", "setup_us", "unit_us", "status", "created_at" ON "PartOperations" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'part' AND entity_key IN (OLD."part_no", NEW."part_no") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_partoperations_delete AFTER DELETE ON "PartOperations" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'part' AND entity_key = OLD."part_no" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_externalgroups_insert AFTER INSERT ON "ExternalGroups" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'part' AND entity_key = NEW."part_no" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_externalgroups_update AFTER UPDATE ON "ExternalGroups" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'part' AND entity_key IN (OLD."part_no", NEW."part_no") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_externalgroups_delete AFTER DELETE ON "ExternalGroups" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'part' AND entity_key = OLD."part_no" AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchexternalcontexts_insert AFTER INSERT ON "BatchExternalContexts" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = (SELECT "batch_id" FROM "BatchOperations" WHERE id = NEW."operation_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchexternalcontexts_update AFTER UPDATE ON "BatchExternalContexts" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (SELECT "batch_id" FROM "BatchOperations" WHERE id IN (OLD."operation_id", NEW."operation_id")) AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchexternalcontexts_delete AFTER DELETE ON "BatchExternalContexts" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = (SELECT "batch_id" FROM "BatchOperations" WHERE id = OLD."operation_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterialstages_insert AFTER INSERT ON "BatchMaterialStages" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = (SELECT "batch_id" FROM "BatchMaterials" WHERE id = NEW."requirement_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterialstages_update AFTER UPDATE ON "BatchMaterialStages" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (SELECT "batch_id" FROM "BatchMaterials" WHERE id IN (OLD."requirement_id", NEW."requirement_id")) AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterialstages_delete AFTER DELETE ON "BatchMaterialStages" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = (SELECT "batch_id" FROM "BatchMaterials" WHERE id = OLD."requirement_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterialarrivals_insert AFTER INSERT ON "BatchMaterialArrivals" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = (SELECT "batch_id" FROM "BatchMaterials" WHERE id = NEW."requirement_id") AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterialarrivals_update AFTER UPDATE ON "BatchMaterialArrivals" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key IN (SELECT "batch_id" FROM "BatchMaterials" WHERE id IN (OLD."requirement_id", NEW."requirement_id")) AND active = 1;
+        END;
+CREATE TRIGGER wb_ref_touch_batchmaterialarrivals_delete AFTER DELETE ON "BatchMaterialArrivals" BEGIN
+            UPDATE WorkbenchEntityRefs SET revision = revision + 1
+                WHERE kind = 'batch' AND entity_key = (SELECT "batch_id" FROM "BatchMaterials" WHERE id = OLD."requirement_id") AND active = 1;
         END;
 CREATE TABLE WorkbenchMachineGroups (
         group_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(group_id) = 'text' AND length(group_id) > 0 AND instr(group_id, char(0)) = 0 AND trim(group_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = group_id), name TEXT NOT NULL UNIQUE,
@@ -707,7 +844,6 @@ CREATE TABLE ScheduleDeferredOperations (
     batch_ref       TEXT NOT NULL,
     batch_id        TEXT NOT NULL,
     seq             INTEGER NOT NULL CHECK(typeof(seq) = 'integer' AND seq BETWEEN 1 AND 9007199254740991),
-    piece_id        TEXT CHECK(piece_id IS NULL OR (typeof(piece_id) = 'text' AND length(piece_id) > 0 AND instr(piece_id, char(0)) = 0 AND trim(piece_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = piece_id)),
     op_type_name    TEXT NOT NULL,
     op_type_ref     TEXT,
     op_type_label   TEXT,
@@ -718,7 +854,6 @@ CREATE TABLE ScheduleDeferredOperations (
     quantity        INTEGER,
     batch_quantity  INTEGER,
     quantity_basis  TEXT NOT NULL CHECK(quantity_basis IN ('run_admission', 'trial_creation')),
-    quantity_reason TEXT,
     supplier_id     TEXT,
     supplier_ref    TEXT,
     supplier_label  TEXT,
@@ -892,25 +1027,23 @@ CREATE TABLE OperationFinishEstimates (
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
         );
 CREATE TABLE WorkbenchRunJobs (
-            run_ref TEXT NOT NULL CHECK(length(run_ref)=48 AND run_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY, request_key TEXT NOT NULL UNIQUE,
+            run_ref TEXT NOT NULL CHECK(length(run_ref)=48 AND run_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY,
+            run_seq INTEGER NOT NULL UNIQUE CHECK(typeof(run_seq)='integer' AND run_seq>=1),
+            request_key TEXT NOT NULL UNIQUE,
             input_ref TEXT NOT NULL, normalized_input_json TEXT NOT NULL,
-            revisions_json TEXT NOT NULL, conditions_archive_json TEXT NOT NULL,
+            conditions_archive_json TEXT NOT NULL,
             execution_json TEXT NOT NULL, dispositions_json TEXT NOT NULL,
             accepted_at TEXT NOT NULL CHECK(typeof(accepted_at)='text' AND length(accepted_at)=26 AND accepted_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]' AND accepted_at>='0001-01-01T00:00:00.000000' AND strftime('%Y-%m-%dT%H:%M:%S', substr(accepted_at,1,19), '+0 seconds') IS substr(accepted_at,1,19)),
-            state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'complete', 'partial', 'failed', 'interrupted')),
-            executor_ref TEXT,
-            started_at TEXT CHECK(started_at IS NULL OR (typeof(started_at)='text' AND length(started_at)=26 AND started_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]' AND started_at>='0001-01-01T00:00:00.000000' AND strftime('%Y-%m-%dT%H:%M:%S', substr(started_at,1,19), '+0 seconds') IS substr(started_at,1,19))),
-            finished_at TEXT CHECK(finished_at IS NULL OR (typeof(finished_at)='text' AND length(finished_at)=26 AND finished_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]' AND finished_at>='0001-01-01T00:00:00.000000' AND strftime('%Y-%m-%dT%H:%M:%S', substr(finished_at,1,19), '+0 seconds') IS substr(finished_at,1,19))),
-            error_json TEXT,
-            CHECK((state='queued' AND executor_ref IS NULL
-                   AND started_at IS NULL AND finished_at IS NULL)
-               OR (state='running' AND executor_ref IS NOT NULL
-                   AND started_at IS NOT NULL AND finished_at IS NULL)
-               OR (state IN ('complete', 'partial', 'failed', 'interrupted') AND finished_at IS NOT NULL))
+            state TEXT NOT NULL CHECK(state IN ('complete', 'partial')),
+            started_at TEXT NOT NULL CHECK(typeof(started_at)='text' AND length(started_at)=26 AND started_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]' AND started_at>='0001-01-01T00:00:00.000000' AND strftime('%Y-%m-%dT%H:%M:%S', substr(started_at,1,19), '+0 seconds') IS substr(started_at,1,19)),
+            finished_at TEXT NOT NULL CHECK(typeof(finished_at)='text' AND length(finished_at)=26 AND finished_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]' AND finished_at>='0001-01-01T00:00:00.000000' AND strftime('%Y-%m-%dT%H:%M:%S', substr(finished_at,1,19), '+0 seconds') IS substr(finished_at,1,19)),
+            selected_candidate_ref TEXT NOT NULL CHECK(length(selected_candidate_ref)=48 AND selected_candidate_ref NOT GLOB '*[^0-9a-f]*'),
+            baseline_plan_ref TEXT CHECK(baseline_plan_ref IS NULL OR (length(baseline_plan_ref)=48 AND baseline_plan_ref NOT GLOB '*[^0-9a-f]*')),
+            baseline_version INTEGER CHECK(baseline_version IS NULL OR (typeof(baseline_version)='integer' AND baseline_version>=1))
         );
 CREATE TABLE WorkbenchRunReceipts (
             receipt_ref TEXT NOT NULL CHECK(length(receipt_ref)=48 AND receipt_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY, run_ref TEXT NOT NULL UNIQUE,
-            state TEXT NOT NULL CHECK(state IN ('complete', 'partial', 'failed', 'interrupted')),
+            state TEXT NOT NULL CHECK(state IN ('complete', 'partial')),
             result_json TEXT NOT NULL, recorded_at TEXT NOT NULL,
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref)
         );
@@ -940,9 +1073,12 @@ CREATE TABLE WorkbenchRunCandidateTasks (
             FOREIGN KEY(candidate_ref) REFERENCES WorkbenchRunCandidates(candidate_ref),
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
         );
-CREATE INDEX idx_wb_run_state ON WorkbenchRunJobs(state,accepted_at,run_ref);
+CREATE INDEX idx_wb_run_result_time ON WorkbenchRunJobs(accepted_at DESC,run_ref DESC,state,run_seq,started_at,finished_at,selected_candidate_ref,baseline_version,baseline_plan_ref);
+CREATE INDEX idx_wb_run_result_seq ON WorkbenchRunJobs(run_seq DESC,run_ref,accepted_at,state,started_at,finished_at,selected_candidate_ref,baseline_version,baseline_plan_ref);
+CREATE INDEX idx_wb_run_state_time ON WorkbenchRunJobs(state,accepted_at DESC,run_ref DESC,run_seq);
 CREATE INDEX idx_wb_run_started ON WorkbenchRunJobs(started_at,run_ref);
 CREATE INDEX idx_wb_run_finished ON WorkbenchRunJobs(finished_at,run_ref);
+CREATE TRIGGER wb_runjobs_no_update BEFORE UPDATE ON WorkbenchRunJobs BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
 CREATE TRIGGER wb_runjobs_no_delete BEFORE DELETE ON WorkbenchRunJobs BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
 CREATE TRIGGER wb_runreceipts_no_update BEFORE UPDATE ON WorkbenchRunReceipts BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
 CREATE TRIGGER wb_runreceipts_no_delete BEFORE DELETE ON WorkbenchRunReceipts BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
@@ -950,25 +1086,13 @@ CREATE TRIGGER wb_runcandidates_no_update BEFORE UPDATE ON WorkbenchRunCandidate
 CREATE TRIGGER wb_runcandidates_no_delete BEFORE DELETE ON WorkbenchRunCandidates BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
 CREATE TRIGGER wb_runcandidatetasks_no_update BEFORE UPDATE ON WorkbenchRunCandidateTasks BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
 CREATE TRIGGER wb_runcandidatetasks_no_delete BEFORE DELETE ON WorkbenchRunCandidateTasks BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END;
-CREATE TRIGGER wb_run_admission_immutable
-        BEFORE UPDATE OF run_ref, request_key, input_ref, normalized_input_json, revisions_json, conditions_archive_json, execution_json, dispositions_json, accepted_at ON WorkbenchRunJobs WHEN NEW.run_ref IS NOT OLD.run_ref OR NEW.request_key IS NOT OLD.request_key OR NEW.input_ref IS NOT OLD.input_ref OR NEW.normalized_input_json IS NOT OLD.normalized_input_json OR NEW.revisions_json IS NOT OLD.revisions_json OR NEW.conditions_archive_json IS NOT OLD.conditions_archive_json OR NEW.execution_json IS NOT OLD.execution_json OR NEW.dispositions_json IS NOT OLD.dispositions_json OR NEW.accepted_at IS NOT OLD.accepted_at
-        BEGIN SELECT RAISE(ABORT,'run admission is immutable'); END;
-CREATE TRIGGER wb_run_state_transition
-        BEFORE UPDATE ON WorkbenchRunJobs WHEN
-        OLD.state IN ('complete', 'partial', 'failed', 'interrupted') OR
-        NOT (NEW.state=OLD.state
-             OR (OLD.state='queued' AND NEW.state IN ('running', 'interrupted'))
-             OR (OLD.state='running' AND NEW.state IN ('complete', 'partial', 'failed', 'interrupted')))
-        BEGIN SELECT RAISE(ABORT,'invalid run transition'); END;
 CREATE TABLE WorkbenchRunDecisionReadModels (
             run_ref TEXT NOT NULL CHECK(length(run_ref)=48 AND run_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY,
-            scope_json TEXT NOT NULL, header_json TEXT,
+            scope_json TEXT NOT NULL, header_json TEXT NOT NULL,
             context_json TEXT NOT NULL, memberships_json TEXT NOT NULL,
             calendar_json TEXT NOT NULL, official_json TEXT NOT NULL,
             official_arrangements_json TEXT NOT NULL, official_occupancy_json TEXT NOT NULL,
-            process_json TEXT, actual_background_json TEXT,
-            CHECK((header_json IS NULL AND process_json IS NULL AND actual_background_json IS NULL)
-                OR header_json IS NOT NULL),
+            process_json TEXT NOT NULL, actual_background_json TEXT NOT NULL,
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref));
 CREATE TABLE WorkbenchRunCandidateReadModels (
             candidate_ref TEXT NOT NULL CHECK(length(candidate_ref)=48 AND candidate_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY, run_ref TEXT NOT NULL,
@@ -1026,6 +1150,7 @@ CREATE INDEX idx_wb_run_candidate_model_run ON WorkbenchRunCandidateReadModels(r
 CREATE INDEX idx_wb_run_accepted ON WorkbenchRunJobs(accepted_at,run_ref);
 CREATE INDEX idx_wb_run_op_cat_batch ON WorkbenchRunOperationCatalog(run_ref, batch_ref);
 CREATE INDEX idx_wb_run_side_ops_alloc ON WorkbenchRunSideOperations(run_ref, side_key, allocation_state);
+CREATE TRIGGER wb_rundecisionreadmodels_no_update BEFORE UPDATE ON WorkbenchRunDecisionReadModels BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
 CREATE TRIGGER wb_rundecisionreadmodels_no_delete BEFORE DELETE ON WorkbenchRunDecisionReadModels BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
 CREATE TRIGGER wb_runcandidatereadmodels_no_update BEFORE UPDATE ON WorkbenchRunCandidateReadModels BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
 CREATE TRIGGER wb_runcandidatereadmodels_no_delete BEFORE DELETE ON WorkbenchRunCandidateReadModels BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
@@ -1037,9 +1162,6 @@ CREATE TRIGGER wb_runsideoperations_no_update BEFORE UPDATE ON WorkbenchRunSideO
 CREATE TRIGGER wb_runsideoperations_no_delete BEFORE DELETE ON WorkbenchRunSideOperations BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
 CREATE TRIGGER wb_runcatalogmachines_no_update BEFORE UPDATE ON WorkbenchRunCatalogMachines BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
 CREATE TRIGGER wb_runcatalogmachines_no_delete BEFORE DELETE ON WorkbenchRunCatalogMachines BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
-CREATE TRIGGER wb_rundecisionreadmodels_finish_once
-        BEFORE UPDATE ON WorkbenchRunDecisionReadModels WHEN OLD.header_json IS NOT NULL OR NEW.header_json IS NULL OR NEW.run_ref IS NOT OLD.run_ref OR NEW.scope_json IS NOT OLD.scope_json OR NEW.calendar_json IS NOT OLD.calendar_json OR NEW.official_arrangements_json IS NOT OLD.official_arrangements_json OR NEW.official_occupancy_json IS NOT OLD.official_occupancy_json
-        BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END;
 CREATE TABLE WorkbenchPlanImpacts (
             target_kind TEXT NOT NULL CHECK(target_kind IN ('run_candidate', 'trial_scenario')),
             target_ref TEXT NOT NULL,
@@ -1088,7 +1210,7 @@ CREATE TABLE WorkbenchTrialDrafts (
             row_count INTEGER NOT NULL CHECK(typeof(row_count)='integer' AND row_count>0),
             revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=1),
             status TEXT NOT NULL CHECK(status IN ('editing', 'discarded')),
-            validation_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             local_operator TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE
         );
 CREATE TABLE WorkbenchTrialRows (
@@ -1115,13 +1237,13 @@ CREATE TABLE WorkbenchTrialScenarios (
             FOREIGN KEY(draft_ref) REFERENCES WorkbenchTrialDrafts(draft_ref)
         );
 CREATE TABLE WorkbenchTrialScenarioRows (
-            row_ref TEXT NOT NULL CHECK(length(row_ref)=48 AND row_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY, task_ref TEXT NOT NULL CHECK(length(task_ref)=48 AND task_ref NOT GLOB '*[^0-9a-f]*') UNIQUE, scenario_ref TEXT NOT NULL,
+            scenario_ref TEXT NOT NULL,
             source_row_ref TEXT NOT NULL,
             ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>=0),
             operation_ref TEXT NOT NULL,
             current_json TEXT NOT NULL,
             payload_json TEXT NOT NULL,
-            UNIQUE(scenario_ref,source_row_ref), UNIQUE(scenario_ref,ordinal),
+            PRIMARY KEY(scenario_ref,source_row_ref), UNIQUE(scenario_ref,ordinal),
             FOREIGN KEY(scenario_ref) REFERENCES WorkbenchTrialScenarios(scenario_ref),
             FOREIGN KEY(source_row_ref) REFERENCES WorkbenchTrialRows(row_ref)
         );
@@ -1146,52 +1268,6 @@ CREATE TRIGGER wb_trial_transition BEFORE UPDATE ON WorkbenchTrialDrafts
 CREATE TRIGGER wb_trial_closed_rows BEFORE UPDATE ON WorkbenchTrialRows
         WHEN (SELECT status FROM WorkbenchTrialDrafts WHERE draft_ref=OLD.draft_ref)<>'editing'
         BEGIN SELECT RAISE(ABORT,'closed trial is immutable'); END;
-CREATE TABLE WorkbenchHistoryEntries (
-            entry_ref TEXT NOT NULL PRIMARY KEY,
-            timeline TEXT NOT NULL,
-            source_kind TEXT NOT NULL,
-            state TEXT NOT NULL,
-            occurred_at TEXT,
-            occurred_day TEXT,
-            occurred_us INTEGER CHECK(occurred_us IS NULL OR (typeof(occurred_us) = 'integer' AND occurred_us BETWEEN -62135596800000000 AND 253402300799999999)),
-            time_basis TEXT,
-            static_label TEXT,
-            run_ref TEXT,
-            candidate_ref TEXT,
-            scenario_ref TEXT,
-            draft_ref TEXT,
-            plan_ref TEXT,
-            plan_version INTEGER,
-            receipt_ref TEXT,
-            request_key TEXT NOT NULL UNIQUE,
-            baseline_plan_ref TEXT,
-            baseline_version INTEGER,
-            selected_candidate_ref TEXT,
-            selection_json TEXT NOT NULL,
-            times_json TEXT NOT NULL,
-            objective_json TEXT NOT NULL,
-            static_condition_digest TEXT CHECK(static_condition_digest IS NULL OR (typeof(static_condition_digest) = 'text' AND length(static_condition_digest) = 32 AND static_condition_digest NOT GLOB '*[^0-9a-f]*')),
-            default_7d_calendar_digest TEXT CHECK(default_7d_calendar_digest IS NULL OR (typeof(default_7d_calendar_digest) = 'text' AND length(default_7d_calendar_digest) = 32 AND default_7d_calendar_digest NOT GLOB '*[^0-9a-f]*')),
-            CHECK(
-                (timeline = 'run' AND source_kind = 'run'
-                 AND run_ref IS NOT NULL AND length(run_ref) = 48 AND run_ref NOT GLOB '*[^0-9a-f]*'
-                 AND entry_ref = 'run:' || run_ref
-                 AND ((state IN ('queued', 'running') AND receipt_ref IS NULL)
-                   OR (state IN ('complete', 'partial', 'failed', 'interrupted')
-                       AND receipt_ref IS NOT NULL AND length(receipt_ref) = 48
-                       AND receipt_ref NOT GLOB '*[^0-9a-f]*')))
-                OR
-                (timeline = 'official' AND source_kind IN ('candidate_adoption', 'trial_adoption') AND state = 'committed'
-                 AND plan_version IS NOT NULL AND plan_ref IS NOT NULL
-                 AND receipt_ref IS NOT NULL AND length(receipt_ref) = 32
-                 AND receipt_ref NOT GLOB '*[^0-9a-f]*'
-                 AND entry_ref = 'adoption:' || receipt_ref)
-            ),
-            FOREIGN KEY (plan_version) REFERENCES ScheduleHistory(version)
-        );
-CREATE INDEX idx_wb_history_timeline_order ON WorkbenchHistoryEntries(timeline, state, occurred_day, occurred_us, entry_ref);
-CREATE INDEX idx_wb_history_candidate_adoption ON WorkbenchHistoryEntries(candidate_ref) WHERE timeline = 'official' AND source_kind = 'candidate_adoption';
-CREATE INDEX idx_wb_history_scenario_adoption ON WorkbenchHistoryEntries(scenario_ref) WHERE timeline = 'official' AND source_kind = 'trial_adoption';
 CREATE TABLE WorkbenchCalibrationAdoptions (
             adoption_ref TEXT NOT NULL CHECK(length(adoption_ref)=48 AND adoption_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY,
             template_operation_ref TEXT NOT NULL REFERENCES WorkbenchEntityRefs(ref),
@@ -1241,7 +1317,7 @@ CREATE INDEX idx_wb_outsourcing_members_receipt ON WorkbenchOutsourcingMembers(o
 CREATE INDEX idx_wb_outsourcing_receipts_batch ON WorkbenchOutsourcingReceipts(batch_ref, outsourcing_ref);
 CREATE INDEX idx_wb_outsourcing_receipts_awaiting ON WorkbenchOutsourcingReceipts(outsourcing_ref, planned) WHERE confirmed_state != 'returned';
 CREATE INDEX idx_wb_outsourcing_receipts_returned ON WorkbenchOutsourcingReceipts(outsourcing_ref) WHERE confirmed_state = 'returned';
-CREATE INDEX idx_wb_outsourcing_external_ops ON BatchOperations(batch_id COLLATE NOCASE, piece_id COLLATE NOCASE, seq, id) WHERE source='external';
+CREATE INDEX idx_wb_outsourcing_external_ops ON BatchOperations(batch_id COLLATE NOCASE, seq, id) WHERE source='external';
 CREATE TABLE WorkbenchOutsourcingFacts (
             fact_ref TEXT NOT NULL CHECK(length(fact_ref)=48 AND fact_ref NOT GLOB '*[^0-9a-f]*') PRIMARY KEY, outsourcing_ref TEXT NOT NULL,
             sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence>0), previous_fact_ref TEXT,
@@ -1322,20 +1398,6 @@ CREATE TRIGGER wb_dashboard_state_identity BEFORE UPDATE ON WorkbenchDashboardSt
 CREATE TRIGGER wb_dashboard_history_no_update BEFORE UPDATE ON WorkbenchDashboardHistory BEGIN SELECT RAISE(ABORT,'dashboard evidence is permanent'); END;
 CREATE TRIGGER wb_dashboard_history_no_delete BEFORE DELETE ON WorkbenchDashboardHistory BEGIN SELECT RAISE(ABORT,'dashboard evidence is permanent'); END;
 CREATE TRIGGER wb_dashboard_states_no_delete BEFORE DELETE ON WorkbenchDashboardStates BEGIN SELECT RAISE(ABORT,'dashboard evidence is permanent'); END;
-CREATE TABLE BatchExternalContexts (
-            operation_id INTEGER PRIMARY KEY,
-            part_no TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(typeof(sequence) = 'integer' AND sequence BETWEEN 1 AND 9007199254740991),
-            template_operation_id INTEGER, template_status TEXT,
-            group_id TEXT,
-            start_sequence INTEGER CHECK(start_sequence IS NULL OR (typeof(start_sequence) = 'integer' AND start_sequence BETWEEN 1 AND 9007199254740991)),
-            end_sequence INTEGER CHECK(end_sequence IS NULL OR (typeof(end_sequence) = 'integer' AND end_sequence BETWEEN 1 AND 9007199254740991)),
-            merge_mode TEXT CHECK(merge_mode IS NULL OR merge_mode IN ('separate', 'merged')),
-            total_us INTEGER CHECK(total_us IS NULL OR (typeof(total_us) = 'integer' AND total_us BETWEEN 1 AND 3153600000000000)), supplier_id TEXT, group_ref TEXT,
-            template_operation_ref TEXT,
-            origin TEXT NOT NULL CHECK(origin IN ('template_copy', 'instance_copy')),
-            captured_at TEXT NOT NULL,
-            CHECK ((start_sequence IS NULL) = (end_sequence IS NULL) AND (start_sequence IS NULL OR start_sequence <= end_sequence)),
-            FOREIGN KEY(operation_id) REFERENCES BatchOperations(id) ON DELETE CASCADE);
 CREATE TABLE WorkbenchCalendarDefaults (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0), periods_json TEXT NOT NULL);
@@ -1353,37 +1415,6 @@ CREATE TRIGGER wb_machine_types_update AFTER UPDATE ON MachineOpTypes BEGIN
 CREATE TRIGGER wb_machine_types_delete AFTER DELETE ON MachineOpTypes BEGIN
             UPDATE WorkbenchEntityRefs SET revision=revision+1 WHERE active=1 AND ((kind='machine' AND entity_key=OLD.machine_id) OR (kind='op_type' AND entity_key=OLD.op_type_id));
         END;
-CREATE TABLE BatchMaterialStages (
-            requirement_id INTEGER PRIMARY KEY REFERENCES BatchMaterials(id) ON DELETE CASCADE,
-            operation_id INTEGER NOT NULL REFERENCES BatchOperations(id) ON DELETE RESTRICT);
-CREATE INDEX idx_material_stage_operation ON BatchMaterialStages(operation_id);
-CREATE TRIGGER batch_material_stages_same_batch_insert
-            BEFORE INSERT ON BatchMaterialStages
-            WHEN (SELECT batch_id FROM BatchMaterials WHERE id = NEW.requirement_id)
-              <> (SELECT batch_id FROM BatchOperations WHERE id = NEW.operation_id)
-            BEGIN SELECT RAISE(ABORT, 'material stage must bind requirement and operation of the same batch'); END;
-CREATE TRIGGER batch_material_stages_same_batch_update
-            BEFORE UPDATE OF requirement_id, operation_id ON BatchMaterialStages
-            WHEN (SELECT batch_id FROM BatchMaterials WHERE id = NEW.requirement_id)
-              <> (SELECT batch_id FROM BatchOperations WHERE id = NEW.operation_id)
-            BEGIN SELECT RAISE(ABORT, 'material stage must bind requirement and operation of the same batch'); END;
-CREATE TABLE BatchMaterialArrivals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            requirement_id INTEGER NOT NULL REFERENCES BatchMaterials(id) ON DELETE CASCADE,
-            arrival_date TEXT NOT NULL,
-            quantity REAL NOT NULL CHECK(typeof(quantity) IN ('integer', 'real') AND quantity > 0 AND quantity <= 9007199254740991));
-CREATE INDEX idx_material_arrival_requirement ON BatchMaterialArrivals(requirement_id);
-CREATE TABLE BatchQuantitySplits (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_batch_id TEXT NOT NULL REFERENCES Batches(batch_id),
-            child_batch_id TEXT NOT NULL UNIQUE REFERENCES Batches(batch_id),
-            original_quantity INTEGER NOT NULL CHECK(typeof(original_quantity) = 'integer' AND original_quantity BETWEEN 1 AND 9007199254740991),
-            split_quantity INTEGER NOT NULL CHECK(typeof(split_quantity) = 'integer' AND split_quantity BETWEEN 1 AND 9007199254740991),
-            allocation_date TEXT NOT NULL CHECK(allocation_date >= '0001-01-01' AND date(allocation_date, '+0 days') IS allocation_date),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            CHECK(split_quantity < original_quantity),
-            CHECK(source_batch_id <> child_batch_id));
-CREATE INDEX idx_batch_quantity_splits_source ON BatchQuantitySplits(source_batch_id);
 CREATE TABLE WorkbenchSourceRevisions (
         source_key TEXT PRIMARY KEY NOT NULL,
         revision INTEGER NOT NULL DEFAULT 1 CHECK(typeof(revision) = 'integer' AND revision >= 1)
@@ -1461,19 +1492,19 @@ CREATE TRIGGER wb_src_rev_batches_insert AFTER INSERT ON "Batches" BEGIN UPDATE 
 CREATE TRIGGER wb_src_rev_batches_update AFTER UPDATE ON "Batches" WHEN OLD."batch_id" IS NOT NEW."batch_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."part_name" IS NOT NEW."part_name" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."due_date" IS NOT NEW."due_date" OR OLD."priority" IS NOT NEW."priority" OR OLD."ready_status" IS NOT NEW."ready_status" OR OLD."ready_date" IS NOT NEW."ready_date" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" OR OLD."plan_code" IS NOT NEW."plan_code" OR OLD."pinned" IS NOT NEW."pinned" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batches'; END;
 CREATE TRIGGER wb_src_rev_batches_delete AFTER DELETE ON "Batches" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batches'; END;
 CREATE TRIGGER wb_src_rev_batchoperations_insert AFTER INSERT ON "BatchOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
-CREATE TRIGGER wb_src_rev_batchoperations_update AFTER UPDATE ON "BatchOperations" WHEN OLD."id" IS NOT NEW."id" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."source" IS NOT NEW."source" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."setup_us" IS NOT NEW."setup_us" OR OLD."unit_us" IS NOT NEW."unit_us" OR OLD."ext_us" IS NOT NEW."ext_us" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
+CREATE TRIGGER wb_src_rev_batchoperations_update AFTER UPDATE ON "BatchOperations" WHEN OLD."id" IS NOT NEW."id" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."source" IS NOT NEW."source" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."setup_us" IS NOT NEW."setup_us" OR OLD."unit_us" IS NOT NEW."unit_us" OR OLD."ext_us" IS NOT NEW."ext_us" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
 CREATE TRIGGER wb_src_rev_batchoperations_delete AFTER DELETE ON "BatchOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
 CREATE TRIGGER wb_src_rev_batchexternalcontexts_insert AFTER INSERT ON "BatchExternalContexts" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
 CREATE TRIGGER wb_src_rev_batchexternalcontexts_update AFTER UPDATE ON "BatchExternalContexts" WHEN OLD."operation_id" IS NOT NEW."operation_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."sequence" IS NOT NEW."sequence" OR OLD."template_operation_id" IS NOT NEW."template_operation_id" OR OLD."template_status" IS NOT NEW."template_status" OR OLD."group_id" IS NOT NEW."group_id" OR OLD."start_sequence" IS NOT NEW."start_sequence" OR OLD."end_sequence" IS NOT NEW."end_sequence" OR OLD."merge_mode" IS NOT NEW."merge_mode" OR OLD."total_us" IS NOT NEW."total_us" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."group_ref" IS NOT NEW."group_ref" OR OLD."template_operation_ref" IS NOT NEW."template_operation_ref" OR OLD."origin" IS NOT NEW."origin" OR OLD."captured_at" IS NOT NEW."captured_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
 CREATE TRIGGER wb_src_rev_batchexternalcontexts_delete AFTER DELETE ON "BatchExternalContexts" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
 CREATE TRIGGER wb_src_rev_batchmaterials_insert AFTER INSERT ON "BatchMaterials" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_materials'; END;
-CREATE TRIGGER wb_src_rev_batchmaterials_update AFTER UPDATE ON "BatchMaterials" WHEN OLD."id" IS NOT NEW."id" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."material_id" IS NOT NEW."material_id" OR OLD."required_qty" IS NOT NEW."required_qty" OR OLD."available_qty" IS NOT NEW."available_qty" OR OLD."ready_status" IS NOT NEW."ready_status" OR OLD."reviewed_batch_quantity" IS NOT NEW."reviewed_batch_quantity" OR OLD."quantity_review_required" IS NOT NEW."quantity_review_required" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_materials'; END;
+CREATE TRIGGER wb_src_rev_batchmaterials_update AFTER UPDATE ON "BatchMaterials" WHEN OLD."id" IS NOT NEW."id" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."material_id" IS NOT NEW."material_id" OR OLD."required_micro" IS NOT NEW."required_micro" OR OLD."required_rem" IS NOT NEW."required_rem" OR OLD."required_den" IS NOT NEW."required_den" OR OLD."available_micro" IS NOT NEW."available_micro" OR OLD."available_rem" IS NOT NEW."available_rem" OR OLD."available_den" IS NOT NEW."available_den" OR OLD."ready_status" IS NOT NEW."ready_status" OR OLD."reviewed_batch_quantity" IS NOT NEW."reviewed_batch_quantity" OR OLD."quantity_review_required" IS NOT NEW."quantity_review_required" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_materials'; END;
 CREATE TRIGGER wb_src_rev_batchmaterials_delete AFTER DELETE ON "BatchMaterials" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_materials'; END;
 CREATE TRIGGER wb_src_rev_batchmaterialstages_insert AFTER INSERT ON "BatchMaterialStages" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_stages'; END;
 CREATE TRIGGER wb_src_rev_batchmaterialstages_update AFTER UPDATE ON "BatchMaterialStages" WHEN OLD."requirement_id" IS NOT NEW."requirement_id" OR OLD."operation_id" IS NOT NEW."operation_id" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_stages'; END;
 CREATE TRIGGER wb_src_rev_batchmaterialstages_delete AFTER DELETE ON "BatchMaterialStages" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_stages'; END;
 CREATE TRIGGER wb_src_rev_batchmaterialarrivals_insert AFTER INSERT ON "BatchMaterialArrivals" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_arrivals'; END;
-CREATE TRIGGER wb_src_rev_batchmaterialarrivals_update AFTER UPDATE ON "BatchMaterialArrivals" WHEN OLD."id" IS NOT NEW."id" OR OLD."requirement_id" IS NOT NEW."requirement_id" OR OLD."arrival_date" IS NOT NEW."arrival_date" OR OLD."quantity" IS NOT NEW."quantity" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_arrivals'; END;
+CREATE TRIGGER wb_src_rev_batchmaterialarrivals_update AFTER UPDATE ON "BatchMaterialArrivals" WHEN OLD."id" IS NOT NEW."id" OR OLD."requirement_id" IS NOT NEW."requirement_id" OR OLD."arrival_date" IS NOT NEW."arrival_date" OR OLD."qty_micro" IS NOT NEW."qty_micro" OR OLD."qty_rem" IS NOT NEW."qty_rem" OR OLD."qty_den" IS NOT NEW."qty_den" OR OLD."origin_id" IS NOT NEW."origin_id" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_arrivals'; END;
 CREATE TRIGGER wb_src_rev_batchmaterialarrivals_delete AFTER DELETE ON "BatchMaterialArrivals" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_material_arrivals'; END;
 CREATE TRIGGER wb_src_rev_batchquantitysplits_insert AFTER INSERT ON "BatchQuantitySplits" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_quantity_splits'; END;
 CREATE TRIGGER wb_src_rev_batchquantitysplits_update AFTER UPDATE ON "BatchQuantitySplits" WHEN OLD."id" IS NOT NEW."id" OR OLD."source_batch_id" IS NOT NEW."source_batch_id" OR OLD."child_batch_id" IS NOT NEW."child_batch_id" OR OLD."original_quantity" IS NOT NEW."original_quantity" OR OLD."split_quantity" IS NOT NEW."split_quantity" OR OLD."allocation_date" IS NOT NEW."allocation_date" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_quantity_splits'; END;
@@ -1501,9 +1532,8 @@ CREATE TRIGGER wb_src_rev_workbenchdashboardstates_insert AFTER INSERT ON "Workb
 CREATE TRIGGER wb_src_rev_workbenchdashboardstates_update AFTER UPDATE ON "WorkbenchDashboardStates" WHEN OLD."revision" IS NOT NEW."revision" OR OLD."handling_json" IS NOT NEW."handling_json" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'dashboard_handling'; END;
 CREATE TRIGGER wb_src_rev_workbenchdashboardhistory_insert AFTER INSERT ON "WorkbenchDashboardHistory" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'dashboard_handling'; END;
 CREATE TRIGGER wb_src_rev_workbenchrunjobs_insert AFTER INSERT ON "WorkbenchRunJobs" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'run_jobs'; END;
-CREATE TRIGGER wb_src_rev_workbenchrunjobs_update AFTER UPDATE ON "WorkbenchRunJobs" WHEN OLD."state" IS NOT NEW."state" OR OLD."executor_ref" IS NOT NEW."executor_ref" OR OLD."started_at" IS NOT NEW."started_at" OR OLD."finished_at" IS NOT NEW."finished_at" OR OLD."error_json" IS NOT NEW."error_json" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'run_jobs'; END;
 CREATE TRIGGER wb_src_rev_workbenchtrialdrafts_insert AFTER INSERT ON "WorkbenchTrialDrafts" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'trial_records'; END;
-CREATE TRIGGER wb_src_rev_workbenchtrialdrafts_update AFTER UPDATE ON "WorkbenchTrialDrafts" WHEN OLD."revision" IS NOT NEW."revision" OR OLD."status" IS NOT NEW."status" OR OLD."validation_json" IS NOT NEW."validation_json" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'trial_records'; END;
+CREATE TRIGGER wb_src_rev_workbenchtrialdrafts_update AFTER UPDATE ON "WorkbenchTrialDrafts" WHEN OLD."revision" IS NOT NEW."revision" OR OLD."status" IS NOT NEW."status" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'trial_records'; END;
 CREATE TRIGGER wb_src_rev_workbenchtrialscenarios_insert AFTER INSERT ON "WorkbenchTrialScenarios" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'trial_records'; END;
 CREATE TRIGGER wb_src_rev_schedulehistory_insert AFTER INSERT ON "ScheduleHistory" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key IN ('schedule_history', 'schedule_references'); END;
 CREATE INDEX idx_batch_materials_batch ON BatchMaterials(batch_id);

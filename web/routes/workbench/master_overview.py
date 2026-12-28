@@ -1,36 +1,36 @@
-"""Standalone registration; every continuation validates the original read scope."""
+"""Standalone registration; master-overview reads are stateless and export checks as_of + source_stamp."""
 
 import re
 from urllib.parse import quote
 
 from flask import Response, g, request
 
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_master_overview import invalid, read_scope
-from core.services.workbench import messages
+from core.services.workbench.facts.source_revisions import MASTER_OVERVIEW_SOURCE_KEYS
 from core.services.workbench.master.overview import MasterOverviewService
 from web.api_responses import query_success
 
 from .api_responses import api_endpoint
-from .read_context import bind_read_snapshot, current_snapshot_time
 from .request_json import single_value_arguments
+from .request_params import (
+    current_snapshot_time,
+    format_source_stamp,
+    parse_as_of,
+    parse_source_stamp,
+    verify_source_stamp,
+)
 
 BASE = "/api/workbench/v1/master-overview"
 
 
-def _request(extra=(), require_snapshot=False):
-    allowed = {"scope", "snapshot_ref"} | set(extra)
+def _request(extra=()):
+    allowed = {"scope"} | set(extra)
     single_value_arguments(allowed, message="资料总览的查询条件有重复或不支持的项，请刷新页面后重新选择。")
-    scope = read_scope(request.args.get("scope", "{}"))
-    token = request.args.get("snapshot_ref")
-    if require_snapshot and not token:
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-    return scope, token
+    return read_scope(request.args.get("scope", "{}"))
 
 
-def _binder(scope, token):
-    """The ``bind_snapshot`` a read binds in its transaction: rebind ``token`` to ``scope``, or issue a fresh snapshot."""
-    return lambda state, as_of: bind_read_snapshot(scope.scope(), state, token, as_of=as_of)
+def _source_stamp(view):
+    return format_source_stamp(view.facts.revisions, MASTER_OVERVIEW_SOURCE_KEYS, material_day=view.facts.material_day)
 
 
 def _page(key):
@@ -43,51 +43,51 @@ def _page(key):
 @api_endpoint
 def master_overview_list():
     page = _page("page")
-    scope, token = _request(("page",))
-    view, snapshot = MasterOverviewService(g.db).read(
-        as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)
-    )
-    return query_success(view.page(scope, page), snapshot)
+    scope = _request(("page",))
+    view = MasterOverviewService(g.db).read(as_of=current_snapshot_time())
+    return query_success(view.page(scope, page), view.facts.as_of, source_stamp=_source_stamp(view))
 
 
 @api_endpoint
 def master_overview_detail(domain, ref):
-    scope, token = _request(("section", "detail_page"), require_snapshot=True)
+    scope = _request(("section", "detail_page"))
     section = request.args.get("section", "issues")
     if section not in ("issues", "relations", "fields"):
         invalid("要看的详情类别不对，请刷新页面后重新点开这一行。")
     detail_page = _page("detail_page")
-    view, snapshot = MasterOverviewService(g.db).read(
-        as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)
-    )
-    return query_success(view.detail(scope, domain, ref, section, detail_page), snapshot)
+    view = MasterOverviewService(g.db).read(as_of=current_snapshot_time())
+    return query_success(view.detail(scope, domain, ref, section, detail_page), view.facts.as_of)
 
 
 @api_endpoint
 def master_overview_locate(domain, ref):
-    scope, token = _request()
-    # 页内关联跳转带原读票，先核对来源没变；跨页首进无读票时不白签旧范围临时票，定位后只为目标范围签一张。
-    bind_snapshot = (lambda _state, _as_of: None) if token is None else _binder(scope, token)
-    view, _ = MasterOverviewService(g.db).read(as_of=current_snapshot_time(), bind_snapshot=bind_snapshot)
-    target_scope, data = view.locate(scope, domain, ref)
-    snapshot = bind_read_snapshot(target_scope.scope(), view.facts.snapshot_state, None, as_of=view.facts.as_of)
-    return query_success(data, snapshot)
+    scope = _request()
+    view = MasterOverviewService(g.db).read(as_of=current_snapshot_time())
+    _target_scope, data = view.locate(scope, domain, ref)
+    return query_success(data, view.facts.as_of, source_stamp=_source_stamp(view))
 
 
 @api_endpoint
 def master_overview_export():
-    scope, token = _request(require_snapshot=True)
-    view, snapshot = MasterOverviewService(g.db).read(
-        as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)
+    scope = _request(("as_of", "source_stamp"))
+    _, as_of_text = parse_as_of(request.args.get("as_of"))
+    provided_stamp = parse_source_stamp(
+        request.args.get("source_stamp"),
+        missing_message="导出条件缺少数据版本，请刷新页面后重新导出。",
+    )
+    view = MasterOverviewService(g.db).read(
+        as_of=current_snapshot_time(),
+        verify_revisions=lambda revs, day: verify_source_stamp(
+            revs, MASTER_OVERVIEW_SOURCE_KEYS, provided_stamp, material_day=day
+        ),
     )
     content, count = view.csv(scope)
     filename = "基础资料待维护项.csv" if scope.view == "issues" else "基础资料清单.csv"
     response = Response(content, content_type="text/csv; charset=utf-8")
     response.headers.update(
         {
-            "X-Workbench-Snapshot-Ref": snapshot["snapshot_ref"],
             "X-Workbench-Row-Count": str(count),
-            "X-Workbench-As-Of": snapshot["as_of"],
+            "X-Workbench-As-Of": as_of_text,
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename),
         }
     )

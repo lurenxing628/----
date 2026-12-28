@@ -71,6 +71,7 @@ class CalibrationSuggestion(NamedTuple):
     missing_sample_count: Optional[int]
     sample_gap_message: Optional[str]
     status: str
+    exact_deviation: Optional[Fraction]
     deviation_percent: Optional[float]
     absolute_deviation_percent: Optional[float]
     deviation_basis: str
@@ -119,7 +120,7 @@ class CalibrationSuggestion(NamedTuple):
         *,
         template_snapshot: str,
         sample_revisions: List[Dict[str, Any]],
-        snapshot: Mapping[str, str],
+        as_of: str,
         generated_at: str,
     ) -> Dict[str, Any]:
         return {
@@ -152,7 +153,7 @@ class CalibrationSuggestion(NamedTuple):
             "blocked_reasons": [reason.to_dict() for reason in self.blocked_reasons],
             "template_snapshot": template_snapshot,
             "sample_revisions": sample_revisions,
-            **snapshot,
+            "as_of": as_of,
         }
 
     def to_adoption_dict(
@@ -313,7 +314,7 @@ class SampleAccumulator:
 
 def _deviation(
     old: Optional[Fraction], raw_suggested: Optional[Fraction]
-) -> Tuple[Optional[float], Optional[float], str, bool]:
+) -> Tuple[Optional[Fraction], Optional[float], Optional[float], str, bool]:
     deviation = (raw_suggested - old) / old * 100 if old and raw_suggested is not None else None
     basis = (
         "old_unknown"
@@ -326,6 +327,7 @@ def _deviation(
     )
     percent = float(quantize(deviation)) if deviation is not None else None
     return (
+        deviation,
         percent,
         abs(percent) if percent is not None else None,
         basis,
@@ -363,7 +365,9 @@ def build_suggestion_record(
             reasons.append(
                 intern(CalibrationIssue(intern(SUGGESTION_BELOW_PRECISION_CODE), intern(_BELOW_PRECISION_MESSAGE)))
             )
-    deviation_percent, abs_deviation_percent, deviation_basis, over_20 = _deviation(old, summary.raw_suggested)
+    exact_deviation, deviation_percent, abs_deviation_percent, deviation_basis, over_20 = _deviation(
+        old, summary.raw_suggested
+    )
     return CalibrationSuggestion(
         template_operation_ref=template.operation_ref,
         template_revision=intern(template.revision),
@@ -384,6 +388,7 @@ def build_suggestion_record(
         missing_sample_count=None if missing_sample_count is None else intern(missing_sample_count),
         sample_gap_message=shortfall_message,
         status=intern("suggested" if summary.suggested_unit_us is not None else "insufficient_data"),
+        exact_deviation=None if exact_deviation is None else intern(exact_deviation),
         deviation_percent=deviation_percent,
         absolute_deviation_percent=abs_deviation_percent,
         deviation_basis=intern(deviation_basis),

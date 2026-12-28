@@ -1,30 +1,15 @@
 """Read-only release dates shared by preview and candidate input admission."""
 
 import hashlib
-import sys
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from decimal import ROUND_FLOOR, Decimal
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
+from core.models.exact_qty import ExactQty
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.stored_dates import accumulate_arrival_day, stored_day
 from core.shared.strict_json import canonical_json
-
-
-def covers_quantity(available, required):
-    """Compare REAL-backed amounts, allowing only binary64 representation noise.
-
-    Positive arrival sums and proportional splits can differ by a final bit on
-    their separate SQLite/JSON round trips. Never round stored stock or treat a
-    missing whole unit as available; two epsilons cover these round trips.
-    """
-    if available >= required:
-        return True
-    if available == available.to_integral_value() and required == required.to_integral_value():
-        return False
-    return required - available <= max(abs(available), abs(required)) * Decimal(str(sys.float_info.epsilon)) * 2
 
 
 def _requirement_state(available, required, problems, *, ready, status):
@@ -44,6 +29,13 @@ def arrival_day(value):
     return value
 
 
+class ArrivalSnapshot(NamedTuple):
+    records: Tuple[Tuple[int, str, ExactQty, Optional[int]], ...]
+    invalid_ids: FrozenSet[int]
+    days: Tuple[str, ...]
+    prefix: Tuple[ExactQty, ...]
+
+
 @dataclass(frozen=True)
 class StageTargetProblem:
     """分阶段用料目标工序的归属异常结论：排产检查与物料保存共用同一事实源。"""
@@ -55,24 +47,16 @@ class StageTargetProblem:
         return {"code": self.code, "message": self.message}
 
 
-_STAGE_TARGET_PROBLEMS = {
-    "foreign": StageTargetProblem(
-        code="material_stage_invalid",
-        message="使用工序不属于当前批次，请重新选择本批工序或改为开工前用料。",
-    ),
-    "piece": StageTargetProblem(
-        code="material_stage_invalid",
-        message="分阶段用料请选择整批工序，单件分支须先合并核对。",
-    ),
-}
+_FOREIGN_STAGE_TARGET_PROBLEM = StageTargetProblem(
+    code="material_stage_invalid",
+    message="使用工序不属于当前批次，请重新选择本批工序或改为开工前用料。",
+)
 
 
 def stage_target_problem(batch_id: str, target_operation: Optional[Mapping[str, Any]]) -> Optional[StageTargetProblem]:
-    """唯一共享的分阶段用料目标工序归属判定：目标必须存在、属于本批且为整批工序（piece_id 为空）。"""
+    """唯一共享的分阶段用料目标工序归属判定：目标必须存在且属于本批。"""
     if target_operation is None or target_operation["batch_id"] != batch_id:
-        return _STAGE_TARGET_PROBLEMS["foreign"]
-    if target_operation["piece_id"] is not None:
-        return _STAGE_TARGET_PROBLEMS["piece"]
+        return _FOREIGN_STAGE_TARGET_PROBLEM
     return None
 
 
@@ -89,23 +73,31 @@ def row_reviewed(row: Mapping[str, Any]) -> bool:
     return row["reviewed_batch_quantity"] is not None
 
 
-def _update_arrival_revision(hasher: Any, arr_id: int, arrival_date: Any, quantity: Any) -> None:
-    hasher.update(canonical_json([arr_id, arrival_date, quantity]).encode("utf-8"))
+def _update_arrival_revision(
+    hasher: Any,
+    arr_id: int,
+    arrival_date: Any,
+    micro: int,
+    rem: int,
+    den: int,
+    origin_id: Optional[int],
+) -> None:
+    hasher.update(canonical_json([arr_id, arrival_date, micro, rem, den, origin_id]).encode("utf-8"))
     hasher.update(b"\n")
 
 
 def fold_batch_arrivals(
     requirements: Sequence[Mapping[str, Any]],
-    arrival_rows: Iterable[Tuple[int, int, Any, Any]],
+    arrival_rows: Iterable[Tuple[int, int, Any, int, int, int, Optional[int]]],
     day: str,
-) -> Tuple[Dict[int, Optional[Decimal]], Dict[int, str]]:
+) -> Tuple[Dict[int, Optional[ExactQty]], Dict[int, str]]:
     """单遍流式归约一批物料的到料行：已复核需求按 ``<= day`` 精确累加（日期非法记 ``None``），全部需求按 ``id`` 顺序算 16 字节修订摘要。"""
     hashers = {row["id"]: hashlib.blake2b(digest_size=16) for row in requirements}
-    totals: Dict[int, Optional[Decimal]] = {row["id"]: Decimal(0) for row in requirements if row_reviewed(row)}
-    for req_id, arr_id, raw_date, qty in arrival_rows:
-        _update_arrival_revision(hashers[req_id], arr_id, raw_date, qty)
+    totals: Dict[int, Optional[ExactQty]] = {row["id"]: ExactQty.ZERO for row in requirements if row_reviewed(row)}
+    for req_id, arr_id, raw_date, micro, rem, den, origin_id in arrival_rows:
+        _update_arrival_revision(hashers[req_id], arr_id, raw_date, micro, rem, den, origin_id)
         if req_id in totals:
-            totals[req_id] = accumulate_arrival_day(totals[req_id], raw_date, qty, day)
+            totals[req_id] = accumulate_arrival_day(totals[req_id], raw_date, ExactQty(micro, rem, den), day)
     return totals, {req_id: hasher.hexdigest() for req_id, hasher in hashers.items()}
 
 
@@ -140,7 +132,7 @@ class MaterialReadiness:
         *,
         requirements,
         arrivals=(),
-        day_arrival_totals: Optional[Mapping[int, Optional[Decimal]]] = None,
+        day_arrival_totals: Optional[Mapping[int, Optional[ExactQty]]] = None,
         arrival_revisions: Optional[Mapping[int, str]] = None,
     ):
         self.requirements = defaultdict(list)
@@ -148,7 +140,7 @@ class MaterialReadiness:
         self._day_arrival_totals = day_arrival_totals
         self._arrival_revisions = arrival_revisions
         self._amounts = {}
-        self._arrival_data = {}
+        self._arrival_data: Dict[int, ArrivalSnapshot] = {}
         self._release_dates = {}
         self._batch_review: Dict[str, Tuple[bool, bool, bool]] = {}
         self._readiness = {}
@@ -186,49 +178,69 @@ class MaterialReadiness:
     def uses_review_mode(self, batch_id: str) -> bool:
         return self._review_state(batch_id)[0]
 
-    def amount(self, requirement, field):
-        key = requirement["id"], field
+    def amount(self, requirement: Mapping[str, Any], prefix: str) -> ExactQty:
+        key = requirement["id"], prefix
         if key not in self._amounts:
-            self._amounts[key] = Decimal(str(requirement[field]))
+            self._amounts[key] = ExactQty.from_row(requirement, prefix)
         return self._amounts[key]
 
-    def _prepared_arrivals(self, requirement):
+    def arrival_snapshot(self, requirement) -> ArrivalSnapshot:
         requirement_id = requirement["id"]
-        if requirement_id not in self._arrival_data:
-            entries = tuple(
-                sorted(
-                    (arrival_day(row["arrival_date"]), Decimal(str(row["quantity"])))
+        cached = self._arrival_data.get(requirement_id)
+        if cached is not None:
+            return cached
+        records = tuple(
+            sorted(
+                (
+                    (
+                        row["id"],
+                        row["arrival_date"],
+                        ExactQty.from_row(row, "qty_"),
+                        row["origin_id"],
+                    )
                     for row in self.arrivals[requirement_id]
-                )
+                ),
+                key=lambda item: (item[1], item[2], item[0]),
             )
-            days = []
-            prefix = [Decimal(0)]
-            for day, amount in entries:
-                days.append(day)
-                prefix.append(prefix[-1] + amount)
-            self._arrival_data[requirement_id] = entries, days, prefix
-        return self._arrival_data[requirement_id]
+        )
+        invalid_ids = frozenset(aid for aid, day, _qty, _origin in records if stored_day(day) is None)
+        if invalid_ids:
+            days: Tuple[str, ...] = ()
+            prefix: Tuple[ExactQty, ...] = (ExactQty.ZERO,)
+        else:
+            days_list: List[str] = []
+            prefix_list: List[ExactQty] = [ExactQty.ZERO]
+            for _row_id, day, amount, _origin_id in records:
+                days_list.append(day)
+                prefix_list.append(prefix_list[-1] + amount)
+            days = tuple(days_list)
+            prefix = tuple(prefix_list)
+        snapshot = ArrivalSnapshot(records=records, invalid_ids=invalid_ids, days=days, prefix=prefix)
+        self._arrival_data[requirement_id] = snapshot
+        return snapshot
 
-    def arrival_entries(self, requirement):
+    def _prepared_arrivals(
+        self, requirement
+    ) -> Tuple[Tuple[Tuple[int, str, ExactQty, Optional[int]], ...], Tuple[str, ...], Tuple[ExactQty, ...]]:
+        snap = self.arrival_snapshot(requirement)
+        if snap.invalid_ids:
+            raise WorkbenchCommandRejected("material_unknown", "到料日期无效，请先核对物料需求。")
+        return snap.records, snap.days, snap.prefix
+
+    def arrival_records(self, requirement) -> Tuple[Tuple[int, str, ExactQty, Optional[int]], ...]:
         return self._prepared_arrivals(requirement)[0]
 
     def arrival_revision(self, requirement_id: int) -> str:
-        if self._arrival_revisions is not None:
-            return self._arrival_revisions[requirement_id]
-        hasher = hashlib.blake2b(digest_size=16)
-        if requirement_id in self.arrivals:
-            for row in self.arrivals[requirement_id]:
-                _update_arrival_revision(hasher, row["id"], row["arrival_date"], row["quantity"])
-        return hasher.hexdigest()
+        return cast(Mapping[int, str], self._arrival_revisions)[requirement_id]
 
-    def available(self, requirement, day):
-        available = self.amount(requirement, "available_qty")
+    def available(self, requirement, day) -> ExactQty:
+        available = self.amount(requirement, "available_")
         if self._day_arrival_totals is not None:
             total = self._day_arrival_totals[requirement["id"]]
             if total is None:
                 raise WorkbenchCommandRejected("material_unknown", "到料日期无效，请先核对物料需求。")
             return available + total
-        _entries, days, prefix = self._prepared_arrivals(requirement)
+        _records, days, prefix = self._prepared_arrivals(requirement)
         return available + prefix[bisect_right(days, day)]
 
     def release(self, requirement):
@@ -238,21 +250,21 @@ class MaterialReadiness:
         return self._release_dates[key]
 
     def _release(self, requirement):
-        needed = self.amount(requirement, "required_qty")
-        available = self.amount(requirement, "available_qty")
+        needed = self.amount(requirement, "required_")
+        available = self.amount(requirement, "available_")
         reviewed = row_reviewed(requirement)
-        if covers_quantity(available, needed):
+        if available >= needed:
             # 上游 operation_release 已通过 verify_review 挡住待复核行。
             return "1900-01-01" if reviewed or requirement["ready_status"] == "yes" else None
         if not reviewed:
             return None
-        _entries, days, prefix = self._prepared_arrivals(requirement)
-        if not days or not covers_quantity(available + prefix[-1], needed):
+        _records, days, prefix = self._prepared_arrivals(requirement)
+        if not days or available + prefix[-1] < needed:
             return None
         lo, hi = 1, len(days)
         while lo < hi:
             mid = (lo + hi) // 2
-            if covers_quantity(available + prefix[mid], needed):
+            if available + prefix[mid] >= needed:
                 hi = mid
             else:
                 lo = mid + 1
@@ -270,21 +282,21 @@ class MaterialReadiness:
         ]
         return diagnosis["status"], problems
 
-    def _unreviewed_coverage(self, row: Mapping[str, Any]) -> Tuple[Decimal, Decimal, bool]:
-        available = self.amount(row, "available_qty")
-        required = self.amount(row, "required_qty")
-        return available, required, row["ready_status"] == "yes" and covers_quantity(available, required)
+    def _unreviewed_coverage(self, row: Mapping[str, Any]) -> Tuple[ExactQty, ExactQty, bool]:
+        available = self.amount(row, "available_")
+        required = self.amount(row, "required_")
+        return available, required, row["ready_status"] == "yes" and available >= required
 
     def _evaluate_row_coverage(
         self, row: Mapping[str, Any], day: str
-    ) -> Tuple[Optional[Decimal], Decimal, bool, Optional[WorkbenchCommandRejected]]:
+    ) -> Tuple[Optional[ExactQty], ExactQty, bool, Optional[WorkbenchCommandRejected]]:
         if row_reviewed(row):
-            required = self.amount(row, "required_qty")
+            required = self.amount(row, "required_")
             try:
                 available = self.available(row, day)
             except WorkbenchCommandRejected as exc:
                 return None, required, False, exc
-            return available, required, covers_quantity(available, required), None
+            return available, required, available >= required, None
         available, required, covered = self._unreviewed_coverage(row)
         return available, required, covered, None
 
@@ -314,7 +326,7 @@ class MaterialReadiness:
                 return None
             if not covered:
                 all_ready = False
-            if cast(Decimal, available) > 0:
+            if not cast(ExactQty, available).is_zero:
                 any_positive = True
         return _reduce_batch_status(
             batch_ready,
@@ -350,7 +362,7 @@ class MaterialReadiness:
         for row in rows:
             if row_review_required(row):
                 all_ready = False
-                row_state = _requirement_state(None, self.amount(row, "required_qty"), [], ready=False, status=None)
+                row_state = _requirement_state(None, self.amount(row, "required_"), [], ready=False, status=None)
             else:
                 available, required, covered, error = self._evaluate_row_coverage(row, day)
                 if error is not None:
@@ -366,7 +378,7 @@ class MaterialReadiness:
                 else:
                     if not covered:
                         all_ready = False
-                    if cast(Decimal, available) > 0:
+                    if not cast(ExactQty, available).is_zero:
                         any_positive = True
                     row_state = _requirement_state(
                         available,
@@ -478,41 +490,39 @@ class MaterialRelease:
         op = self.operations.get(op_id)
         return op, stage_target_problem(batch_id, op)
 
-    def _ensure_valid_stages(self, batch_id: str) -> Tuple[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]], ...]:
-        if batch_id in self._verified_targets:
-            return self._verified_targets[batch_id]
-        if batch_id in self._stage_problems:
-            first = self._stage_problems[batch_id][0]
-            raise WorkbenchCommandRejected(first["code"], first["message"])
+    def _evaluate_stages(
+        self, batch_id: str
+    ) -> Tuple[Tuple[Dict[str, str], ...], Tuple[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]], ...]]:
+        cached = self._stage_problems.get(batch_id)
+        if cached is not None:
+            return cached, self._verified_targets.get(batch_id, ())
+        seen = set()
+        problems = []
         verified: List[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]] = []
         for row in self.readiness.requirements[batch_id]:
             op, problem = self._inspect_stage_target(batch_id, row)
             if problem is not None:
-                raise WorkbenchCommandRejected(problem.code, problem.message)
-            verified.append((row, op))
-        targets = self._verified_targets[batch_id] = tuple(verified)
-        self._stage_problems[batch_id] = ()
+                key = (problem.code, problem.message)
+                if key not in seen:
+                    seen.add(key)
+                    problems.append(problem.issue())
+            elif not problems:
+                verified.append((row, op))
+        problem_tuple = self._stage_problems[batch_id] = tuple(problems)
+        targets = tuple(verified) if not problem_tuple else ()
+        if not problem_tuple:
+            self._verified_targets[batch_id] = targets
+        return problem_tuple, targets
+
+    def _ensure_valid_stages(self, batch_id: str) -> Tuple[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]], ...]:
+        problems, targets = self._evaluate_stages(batch_id)
+        if problems:
+            first = problems[0]
+            raise WorkbenchCommandRejected(first["code"], first["message"])
         return targets
 
     def stage_problems(self, batch_id: str) -> Tuple[Dict[str, str], ...]:
-        cached = self._stage_problems.get(batch_id)
-        if cached is None:
-            seen = set()
-            problems = []
-            verified: List[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]] = []
-            for row in self.readiness.requirements[batch_id]:
-                op, problem = self._inspect_stage_target(batch_id, row)
-                if problem is not None:
-                    key = (problem.code, problem.message)
-                    if key not in seen:
-                        seen.add(key)
-                        problems.append(problem.issue())
-                elif not problems:
-                    verified.append((row, op))
-            cached = self._stage_problems[batch_id] = tuple(problems)
-            if not problems:
-                self._verified_targets[batch_id] = tuple(verified)
-        return cached
+        return self._evaluate_stages(batch_id)[0]
 
     def _group_bounds(self, batch_id):
         if batch_id not in self._group_sequences:
@@ -523,8 +533,7 @@ class MaterialRelease:
                     key = member_context["group_ref"]
                     keys[item["id"]] = key
                     lows[key] = min(lows.get(key, item["seq"]), item["seq"])
-                    piece_key = item["piece_id"], key
-                    highs[piece_key] = max(highs.get(piece_key, item["seq"]), item["seq"])
+                    highs[key] = max(highs.get(key, item["seq"]), item["seq"])
             self._group_sequences[batch_id] = lows, highs, keys
         return self._group_sequences[batch_id]
 
@@ -547,7 +556,7 @@ class MaterialRelease:
             seq = operation["seq"]
             if context and context["merge_mode"] == "merged":
                 _lows, highs, keys = self._group_bounds(batch_id)
-                seq = highs[(operation["piece_id"], keys[op_id])]
+                seq = highs[keys[op_id]]
             return self._stage_release(batch_id, seq)
         if batch_id not in self._strict_releases:
             rows = self.readiness.requirements[batch_id]
@@ -583,13 +592,7 @@ class MaterialRelease:
         readiness = self.readiness
         readiness.verify_review(batch, required=True)
         rows = readiness.requirements[batch["batch_id"]]
-        total = Decimal(batch["quantity"])
+        total = batch["quantity"]
         self._ensure_valid_stages(batch["batch_id"])
-        amounts = [(readiness.available(row, day), readiness.amount(row, "required_qty")) for row in rows]
-        maximum = min(available * total / required for available, required in amounts)
-        count = min(int(total), int(maximum.to_integral_value(rounding=ROUND_FLOOR)))
-        if count < total and all(
-            covers_quantity(available, required * (count + 1) / total) for available, required in amounts
-        ):
-            count += 1
-        return count
+        ratios = (readiness.available(row, day).frac * total / readiness.amount(row, "required_").frac for row in rows)
+        return min(total, min(r.numerator // r.denominator for r in ratios))

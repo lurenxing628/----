@@ -111,31 +111,19 @@ def read_json_body(texts: BodyTexts, *, limit: Optional[Tuple[int, str]] = None)
 
 
 def command_body(
-    texts: BodyTexts, *, stale: str, payload: str = "input", limit: Optional[Tuple[int, str]] = None
+    texts: BodyTexts, *, payload: str = "input", limit: Optional[Tuple[int, str]] = None
 ) -> Dict[str, Any]:
-    """The command envelope: exactly ``request_key``, ``write_token`` and the entry's ``payload`` key.
-
-    Only the envelope's structure is judged here. The write token must be a non-empty string (``stale`` otherwise).
-    The token's validity and the payload belong to the entry: a committed request replays before its guard resolves
-    the token, so nothing here looks a token up.
-    """
+    """The command envelope: exactly ``request_key`` and the entry's ``payload`` key."""
     body = read_json_body(texts, limit=limit)
-    if not keys_conform(body, ("request_key", "write_token", payload)):
+    if not keys_conform(body, ("request_key", payload)):
         rejecter(texts.incomplete)()
     validate_request_key(body["request_key"])
-    if type(body["write_token"]) is not str or not body["write_token"]:
-        rejecter(stale)()
     return body
 
 
 def preview_confirm_body(texts: BodyTexts, *, stale_ref: str, mismatch: str) -> Dict[str, Any]:
-    """Confirm a retained preview: the command envelope with ``input == {preview_ref}``.
-
-    The write token and the preview ref are both server-issued opaque tokens, checked for shape with
-    ``stale_ref``; the entry's guard resolves them. Any other input is rejected with ``mismatch``.
-    """
-    body = command_body(texts, stale=stale_ref)
-    opaque_ref(body["write_token"], stale_ref)
+    """Confirm a retained preview: the command envelope with ``input == {preview_ref}``."""
+    body = command_body(texts)
     if not keys_conform(body["input"], ("preview_ref",)):
         rejecter(mismatch)()
     opaque_ref(body["input"]["preview_ref"], stale_ref)

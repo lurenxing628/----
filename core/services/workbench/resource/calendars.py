@@ -10,15 +10,15 @@ import calendar
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager, in_transaction_context
 from core.models.calendar import WorkCalendar
 from core.models.calendar_periods import PeriodFacts, PeriodFactsCache
 from core.models.workbench_calendar import (
-    CALENDAR_PREVIEW_TTL_SECONDS,
     CalendarRangePreview,
+    PreparedDays,
     calendar_command_json,
     calendar_date,
     calendar_domain_fields,
@@ -39,20 +39,6 @@ from .calendar_reading import GlobalDay, effective_day, global_days, month_stats
 #: 一天的写入：(写入前状态, 这一天要保存时构造的领域行或 None, 写入后的行字典或 None)，由 ``_plan_days`` 定型成
 #: ``PreparedDays``。
 DayChange = Tuple[Dict[str, Any], Optional[WorkCalendar], Optional[Dict[str, Any]]]
-
-
-@dataclass(frozen=True)
-class PreparedDays:
-    """单日与范围命令在读事务外定型的写入与回执，写锁内（``write_day`` / ``write_range``）只落库、回取新建编号。
-
-    ``upserts`` 是要保存的行，``deletes`` 是要删除的日期；``days`` 按日期顺序是逐日回执
-    ``{"date", "calendar_ref", "result"}``。``created`` 是这次新建日历行的日期：它们的永久编号由写入时的
-    ``AFTER INSERT`` 触发器生成，回执里先是 None，写入后回取补上。"""
-
-    upserts: Tuple[WorkCalendar, ...]
-    deletes: Tuple[str, ...]
-    created: FrozenSet[str]
-    days: Tuple[Dict[str, Any], ...]
 
 
 def _plan_days(changes: Sequence[DayChange]) -> PreparedDays:
@@ -231,13 +217,11 @@ class WorkbenchCalendarService:
             **state,
         }
 
-    @classmethod
-    def _snapshot(
-        cls, day: str, states: Dict[str, Dict[str, Any]], *, defaults: CalendarDefaultsSnapshot, entry: GlobalDay
-    ) -> Dict[str, Any]:
-        """``entry`` 是这一天按 ``states`` 的行（或领域默认）取回的全局策略日。"""
+    @staticmethod
+    def _snapshot(stored: Dict[str, Any], *, defaults: CalendarDefaultsSnapshot, entry: GlobalDay) -> Dict[str, Any]:
+        """在 ``stored``（``stored_day``）之上补默认时段与这一天的全局策略日 ``entry`` 生效投影。"""
         return {
-            **cls.stored_day(day, states),
+            **stored,
             "default_periods": defaults.facts.period_dicts(),
             "effective": effective_day(entry),
         }
@@ -249,7 +233,7 @@ class WorkbenchCalendarService:
         single-day write context over this same state; the day command compares it before preparing the write.
         Absent rows have no current ref/revision; historical refs remain in history.
         """
-        return self._snapshot(day, facts.states, defaults=facts.defaults, entry=facts.days[day])
+        return self._snapshot(self.stored_day(day, facts.states), defaults=facts.defaults, entry=facts.days[day])
 
     def prepare_day(
         self, action: str, normalized_input: Dict[str, Any], facts: CalendarDayFacts, before: Dict[str, Any]
@@ -306,7 +290,9 @@ class WorkbenchCalendarService:
         days = []
         for offset, entry in enumerate(entries):
             day = first + timedelta(days=offset)
-            snapshot = self._snapshot(day.isoformat(), reading.states, defaults=reading.defaults, entry=entry)
+            snapshot = self._snapshot(
+                self.stored_day(day.isoformat(), reading.states), defaults=reading.defaults, entry=entry
+            )
             days.append(
                 {
                     **snapshot,
@@ -404,20 +390,20 @@ class WorkbenchCalendarService:
 
     def _preview_days(
         self,
+        dates: List[str],
         request: Dict[str, Any],
         *,
         proposed_fields: Dict[str, Any],
         facts: CalendarDayFacts,
-        expected: Optional[CalendarRangePreview] = None,
-    ) -> Dict[str, Any]:
-        """逐日写入前后的状态。写入前取 ``facts`` 的策略日；行有变化的日子按写入后的行（清除即回到领域默认）再取一次
-        策略日，覆盖从第一个到最后一个有变化的日子。"""
-        dates = expected.dates if expected is not None else calendar_range_dates(request)
+    ) -> Tuple[List[Dict[str, Any]], Tuple[Dict[str, Any], ...], PreparedDays]:
+        """逐日写入前后的状态与已定型写入。写入前取 ``facts`` 的策略日；行有变化的日子按写入后的行（清除即回到领域默认）
+        再取一次策略日，覆盖从第一个到最后一个有变化的日子。"""
         planned = []
-        for index, day in enumerate(dates):
-            before = self.day_state(facts, day)
-            if expected is not None and before != expected.days[index]["before"]:
-                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历已经变了，请点「重新预检」。")
+        expected_states: List[Dict[str, Any]] = []
+        changes: List[DayChange] = []
+        for day in dates:
+            stored = self.stored_day(day, facts.states)
+            before = self._snapshot(stored, defaults=facts.defaults, entry=facts.days[day])
             if request["operation"] == "upsert":
                 try:
                     model, row = self.proposed_row(proposed_fields, before, facts)
@@ -425,9 +411,11 @@ class WorkbenchCalendarService:
                     raise form_field_error(exc) from exc
             else:
                 model = row = None
-            planned.append((day, before, model, row))
+            expected_states.append(stored)
+            changes.append((stored, model, row))
+            planned.append((day, before, row))
         rows = _stored_rows(facts.states)
-        changed = [(day, row) for day, before, _model, row in planned if row != before["row"]]
+        changed = [(day, row) for day, before, row in planned if row != before["row"]]
         for day, row in changed:
             # 有变化的清除日原来必有行。
             if row is None:
@@ -435,19 +423,16 @@ class WorkbenchCalendarService:
             else:
                 rows[day] = row
         after_days = _policy_days(facts.defaults, rows, [day for day, _row in changed], periods=facts.periods)
-        days, calendars = [], []
-        for index, (day, before, model, row) in enumerate(planned):
+        days = []
+        for day, before, row in planned:
             after = {
                 "explicit": row is not None,
                 "row": row,
                 "default_periods": before["default_periods"],
                 "effective": before["effective"] if row == before["row"] else effective_day(after_days[day]),
             }
-            if expected is not None and after != expected.days[index]["after"]:
-                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历或命中的日期已经变了，请点「重新预检」。")
-            calendars.append(model)
             days.append({"date": day, "before": before, "after": after})
-        return {"dates": dates, "days": days, "calendars": calendars}
+        return days, tuple(expected_states), _plan_days(changes)
 
     def preview(self, payload: Dict[str, Any], *, now: datetime) -> CalendarRangePreview:
         """Read-only bounded preview. No placeholder rows, business writes or long lock.
@@ -459,35 +444,55 @@ class WorkbenchCalendarService:
         """
         admitted = self.normalize("preview", payload)
         request = calendar_command_json(admitted)
-        proposed_fields = admitted["fields"]
+        dates = calendar_range_dates(request)
+        created_at = now.isoformat(timespec="seconds")
+        if not dates:
+            return CalendarRangePreview(
+                preview_ref=uuid.uuid4().hex,
+                created_at=created_at,
+                request=request,
+                dates=[],
+                days=[],
+                expected_states=(),
+                expected_default_periods_json=None,
+                prepared=PreparedDays((), (), frozenset(), ()),
+            )
         with self._tx.transaction():
             reading = self.read_range(request["start_date"], request["end_date"])
-        planned = self._preview_days(request, proposed_fields=proposed_fields, facts=reading.facts(reading.dates))
+        days, expected_states, prepared = self._preview_days(
+            dates, request, proposed_fields=admitted["fields"], facts=reading.facts(reading.dates)
+        )
         return CalendarRangePreview(
             preview_ref=uuid.uuid4().hex,
-            created_at=now.isoformat(timespec="seconds"),
-            expires_at=(now + timedelta(seconds=CALENDAR_PREVIEW_TTL_SECONDS)).isoformat(timespec="seconds"),
+            created_at=created_at,
             request=request,
-            proposed_fields=proposed_fields,
-            dates=planned["dates"],
-            days=planned["days"],
+            dates=dates,
+            days=days,
+            expected_states=expected_states,
+            expected_default_periods_json=reading.defaults.facts.periods_json,
+            prepared=prepared,
         )
 
     def prepare_range_confirm(self, preview: CalendarRangePreview) -> Tuple[PreparedDays, DomainRevisionStamp]:
-        """范围确认的第一、二阶段：短读事务读出这段日期的事实与写入标记，读事务外按同一保存规则重算、逐日核对预览，
-        并定型写入与逐日回执。
+        """范围确认的第一、二阶段：短读事务读出这段日期的存储状态、默认时段与写入标记，读事务外逐日核对存储态与默认时段
+        未变后直接复用预检已定型的 ``PreparedDays``，不重跑日历内核。
 
         TTL liveness is owned by the preview registry check under the write lock. A stale preview never silently
         selects fresh dates or substitutes another ref. Returns the prepared days and the stamp.
         """
-        facts, stamp = self.read_facts(preview.request["start_date"], preview.request["end_date"])
-        current = self._preview_days(
-            preview.request, proposed_fields=preview.proposed_fields, facts=facts, expected=preview
-        )
-        changes = [
-            (item["before"], model, item["after"]["row"]) for item, model in zip(current["days"], current["calendars"])
-        ]
-        return _plan_days(changes), stamp
+        if not preview.dates:
+            with self._tx.transaction():
+                stamp = revision_stamp(self.conn, CALENDAR_WRITE_SOURCE_KEYS)
+            return preview.prepared, stamp
+        with self._tx.transaction():
+            reading = self.read_range(preview.request["start_date"], preview.request["end_date"])
+            stamp = revision_stamp(self.conn, CALENDAR_WRITE_SOURCE_KEYS)
+        if reading.defaults.facts.periods_json != preview.expected_default_periods_json:
+            raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历已经变了，请点「重新预检」。")
+        for day, expected in zip(preview.dates, preview.expected_states):
+            if self.stored_day(day, reading.states) != expected:
+                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历已经变了，请点「重新预检」。")
+        return preview.prepared, stamp
 
     def write_range(self, prepared: PreparedDays) -> WorkbenchCommandOutcome:
         """范围确认第三阶段：写锁内一次批量写入已核对的逐日结果；任何失败交给外层整批回滚。"""

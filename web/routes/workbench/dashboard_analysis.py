@@ -5,11 +5,9 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 from flask import current_app, g, request
 
 from core.infrastructure.transaction import TransactionManager
-from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import MAX_BYTES, DashboardAnalysisQuery, reference
 from core.models.workbench_run_candidate import RunCandidateReadScope
-from core.services.workbench import messages
 from core.services.workbench.dashboard.analysis import (
     load_analysis_section_narrow,
     prepare_analysis_section_narrow,
@@ -17,25 +15,23 @@ from core.services.workbench.dashboard.analysis import (
 from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis_from_chassis
 from core.services.workbench.dashboard.calendar_capture import project_resource_days_narrow
 from core.services.workbench.dashboard.chassis import (
-    BASE_SOURCE_KEYS,
     DashboardPlanChassis,
     build_plan_chassis,
     capture_plan_chassis_facts,
 )
 from core.services.workbench.dashboard.facts import DashboardFacts
 from core.services.workbench.facts.source_revisions import (
-    DASHBOARD_SOURCE_KEYS,
-    dashboard_analysis_source_keys,
+    DASHBOARD_ANALYSIS_SOURCE_KEYS,
     read_source_revisions,
 )
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
-from web.api_responses import encode_json_bytes, query_success_issued_bytes
-from web.read_cache import CachedValue, OfficialVersionDeliveryCache, PrivateRequestAbort, get_read_cache
+from web.api_responses import encode_json_bytes, query_success_bytes
+from web.read_cache import CachedValue, OfficialVersionDeliveryCache, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
-from .read_context import DeferredReadSnapshot, bind_revision_snapshot, page_integer, read_snapshot_time
 from .request_json import single_value_arguments
+from .request_params import current_snapshot_time, page_integer
 
 _ARGUMENTS_REJECTED = "分析的查询条件无效，请刷新页面后重试。"
 _MICRO_READ_SECTIONS = frozenset(("material", "downtime", "actual", "resource_days"))
@@ -45,28 +41,21 @@ def get_dashboard_plan_chassis(
     conn,
     *,
     probe_revisions: Mapping[str, int],
-    expected_revisions: Optional[Mapping[str, int]] = None,
-    lane: Optional[str] = None,
-    lane_seq: Optional[int] = None,
 ) -> DashboardPlanChassis:
-    """Fetch the version-invariant ``DashboardPlanChassis`` via Singleflight + LRU (slot released on return)."""
+    """Fetch the version-invariant ``DashboardPlanChassis`` via LRU (slot released on return)."""
     cache = get_read_cache(current_app)
-    probe_key = ("dashboard_plan_chassis", tuple(probe_revisions[key] for key in BASE_SOURCE_KEYS))
-    full_actual_revs: Dict[str, int] = {}
+    probe_key = ("dashboard_plan_chassis", tuple(probe_revisions[key] for key in DASHBOARD_ANALYSIS_SOURCE_KEYS))
+    actual_base_revs: Dict[str, int] = {}
 
     def read_actual_key(_ctx) -> Tuple[Any, ...]:
-        full_actual_revs.clear()
-        full_actual_revs.update(read_source_revisions(conn, DASHBOARD_SOURCE_KEYS))
-        return ("dashboard_plan_chassis", tuple(full_actual_revs[key] for key in BASE_SOURCE_KEYS))
+        actual_base_revs.clear()
+        actual_base_revs.update(read_source_revisions(conn, DASHBOARD_ANALYSIS_SOURCE_KEYS))
+        return ("dashboard_plan_chassis", tuple(actual_base_revs[key] for key in DASHBOARD_ANALYSIS_SOURCE_KEYS))
 
-    def load(_ctx, _publish_binding):
-        if expected_revisions is not None and any(
-            full_actual_revs[key] != expected_val for key, expected_val in expected_revisions.items()
-        ):
-            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+    def load(_ctx):
         return (
             capture_plan_chassis_facts(conn, delivery_cache=OfficialVersionDeliveryCache(cache)),
-            {key: full_actual_revs[key] for key in BASE_SOURCE_KEYS},
+            dict(actual_base_revs),
         )
 
     def project(loaded):
@@ -81,8 +70,6 @@ def get_dashboard_plan_chassis(
         load=load,
         project=project,
         encode=CachedValue.structured_snapshot,
-        lane=lane,
-        lane_seq=lane_seq,
     )
 
 
@@ -97,19 +84,14 @@ def _read_micro_section(
     *,
     plan_ref: Optional[str],
     query: DashboardAnalysisQuery,
-    scope,
     as_of,
-    binding,
-    section_source_keys,
-) -> Tuple[DashboardPlanChassis, Any, Dict[str, int]]:
-    expected_revisions = binding.revisions if binding is not None else None
+) -> Tuple[DashboardPlanChassis, Any]:
     for attempt in range(2):
         narrow_plan = prepare_analysis_section_narrow(chassis, query=query)
         fresh_facts: Optional[DashboardFacts] = None
         with PLAN_READ_SLOTS.slot():
             with TransactionManager(conn).transaction():
-                revisions = DashboardFacts.precheck_binding(conn, scope, binding, source_keys=section_source_keys)
-                current_base = {key: revisions[key] for key in BASE_SOURCE_KEYS}
+                current_base = read_source_revisions(conn, DASHBOARD_ANALYSIS_SOURCE_KEYS)
                 if current_base == chassis.base_revisions:
                     _check_plan_ref(plan_ref, chassis.item_plan_ref)
                     narrow = load_analysis_section_narrow(
@@ -142,15 +124,15 @@ def _read_micro_section(
                     narrow = fresh_facts.pressure_metrics.resource_days(
                         resource["kind"], resource["resource_ref"], low, high
                     )
-            return chassis, narrow, revisions
-        chassis = get_dashboard_plan_chassis(conn, probe_revisions=current_base, expected_revisions=expected_revisions)
+            return chassis, narrow
+        chassis = get_dashboard_plan_chassis(conn, probe_revisions=current_base)
     raise RuntimeError("Unreachable micro-section retry state")
 
 
 @api_endpoint
 def dashboard_analysis():
     single_value_arguments(
-        ("plan_ref", "section", "page", "size", "resource_ref", "locate_batch_ref", "snapshot_ref"),
+        ("plan_ref", "section", "page", "size", "resource_ref", "locate_batch_ref"),
         message=_ARGUMENTS_REJECTED,
     )
     plan_ref = request.args.get("plan_ref")
@@ -165,77 +147,40 @@ def dashboard_analysis():
         request.args.get("resource_ref"),
         request.args.get("locate_batch_ref"),
     )
-    token = request.args.get("snapshot_ref")
-    as_of, binding = read_snapshot_time(token)
+    as_of = current_snapshot_time()
     if plan_ref is not None:
         reference(plan_ref)
-    scope = query.scope(plan_ref)
-    if binding is not None and binding.scope != content_text(scope):
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
-    section_source_keys = dashboard_analysis_source_keys(query.section)
-    probe_revs = read_source_revisions(g.db, section_source_keys)
-    if binding is not None and binding.revisions != probe_revs:
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    probe_revs = read_source_revisions(g.db, DASHBOARD_ANALYSIS_SOURCE_KEYS)
 
-    expected_revisions = binding.revisions if binding is not None else None
-    chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs, expected_revisions=expected_revisions)
+    chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs)
     if query.section in _MICRO_READ_SECTIONS:
-        chassis, narrow, revisions = _read_micro_section(
+        chassis, narrow = _read_micro_section(
             g.db,
             chassis,
             plan_ref=plan_ref,
             query=query,
-            scope=scope,
             as_of=as_of,
-            binding=binding,
-            section_source_keys=section_source_keys,
         )
     else:
-        if binding is not None and binding.revisions != chassis.base_revisions:
-            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
         _check_plan_ref(plan_ref, chassis.item_plan_ref)
         narrow = None
-        revisions = chassis.base_revisions
 
     data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of, narrow=narrow)
-    resolved_as_of = data["as_of"]
-
-    snapshot = (
-        bind_revision_snapshot(scope, token, as_of=resolved_as_of, binding=binding, revisions=revisions)
-        if binding is not None
-        else None
-    )
-    return query_success_issued_bytes(
-        encode_json_bytes(data),
-        snapshot=snapshot,
-        as_of_text=resolved_as_of,
-        issue_snapshot=lambda: bind_revision_snapshot(
-            scope, None, as_of=resolved_as_of, binding=None, revisions=revisions
-        ),
-        byte_limit=MAX_BYTES,
-    )
+    return query_success_bytes(encode_json_bytes(data), data["as_of"], byte_limit=MAX_BYTES)
 
 
 @api_endpoint
 def dashboard_candidate_comparison(candidate_ref):
-    single_value_arguments(("range_start", "range_end", "batch_ref", "snapshot_ref"), message=_ARGUMENTS_REJECTED)
+    single_value_arguments(("range_start", "range_end", "batch_ref"), message=_ARGUMENTS_REJECTED)
     scope = RunCandidateReadScope(
         candidate_ref,
         request.args.get("range_start"),
         request.args.get("range_end"),
         request.args.get("batch_ref"),
     )
-    snap = DeferredReadSnapshot(request.args.get("snapshot_ref"))
-    # 整份候选加正式计划基线一起重建，和看板、现场页一起排读额度；编码与签票放在槽外。
+    as_of = current_snapshot_time()
+    # 整份候选加正式计划基线一起重建，和看板、现场页一起排读额度；编码放在槽外。
     with PLAN_READ_SLOTS.slot():
-        data, snapshot = read_candidate_comparison(
-            g.db, scope, require_scope=snap.require_scope, bind_snapshot=snap.bind
-        )
-    return query_success_issued_bytes(
-        encode_json_bytes(data),
-        snapshot=snapshot,
-        as_of_text=snap.as_of_text,
-        issue_snapshot=snap.issue,
-        byte_limit=MAX_BYTES,
-    )
+        data = read_candidate_comparison(g.db, scope)
+    return query_success_bytes(encode_json_bytes(data), as_of, byte_limit=MAX_BYTES)

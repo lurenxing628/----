@@ -52,7 +52,7 @@ from core.services.workbench.command_prefetch import DomainRevisionStamp, revisi
 from core.services.workbench.facts.source_revisions import CALENDAR_WRITE_SOURCE_KEYS
 from core.shared.stored_dates import stored_day
 
-from ..calendar_reading import is_working_row
+from ..calendar_reading import is_working_row, schedulable_hours
 from ..calendars import CalendarDayFacts, CalendarReading, WorkbenchCalendarService, builds_from_default
 from .file_codec import read_calendar_file, read_clock, read_date
 from .file_writer import number_text, percent_text
@@ -77,28 +77,26 @@ def calendar_row_note(
     """日历文件单行写入前的异常确认说明；全局与个人日历共用，返回非空说明即要求用户确认。"""
     if after["day_type"] == "holiday" and schedulable:
         return "这一天是假期但安排了工时，能排产，日历页上这一天显示为可排产；" + EFFICIENCY_BLANK_RULE + "。"
+    extra_scope = "前夜跨入班次另计" if subject else "前夜跨入班次与个人安排另计"
     if facts.periods and not schedulable:
         weekend_default = defaulted_type and after["day_type"] == "holiday"
         return (
             "这一天安排了工时，但普通件和急件都不允许，"
             + subject
-            + "实际一道工序也排不进来。"
+            + "本条班次配置无可排工时（"
+            + extra_scope
+            + "）。"
             + (WEEKEND_DEFAULT_RULE if weekend_default else PERMISSION_REMEDY)
         )
     if after["day_type"] == "workday" and not facts.periods:
         return (
-            "这一天是工作日，但可排工时是 0，排产时" + subject + "一道工序也排不进来。"
-            "要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"
+            "这一天是工作日，但"
+            + subject
+            + "本条班次配置的可排工时是 0（"
+            + extra_scope
+            + "）。要按本条配置上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"
         )
     return None
-
-
-def schedulable_hours(row: Dict[str, Any], facts: PeriodFacts) -> float:
-    """「可排工时」列的取值，全局与个人日历文件共用：这一天能排产（is_working_row）才是工作时段的工时，排不了就是 0。
-
-    登记的时段照常在时段列导出；这一列导入时不看，所以旧文件照样能回导。
-    """
-    return facts.hours if is_working_row(row, facts.periods) else 0
 
 
 #: 保存规则里补丁字段名对应的文件列。
@@ -142,7 +140,7 @@ def check_range(start_date: str, end_date: str) -> None:
 
 
 def check_calendar_file_span(start_day: date, end_day: date) -> None:
-    """导入文件里未阻断行的最早与最晚日期跨度准入；全局与个人日历文件共用。"""
+    """导入文件里所有已解析日期的最早与最晚日期跨度准入；全局与个人日历文件共用。"""
     if (end_day - start_day).days + 1 > MAX_RANGE_DAYS:
         raise ValidationError(
             FILE_SPAN_TEXT + "超过 " + str(MAX_RANGE_DAYS) + " 天，请拆成多个文件分批上传。",
@@ -274,6 +272,9 @@ def prepare_static_calendar_rows(
                 period_error=period_error,
             )
         )
+    parsed_days = [spec.parsed_day for spec in prepared if spec.parsed_day is not None]
+    if parsed_days:
+        check_calendar_file_span(min(parsed_days), max(parsed_days))
     return prepared
 
 
@@ -368,9 +369,8 @@ class WorkbenchCalendarFileService:
         dated = [(cast(date, spec.parsed_day), spec.values["date"]) for spec in specs if not spec.errors]
         if not dated:
             return None
-        start_day, start_iso = min(dated, key=lambda item: item[0])
-        end_day, end_iso = max(dated, key=lambda item: item[0])
-        check_calendar_file_span(start_day, end_day)
+        _start_day, start_iso = min(dated, key=lambda item: item[0])
+        _end_day, end_iso = max(dated, key=lambda item: item[0])
         return self.calendar.read_range(start_iso, end_iso)
 
     @staticmethod

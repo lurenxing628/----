@@ -1,30 +1,31 @@
-"""Preview and confirm exact shipment intent using the shared receipt transaction.
+"""Preview and confirm exact shipment intent using the shared command transaction and preview digest.
 
 An arrival that reports its pieces as completed prepares one completion report per member in the same ledger read and
 writes them in the same transaction, under the same request key, through the shared report commit. Members share one
 period, so this is open to one operation or the members of one merged outsourcing cycle only."""
 
 import getpass
+import hashlib
+import uuid
 from datetime import datetime
-from typing import Callable, cast
+from typing import Any, Callable, Mapping
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_execution_input import require_local_operator
 from core.models.workbench_outsourcing import reject
 from core.models.workbench_outsourcing_input import normalize_input, receipt_record, receipt_times
-from core.services.workbench.commands import WorkbenchCommandService, current_command_receipt_ref
+from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.services.workbench.execution.production_report_commit import commit_prepared_reports
 from core.services.workbench.execution.production_report_dependencies import ReportDependencies
-from core.services.workbench.execution.production_report_prepare import normalize_items
+from core.shared.strict_json import canonical_json
 
 from .projection import values
 from .service import WorkbenchOutsourcingService
 
-
-def _task_ref(facts, operation_ref):
-    """成员在当前正式计划里在用安排的编号；没有在用安排时交工序编号，由报工准备按未排产或已结案原样拒绝。"""
-    current = facts["current_tasks"]
-    return current[operation_ref]["task_ref"] if operation_ref in current else operation_ref
+OUTSOURCING_PREVIEW_SCOPE = "outsourcing.confirm"
+_PREVIEW_STALE = "预检结果已过期，这次登记没有保存。请重新预检。"
+_FACTS_CHANGED = "预检之后外协或现场记录已变化，这次登记没有保存。请重新预检。"
 
 
 def _require_one_period(ledger_scope, execution, members):
@@ -45,50 +46,101 @@ def _require_one_period(ledger_scope, execution, members):
     return dependencies
 
 
+def _outsourcing_target_identity(prepared: Mapping[str, Any]):
+    previous = prepared["previous"]
+    return ("outsourcing", prepared["subject"], None if previous is None else previous["fact_ref"])
+
+
+def _outsourcing_preview_digest(prepared: Mapping[str, Any]) -> str:
+    """确定性外协预检摘要：严格排除随机 ``fact_ref``/``report_ref``/``revision_ref`` 与墙钟 ``recorded_at``。"""
+    reports = prepared["reports"]
+    sync_reports = (
+        []
+        if reports is None
+        else [
+            {
+                "operation_ref": row["operation_ref"],
+                "recorded_against_task_ref": row["recorded_against_task_ref"],
+                "recorded_against_plan_ref": row["recorded_against_plan_ref"],
+                "values": row["values"],
+                "declared_operator": row["declared_operator"],
+            }
+            for row in reports.appended
+        ]
+    )
+    target_quantity = prepared["source"]["target_quantity"]
+    returned = prepared["record"].values["returned_quantity"]
+    payload = {
+        "outsourcing_ref": prepared["ref"],
+        "target": prepared["origin"],
+        "before": prepared["before"],
+        "after": prepared["record"].values,
+        "quantities": {
+            "target_quantity": target_quantity,
+            "remaining_quantity": target_quantity - returned,
+        },
+        "reason": prepared["record"].reason,
+        "sync_reports": sync_reports,
+        "can_confirm": True,
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 class WorkbenchOutsourcingCommandService:
-    def __init__(self, conn, *, clock: Callable[[], datetime], actor_provider=None, context_factory):
+    def __init__(
+        self,
+        conn,
+        *,
+        clock: Callable[[], datetime],
+        actor_provider=None,
+        preview_retainer,
+        preview_admitter,
+    ):
         self.conn = conn
         self.reader = WorkbenchOutsourcingService(conn)
         self.clock = clock
         self.commands = WorkbenchCommandService(conn)
         self.actor_provider = actor_provider or getpass.getuser
-        self.context_factory = context_factory
+        self.preview_retainer = preview_retainer
+        self.preview_admitter = preview_admitter
         self.reports = WorkbenchProductionReportService(conn, clock=clock, actor_provider=self.actor_provider)
 
     def now(self):
         return self.clock().replace(microsecond=0)
 
-    def _prepare(self, payload, *, parsed_times, now: datetime, ticket=None, times=None):
-        """Load the receipt's facts (and, for a synced arrival, its members' ledger facts in the same read), confirm
-        them with ``ticket``, then check the rules and prepare the record and its reports. ``times`` are a new
-        registration's time checks, already done before the lock."""
+    def _prepare(
+        self,
+        payload,
+        *,
+        parsed_times,
+        now: datetime,
+        actor: str = "",
+        times=None,
+        expected_target_identity=None,
+    ):
+        """Load the receipt's facts (and, for a synced arrival, its members' ledger facts in the same read), check the
+        rules and prepare the record and its reports."""
         creating = "target" in payload
         if creating:
             header, previous, target = None, None, payload["target"]
         else:
             header, previous = self.reader.admitted_receipt(payload["outsourcing_ref"])
+            if (
+                expected_target_identity is not None
+                and ("outsourcing", payload["outsourcing_ref"], previous["fact_ref"]) != expected_target_identity
+            ):
+                raise WorkbenchCommandRejected("stale_write", _FACTS_CHANGED)
             target = header["target"]
         sources = self.reader.sources.capture([target], include_routes=creating, include_memberships=creating)
-        source = sources.load_facts(target)
+        source = sources.load_facts(target, include_public=creating)
         memberships = sources.memberships(target["operation_refs"]) if creating else None
         synced = "arrival_quantity" in payload and payload["sync_production_report"]
         with self.reports.ledger.read_snapshot() as ledger_scope:
             execution = self.reports.ledger.load(ledger_scope, target["operation_refs"]) if synced else None
-            snapshot = {
-                "input": payload,
-                "source": source["scoped"],
-                "memberships": memberships,
-                "header": header,
-                "latest_fact_ref": None if previous is None else previous["fact_ref"],
-            }
-            if synced:
-                snapshot["execution"] = {
-                    op: self.reports.ledger.fact_snapshot(execution, op) for op in target["operation_refs"]
-                }
-            if ticket is not None:
-                ticket.confirm(snapshot)
             sources.validate_target_rules(target, source["supplier"], source["operations"], new_registration=creating)
             if creating and memberships:
+                if expected_target_identity is not None:
+                    raise WorkbenchCommandRejected("stale_write", _FACTS_CHANGED)
                 reject(
                     "这些工序已经有外协登记了；请打开原来的登记修改，不要重复登记或换组。",
                     "constraint_conflict",
@@ -117,11 +169,20 @@ class WorkbenchOutsourcingCommandService:
             if synced:
                 dependencies = _require_one_period(ledger_scope, execution, target["operation_refs"])
                 reports = self._prepare_reports(
-                    ledger_scope, execution, target, record, payload, parsed_times, dependencies=dependencies, now=now
+                    ledger_scope,
+                    execution,
+                    target,
+                    record,
+                    payload,
+                    parsed_times,
+                    dependencies=dependencies,
+                    actor=actor,
+                    now=now,
                 )
         return {
             "ref": None if creating else payload["outsourcing_ref"],
             "target": target,
+            "origin": source["public"] if header is None else header["origin"],
             "source": source,
             "previous": previous,
             "before": before,
@@ -129,31 +190,26 @@ class WorkbenchOutsourcingCommandService:
             "times": times,
             "reports": reports,
             "input": payload,
-            "snapshot": snapshot,
             "subject": target["batch_ref"] if creating else payload["outsourcing_ref"],
         }
 
-    def _prepare_reports(self, ledger_scope, execution, target, record, payload, parsed_times, *, dependencies, now):
+    def _prepare_reports(
+        self, ledger_scope, execution, target, record, payload, parsed_times, *, dependencies, actor: str, now: datetime
+    ):
         """One completion report per member for this arrival: from the report start to the arrival, the arrived
         pieces, under the receipt's declared operator, checked at ``now``, the arrival's own judgment time. A rejection
         keeps the shared report preparation's code and message and points at the sync choice, so the form can offer
         recording the logistics only."""
         members = target["operation_refs"]
-        report = {
-            "actual_start": record.report_start,
-            "actual_end": record.arrival_at,
-            "completed_quantity": record.arrival_quantity,
-            "declared_operator": payload["declared_operator"],
-        }
-        items = normalize_items(
-            [{"action": "create", "ref": _task_ref(execution, op), "payload": report} for op in members],
-            parsed_times=parsed_times,
-        )
         try:
-            return self.reports.prepare_loaded_batch(
+            return self.reports.prepare_outsourcing_arrival_reports(
                 ledger_scope,
-                items,
                 operation_refs=members,
+                actual_start=record.report_start,
+                actual_end=record.arrival_at,
+                completed_quantity=record.arrival_quantity,
+                declared_operator=payload["declared_operator"],
+                actor=actor,
                 before=execution,
                 parsed_times=parsed_times,
                 dependencies=dependencies,
@@ -176,9 +232,15 @@ class WorkbenchOutsourcingCommandService:
         normalized = normalize_input(payload, parsed_times=parsed_times)
         with self.reader.read_snapshot():
             prepared = self._prepare(normalized, parsed_times=parsed_times, now=now)
+            preview_ref = self.preview_retainer(
+                OUTSOURCING_PREVIEW_SCOPE,
+                target_identity=_outsourcing_target_identity(prepared),
+                normalized_input=normalized,
+                preview_output_digest=_outsourcing_preview_digest(prepared),
+            )
             return {
                 "outsourcing_ref": prepared["ref"],
-                "target": prepared["source"]["public"],
+                "target": prepared["origin"],
                 "before": prepared["before"],
                 "after": prepared["record"].values,
                 **self._quantities(prepared),
@@ -186,38 +248,33 @@ class WorkbenchOutsourcingCommandService:
                 "production_reports": [] if prepared["reports"] is None else prepared["reports"].rows,
                 "input": normalized,
                 "can_confirm": True,
-                "write_context": self.context_factory(prepared["subject"], ["confirm"], prepared["snapshot"]),
+                "preview_ref": preview_ref,
+                "capabilities": {"confirm": True},
+                "blocked_reasons": [],
             }
 
-    def execute(self, payload, *, request_key, admit_context):
-        parsed_times = {}
-        normalized = normalize_input(payload, parsed_times=parsed_times)
-        subject = cast(
-            str,
-            normalized["outsourcing_ref"]
-            if "outsourcing_ref" in normalized
-            else cast(dict, normalized["target"])["batch_ref"],
-        )
+    def execute(self, preview_ref: str, *, request_key: str):
+        record = self.preview_admitter(OUTSOURCING_PREVIEW_SCOPE, preview_ref, stale_message=_PREVIEW_STALE)
+        normalized = record.normalized_input
+        receipt_ref = uuid.uuid4().hex
 
-        def admit_ticket():
+        def guard():
+            self.preview_admitter(OUTSOURCING_PREVIEW_SCOPE, preview_ref, stale_message=_PREVIEW_STALE)
             now = self.now()
-            # 新增登记的时间先后（422 字段定位）不依赖库状态，先于验票拒绝无效输入；
-            # 涉及库事实的 memberships、来源规则、应回件数与报工准备均留在锁内事实核票之后。
-            times = (
-                receipt_times(None, normalized, now, parsed_times=parsed_times, earliest_arrival_at=None)
-                if "target" in normalized
-                else None
+            actor = require_local_operator(self.actor_provider)
+            prepared = self._prepare(
+                normalized,
+                parsed_times={},
+                now=now,
+                actor=actor,
+                expected_target_identity=record.target_identity,
             )
-            ticket = admit_context(subject, "confirm")
-            return ticket, times, now
-
-        def guard(admitted):
-            ticket, times, now = admitted
-            prepared = self._prepare(normalized, parsed_times=parsed_times, now=now, ticket=ticket, times=times)
-            actor = self.actor_provider()
-            if type(actor) is not str or not actor.strip() or "\x00" in actor or len(actor) > 200:
-                raise RuntimeError("Actual local application operator is required")
-            prepared["actor"] = actor.strip()
+            if (
+                _outsourcing_target_identity(prepared) != record.target_identity
+                or _outsourcing_preview_digest(prepared) != record.preview_output_digest
+            ):
+                raise WorkbenchCommandRejected("stale_write", _FACTS_CHANGED)
+            prepared["actor"] = actor
             return prepared
 
         def mutate(prepared):
@@ -239,21 +296,21 @@ class WorkbenchOutsourcingCommandService:
                     self.conn,
                     reports,
                     request_key=request_key,
-                    receipt_ref=current_command_receipt_ref(),
+                    receipt_ref=receipt_ref,
                     now=now,
                 )["rows"]
             )
-            record = prepared["record"]
+            record_obj = prepared["record"]
             return WorkbenchCommandOutcome(
                 "committed",
                 {
                     **refs,
-                    **record.values,
+                    **record_obj.values,
                     **self._quantities(prepared),
-                    "target": prepared["source"]["public"],
+                    "target": prepared["origin"],
                     "declared_operator": normalized["declared_operator"],
                     "local_operator": prepared["actor"],
-                    "reason": record.reason,
+                    "reason": record_obj.reason,
                     "confirmed_at": now_text,
                     "production_reports": report_rows,
                     "refresh_required": True,
@@ -261,11 +318,8 @@ class WorkbenchOutsourcingCommandService:
             )
 
         return self.commands.execute(
-            request_key=request_key,
             action="outsourcing.confirm",
-            context_ref=subject,
-            normalized_input=normalized,
-            admit_ticket=admit_ticket,
             guard=guard,
             mutate=mutate,
+            receipt_ref=receipt_ref,
         )

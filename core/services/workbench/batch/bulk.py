@@ -83,11 +83,12 @@ class WorkbenchBatchBulkService:
     @staticmethod
     def _generation_rows(payload, preparation):
         """批量生成工序的逐批分组，预检与确认共用：已有工序的跳过，零件工艺未齐的跳过并写明卡在哪一段，其余将生成。"""
+        with_operations = preparation.facts["operation_batch_ids"]
         rows = []
         for ref in payload["refs"]:
             batch = preparation.batch(ref)
             stage = project_part_workflow(preparation.parts[batch["part_no"]])["stage"]
-            if preparation.relations[batch["batch_id"]]["operations"]:
+            if batch["batch_id"] in with_operations:
                 group, reason = "has_operations", _HAS_OPERATIONS
             elif stage != "ready":
                 group = "template_incomplete"
@@ -222,15 +223,18 @@ class WorkbenchBatchBulkService:
     def _copy(self, payload, facts, source_relations, changes):
         writer, prepared, requirements = self._prepare_copy_write(facts, source_relations, changes)
         applied = self.domain.apply_prepared_many([change for _ref, _batch, change in changes])
+        targets = [
+            (change.business_code, [prepared[op["id"]] for op in source_relations[batch["batch_id"]]["operations"]])
+            for _ref, batch, change in changes
+        ]
+        copied_by_batch = writer.copy_prepared_instances_many(targets)
+        materials = BatchMaterialRepository(self.conn)
         outcomes = []
         for (ref, batch, change), result in zip(changes, applied):
             code = change.business_code
             batch_ops = source_relations[batch["batch_id"]]["operations"]
-            copied_ids = writer.copy_prepared_instances(code, [prepared[op["id"]] for op in batch_ops])
-            mapping = {op["id"]: op_id for op, op_id in zip(batch_ops, copied_ids)}
-            BatchMaterialRepository(self.conn).copy_requirements(
-                code, mapping, requirements=requirements[batch["batch_id"]]
-            )
+            mapping = {op["id"]: op_id for op, op_id in zip(batch_ops, copied_by_batch[code])}
+            materials.copy_requirements(code, mapping, requirements=requirements[batch["batch_id"]])
             outcomes.append({**result.data, "source_ref": ref, "result": "committed"})
         return self._outcome(payload, outcomes)
 

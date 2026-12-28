@@ -206,11 +206,11 @@ def scope_text(data):
     return detail_text([items])
 
 
-def metadata(data, snapshot):
+def metadata(data, as_of: str):
     return [
         ["数据来源", data["provenance"]],
         ["计划", _plan_label(data["plan"])],
-        ["数据截至", local_time_text(snapshot["as_of"])],
+        ["数据截至", local_time_text(as_of)],
         ["筛选范围", scope_text(data)],
         ["统计说明与待补资料", _notes_text(data["data_gaps"])],
     ]
@@ -295,13 +295,13 @@ class _ChunkReader(io.RawIOBase):
         super().close()
 
 
-def export_table(data, rows, snapshot, format_name, estimated_rows: int) -> ReportExport:
+def export_table(data, rows, as_of: str, format_name, estimated_rows: int) -> ReportExport:
     if not rows:
         raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，请放宽筛选条件后重试。", 422)
     topic = data["topic"]
     columns = data["columns"]
     resource_codes = data["resource_codes"] if topic == "records" else {}
-    filename = export_title(topic) + "-" + export_stamp(snapshot["as_of"])
+    filename = export_title(topic) + "-" + export_stamp(as_of)
     if format_name == "csv":
         header = [column["label"] for column in columns] + [
             "数据截至",
@@ -312,7 +312,7 @@ def export_table(data, rows, snapshot, format_name, estimated_rows: int) -> Repo
         static_values = [
             csv_cell(value)
             for value in [
-                local_time_text(snapshot["as_of"]),
+                local_time_text(as_of),
                 scope_text(data),
                 data["provenance"],
                 _notes_text(data["data_gaps"]),
@@ -330,7 +330,7 @@ def export_table(data, rows, snapshot, format_name, estimated_rows: int) -> Repo
     saved = False
     try:
         sheet = workbook.create_sheet("范围与计算方式")
-        for row in metadata(data, snapshot):
+        for row in metadata(data, as_of):
             append_write_only_row(sheet, row)
         summary = data["summary"]
         hours_applicable = summary["processing_hours_applicable"]

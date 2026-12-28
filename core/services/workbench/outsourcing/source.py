@@ -9,7 +9,6 @@ every rejection is here.
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
 from core.models.duration import us_to_days
-from core.models.target_quantity import target_quantity
 from core.models.workbench_outsourcing import (
     MEMBER_KEYS,
     OPERATION_REVISION_KEYS,
@@ -47,10 +46,9 @@ def _public_source(target, batch, part, supplier, operations) -> Dict[str, Any]:
                 "operation_ref": op["identity"]["ref"],
                 "business_code": op["row"]["op_code"],
                 "sequence": op["row"]["seq"],
-                "piece": op["row"]["piece_id"],
                 "label": op["row"]["op_type_name"],
             }
-            for op in operations
+            for op in sorted(operations, key=lambda op: (op["row"]["seq"], op["identity"]["ref"]))
         ],
     }
 
@@ -87,11 +85,6 @@ def _scoped_source(target, batch, part, supplier, operations) -> Dict[str, Any]:
     }
 
 
-def _target_quantity(batch, operations) -> int:
-    """这次外协应回的件数：成员同属的分件为 1 件，整批工序为批次数量，与报工台账的目标数量同一规则。"""
-    return target_quantity(operations[0]["row"]["piece_id"], batch["row"]["quantity"])[1]
-
-
 class RegisteredTarget(NamedTuple):
     """An existing receipt's target resolved from the snapshot's captured facts and checked against its instance
     rules; a receipt that has to be signed builds its ScopedSource from these same facts."""
@@ -107,40 +100,27 @@ class RegisteredTarget(NamedTuple):
 
     @property
     def target_quantity(self) -> int:
-        return _target_quantity(self.batch, self.operations)
+        return self.batch["row"]["quantity"]
 
 
-class WorkbenchOutsourcingSourceService:
-    def __init__(self, conn, *, repo=None):
-        self.repo = WorkbenchOutsourcingSourceRepository(conn) if repo is None else repo
+class CapturedOutsourcingSources:
+    """Snapshot-local outsourcing source rules resolved purely from pre-captured facts."""
 
-    def capture(self, targets, *, include_routes=False, include_memberships=False):
-        """Resolve the same source rules from facts owned by this read snapshot."""
-        return WorkbenchOutsourcingSourceService(
-            None,
-            repo=self.repo.capture(
-                targets,
-                include_routes=include_routes,
-                include_memberships=include_memberships,
-            ),
-        )
+    def __init__(self, facts: WorkbenchOutsourcingSourceFacts):
+        self.facts = facts
 
     def memberships(self, operation_refs):
         """Existing receipt memberships of these operations, from this snapshot's captured facts."""
-        return self._captured().memberships(operation_refs)
+        return self.facts.memberships(operation_refs)
 
     def entity(self, ref, kind):
-        loaded = self.repo.active_entity(ref, kind)
+        loaded = self.facts.active_entity(ref, kind)
         if loaded is None:
             reject("原批次、零件或供应商已删除，请刷新重选。", "entity_not_found", 404)
         return loaded
 
-    def _captured(self) -> WorkbenchOutsourcingSourceFacts:
-        return cast(WorkbenchOutsourcingSourceFacts, self.repo)
-
-    @staticmethod
-    def operation(facts: WorkbenchOutsourcingSourceFacts, ref):
-        loaded = facts.operation(ref)
+    def operation(self, ref):
+        loaded = self.facts.operation(ref)
         if loaded is None:
             reject("原工序已删除，请刷新重选。", "entity_not_found", 404)
         return loaded
@@ -150,7 +130,7 @@ class WorkbenchOutsourcingSourceService:
         if len(operations) < 2:
             return
         first = operations[0]["row"]
-        route = self.repo.route_rows(first["batch_id"], first["piece_id"])
+        route = self.facts.route_rows(first["batch_id"])
         selected = {op["row"]["id"] for op in operations}
         positions = [index for index, op_id in enumerate(route) if op_id in selected]
         between = route[min(positions) : max(positions) + 1]
@@ -162,11 +142,10 @@ class WorkbenchOutsourcingSourceService:
             )
 
     def _resolve_raw(self, target):
-        facts = self._captured()
         batch = self.entity(target["batch_ref"], "batch")
         supplier = self.entity(target["supplier_ref"], "supplier")
-        part = facts.batch_part(target["batch_ref"])
-        operations = [self.operation(facts, ref) for ref in target["operation_refs"]]
+        part = self.facts.batch_part(target["batch_ref"])
+        operations = [self.operation(ref) for ref in target["operation_refs"]]
         return batch, supplier, part, operations
 
     def validate_target_rules(self, target, supplier, operations, *, new_registration: bool) -> None:
@@ -177,30 +156,52 @@ class WorkbenchOutsourcingSourceService:
                 reject("登记成员必须是所选批次的真实外协工序。", "constraint_conflict", 409)
             if row["supplier_id"] != supplier["row"]["supplier_id"]:
                 reject("登记供应商与工序承接供应商不一致，请核对。", "constraint_conflict", 409)
-        if len({op["row"]["piece_id"] for op in operations}) != 1:
-            reject("合并发出的工序须属于同一批次分件。", "constraint_conflict", 409)
         if new_registration:
             self.require_contiguous(operations)
 
-    def load_facts(self, target) -> Dict[str, Any]:
+    def load_facts(self, target, *, include_public: bool) -> Dict[str, Any]:
         """Resolve target identities, signing facts and the pieces to bring back, without same-version business
-        conflict checks."""
+        conflict checks. Public origin labels are built only for a new registration; subsequent updates reuse the
+        sealed ``header["origin"]``."""
         batch, supplier, part, operations = self._resolve_raw(target)
         scoped = _scoped_source(target, batch, part, supplier, operations)
-        return {
-            "public": _public_source(target, batch, part, supplier, operations),
+        loaded: Dict[str, Any] = {
             "identity": scoped["identity"],
             "scoped": scoped,
             "supplier": supplier,
             "operations": operations,
-            "target_quantity": _target_quantity(batch, operations),
+            "target_quantity": batch["row"]["quantity"],
         }
+        if include_public:
+            loaded["public"] = _public_source(target, batch, part, supplier, operations)
+        return loaded
 
     def registered_target(self, target) -> RegisteredTarget:
         """Validate an existing receipt's target instance rules; no signing identity is built here."""
         batch, supplier, part, operations = self._resolve_raw(target)
         self.validate_target_rules(target, supplier, operations, new_registration=False)
         return RegisteredTarget(target, batch, supplier, part, operations)
+
+
+class WorkbenchOutsourcingSourceService:
+    def __init__(self, conn):
+        self.repo = WorkbenchOutsourcingSourceRepository(conn)
+
+    def capture(self, targets, *, include_routes=False, include_memberships=False) -> CapturedOutsourcingSources:
+        """Resolve the same source rules from facts owned by this read snapshot."""
+        return CapturedOutsourcingSources(
+            self.repo.capture(
+                targets,
+                include_routes=include_routes,
+                include_memberships=include_memberships,
+            )
+        )
+
+    def entity(self, ref, kind):
+        loaded = self.repo.active_entity(ref, kind)
+        if loaded is None:
+            reject("原批次、零件或供应商已删除，请刷新重选。", "entity_not_found", 404)
+        return loaded
 
     def target_page(self, batch_ref, query: str, *, number: int, size: int):
         """Read one SQL page of external operations with joined live identities."""
@@ -245,7 +246,6 @@ def resolve_target_external_cycles(
             sequence=row["seq"],
             supplier_id=row["supplier_id"],
             batch_id=row["batch_id"],
-            piece_id=row["piece_id"],
         )
         if context is None:
             resolved[row["operation_ref"]] = (None, None)
@@ -269,14 +269,13 @@ def project_target_row(
         "operation_ref": row["operation_ref"],
         "business_code": row["op_code"],
         "sequence": row["seq"],
-        "piece": row["piece_id"],
         "label": row["op_type_name"],
         "batch_ref": row["batch_ref"],
         "supplier_ref": row["supplier_ref"],
         "outsourcing_ref": row["outsourcing_ref"],
         "ext_days": None if ext_us is None else us_to_days(ext_us),
         "external_group_ref": external_group_ref,
-        "target_quantity": target_quantity(row["piece_id"], row["batch_quantity"])[1],
+        "target_quantity": row["batch_quantity"],
         "can_register": not supplier_missing and row["outsourcing_ref"] is None,
         "issues": issues,
         "batch": {

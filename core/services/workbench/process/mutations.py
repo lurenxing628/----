@@ -199,8 +199,8 @@ class WorkbenchProcessMutationService:
         )
 
     def apply_prepared(self, prepared, *, now: datetime):
-        """Apply the held change directly inside the command's write lock, then settle workflow stamps once with
-        ``now``. A save that changes neither facts nor workflow stamps is unchanged."""
+        """Apply the held change directly inside the command's write lock; when facts changed, settle workflow stamps
+        once with ``now``, otherwise return unchanged without resettling."""
         if not self.conn.in_transaction:
             raise RuntimeError("工艺动作必须在外层BEGIN IMMEDIATE命令事务内执行。")
         identity, operations = prepared.identity, prepared.operations
@@ -225,10 +225,15 @@ class WorkbenchProcessMutationService:
             updates, group_updates = prepared.changes
             op_changes = hours_op_changes(updates)
             facts_changed = bool(op_changes or group_updates)
-            apply_prepared_hours(self.conn, op_changes, group_updates)
-        settled = settle_part_workflows(self.conn, [part_no], now=now)
-        changed = facts_changed or settled[part_no].flipped
+            if facts_changed:
+                apply_prepared_hours(self.conn, op_changes, group_updates)
+        if not facts_changed:
+            return WorkbenchCommandOutcome(
+                "unchanged",
+                {"entity_ref": identity.ref, "business_code": part_no, "stage": stage},
+            )
+        settle_part_workflows(self.conn, [part_no], now=now)
         return WorkbenchCommandOutcome(
-            "committed" if changed else "unchanged",
+            "committed",
             {"entity_ref": identity.ref, "business_code": part_no, "stage": stage},
         )

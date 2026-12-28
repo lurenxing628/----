@@ -87,7 +87,6 @@ def calendar_preview(preview) -> Dict[str, Any]:
     return {
         "preview_ref": preview.preview_ref,
         "created_at": preview.created_at,
-        "expires_at": preview.expires_at,
         "request": _copy_request(preview.request),
         "dates": list(preview.dates),
         "days": days,

@@ -176,7 +176,6 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "id",
             "op_code",
             "batch_id",
-            "piece_id",
             "seq",
             "op_type_id",
             "op_type_name",
@@ -218,15 +217,23 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "id",
             "batch_id",
             "material_id",
-            "required_qty",
-            "available_qty",
+            "required_micro",
+            "required_rem",
+            "required_den",
+            "available_micro",
+            "available_rem",
+            "available_den",
             "ready_status",
             "reviewed_batch_quantity",
             "quantity_review_required",
         ),
     ),
     ("batch_material_stages", "BatchMaterialStages", ("requirement_id", "operation_id")),
-    ("batch_material_arrivals", "BatchMaterialArrivals", ("id", "requirement_id", "arrival_date", "quantity")),
+    (
+        "batch_material_arrivals",
+        "BatchMaterialArrivals",
+        ("id", "requirement_id", "arrival_date", "qty_micro", "qty_rem", "qty_den", "origin_id"),
+    ),
     (
         "batch_quantity_splits",
         "BatchQuantitySplits",
@@ -320,8 +327,8 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("dashboard_handling", "WorkbenchDashboardHistory", ()),
     # 运行子表与试调子表只在写各自父头（WorkbenchRunJobs / WorkbenchTrialDrafts / WorkbenchTrialScenarios）的同一事务里同步写入，
     # 由父头事件推进对应来源修订；不可变大 JSON 列不进入 AFTER UPDATE 监听。
-    ("run_jobs", "WorkbenchRunJobs", ("state", "executor_ref", "started_at", "finished_at", "error_json")),
-    ("trial_records", "WorkbenchTrialDrafts", ("revision", "status", "validation_json", "updated_at")),
+    ("run_jobs", "WorkbenchRunJobs", ()),
+    ("trial_records", "WorkbenchTrialDrafts", ("revision", "status", "updated_at")),
     ("trial_records", "WorkbenchTrialScenarios", ()),
 )
 

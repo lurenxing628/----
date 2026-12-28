@@ -10,7 +10,7 @@ The resources a batch names are preloaded by ref; their operators' skills and au
 all at once (``read_operator_facts``) by a batch validated after its read snapshot closes.
 """
 
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Collection, Mapping, Optional, Set, Tuple
 
 from core.models.resource_capabilities import has_work_type_qualification
 from core.models.workbench_execution_input import EXTERNAL_EXCLUDED_FIELDS, reject
@@ -64,9 +64,12 @@ class ReportResourceValidator:
         self._skills_loaded = set()
         self._authorized_pairs = set()
         self._authorizations_loaded = set()
+        self._qualification_refs: Set[str] = set()
 
-    def preload(self, refs):
-        for row in self.repo.entity_rows_with_machine_type(refs):
+    def preload(self, refs: Collection[str], *, qualification_refs: Collection[str]) -> None:
+        qual_refs = set(qualification_refs)
+        self._qualification_refs.update(qual_refs)
+        for row in self.repo.entity_rows_with_machine_type(refs, qualification_refs=qual_refs):
             entity = WorkbenchEntityIdentity.from_row(row)
             ref = row["ref"]
             self.entities[ref] = entity
@@ -74,15 +77,18 @@ class ReportResourceValidator:
             if entity.active and row["stored_status"] is not None:
                 profile = {"inactive_reason": row["inactive_reason"]} if entity.kind == "operator" else None
                 self.public_statuses[ref] = public_resource_status(entity.kind, row["stored_status"], profile)
-            if row["kind"] == "machine":
+            if row["kind"] == "machine" and ref in qual_refs:
                 self.machine_types[row["entity_key"]] = set(row["op_type_ids"])
 
     def _pending_operators(self, loaded):
-        """The preloaded active operators whose facts ``loaded`` does not hold yet."""
+        """The preloaded active operators requiring qualification checks whose facts ``loaded`` does not hold yet."""
         return {
             entity.entity_key
-            for entity in self.entities.values()
-            if entity.kind == "operator" and entity.active and entity.entity_key not in loaded
+            for ref, entity in self.entities.items()
+            if ref in self._qualification_refs
+            and entity.kind == "operator"
+            and entity.active
+            and entity.entity_key not in loaded
         }
 
     def _read_skills(self, operators):

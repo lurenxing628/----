@@ -196,6 +196,7 @@ class MaintenancePageResult:
     rows: List[Dict[str, Any]]
     sources: List[Dict[str, Any]]
     total: int
+    number: int
     pages: int
     facts: Tuple[str, bytes]
     selected_backup: Optional[Dict[str, Any]] = None
@@ -410,11 +411,11 @@ def query_maintenance_records(
 
     total = len(entries)
     size = query["page_size"]
-    page = query["page"]
     pages = page_count(total, size)
+    number = min(query["page"], pages)
     page_rows: List[Dict[str, Any]] = []
-    if materialize_page and page <= pages:
-        for entry in entries[(page - 1) * size : page * size]:
+    if materialize_page:
+        for entry in entries[(number - 1) * size : number * size]:
             if entry.kind == "inline":
                 page_rows.append(entry.payload)
             else:
@@ -425,6 +426,7 @@ def query_maintenance_records(
         rows=page_rows,
         sources=sources,
         total=total,
+        number=number,
         pages=pages,
         facts=facts,
         selected_backup=selected_backup,

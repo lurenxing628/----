@@ -13,8 +13,10 @@ from .machine_capability_repo import MachineCapabilityRepository
 
 
 class WorkbenchReportValidationRepository(BaseRepository):
-    def entity_rows_with_machine_type(self, refs: Collection[str]) -> List[Dict[str, Any]]:
-        """读取这些 ref 的实体行，附带设备/人员存储状态与人员停用原因，设备行另带能做的全部工种 op_type_ids。"""
+    def entity_rows_with_machine_type(
+        self, refs: Collection[str], *, qualification_refs: Collection[str]
+    ) -> List[Dict[str, Any]]:
+        """读取这些 ref 的实体行，附带设备/人员存储状态与人员停用原因；仅对 ``qualification_refs`` 中的设备附带能做的全部工种 op_type_ids。"""
         if not refs:
             return []
         result = self.fetchall(
@@ -29,17 +31,20 @@ class WorkbenchReportValidationRepository(BaseRepository):
                 WHERE e.ref IN (SELECT value FROM json_each(?))""",
             (json.dumps(list(refs)),),
         )
-        capabilities = MachineCapabilityRepository(self.conn).by_machines(
-            [row["entity_key"] for row in result if row["kind"] == "machine"]
-        )
+        qual_refs = set(qualification_refs)
+        machine_keys = [row["entity_key"] for row in result if row["kind"] == "machine" and row["ref"] in qual_refs]
+        capabilities = MachineCapabilityRepository(self.conn).by_machines(machine_keys) if machine_keys else {}
         for row in result:
-            row["op_type_ids"] = capabilities[row["entity_key"]] if row["kind"] == "machine" else []
+            if row["kind"] == "machine" and row["ref"] in qual_refs:
+                row["op_type_ids"] = capabilities[row["entity_key"]]
+            else:
+                row["op_type_ids"] = []
         return result
 
     def batch_operation_rows(self, batch_ids: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
         """Complete active batch routes for non-empty deduplicated ``batch_ids``, grouped by batch_id."""
         rows = self.fetchall(
-            """SELECT bo.*,b.quantity AS batch_quantity,b.part_no,o.ref AS operation_ref
+            """SELECT bo.*,b.part_no,o.ref AS operation_ref
             FROM BatchOperations bo JOIN Batches b ON b.batch_id=bo.batch_id
             JOIN WorkbenchPlanSourceRefs o ON o.active=1 AND o.source_key=CAST(bo.id AS TEXT)
             WHERE bo.batch_id IN (SELECT value FROM json_each(?))

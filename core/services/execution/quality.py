@@ -2,7 +2,7 @@
 
 from typing import Any, Mapping
 
-from core.models.target_quantity import target_quantity
+from core.models.enums import OperationQuantityBasis
 from core.models.workbench_execution import ExecutionProjection
 
 INVALID_CODES = frozenset(("quantity_exceeded", "operation_retired"))
@@ -19,7 +19,8 @@ def quantity_exceeds(known, target):
 
 def operation_target(operation):
     gaps = []
-    basis, target = target_quantity(operation["piece_id"], operation["batch_quantity"])
+    basis = OperationQuantityBasis.BATCH.value
+    target = operation["batch_quantity"]
     if target is None:
         gaps.append(
             gap("target_quantity_unknown", "这道工序的计划应做数量缺失或无效，无法计算剩余数量，请核对批次数量。")
@@ -49,5 +50,4 @@ def recordable(operation: Mapping[str, Any], projection: ExecutionProjection) ->
     judgement in its ``data_quality``."""
     if projection.current_task_ref is None:
         return False
-    _basis, target = target_quantity(operation["piece_id"], operation["batch_quantity"])
-    return not quantity_exceeds(projection.known_completed_quantity, target)
+    return not quantity_exceeds(projection.known_completed_quantity, operation["batch_quantity"])

@@ -27,30 +27,28 @@ def snapshot(row):
     )
 
 
-def operation_code(batch_id, sequence, piece):
-    return batch_id + "_" + str(sequence).zfill(2) + ("_" + piece if piece is not None else "")
+def operation_code(batch_id: str, sequence: int) -> str:
+    return f"{batch_id}_{sequence:02d}"
 
 
 def template_copy_payload(row, batch_id, machine_id, operator_id):
-    """按模板复制出的新批次工序要写入的全部列。模板没有分件，复制出的是整批工序；模板也没有设备人员，
+    """按模板复制出的新批次工序要写入的全部列。模板没有设备人员，
     ``machine_id``、``operator_id`` 由调用方显式给出（可为空）。"""
     return {
         **{key: row[key] for key in SHARED_COLUMNS},
-        "op_code": operation_code(batch_id, row["seq"], None),
+        "op_code": operation_code(batch_id, row["seq"]),
         "batch_id": batch_id,
-        "piece_id": None,
         "machine_id": machine_id,
         "operator_id": operator_id,
     }
 
 
 def instance_copy_payload(row, batch_id):
-    """复制批次工序得到的新工序要写入的全部列：照抄原工序的分件与设备人员。"""
+    """复制批次工序得到的新工序要写入的全部列：照抄原工序的设备人员。"""
     return {
         **{key: row[key] for key in SHARED_COLUMNS},
-        "op_code": operation_code(batch_id, row["seq"], row["piece_id"]),
+        "op_code": operation_code(batch_id, row["seq"]),
         "batch_id": batch_id,
-        "piece_id": row["piece_id"],
         "machine_id": row["machine_id"],
         "operator_id": row["operator_id"],
     }

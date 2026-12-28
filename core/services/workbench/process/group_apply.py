@@ -92,24 +92,11 @@ def group_changes(prepared, discarded, *, names, by_group):
     cycle is compared in microseconds and shown in days."""
 
     def summary(group, members, supplier_id, total_us):
-        label = names.get(supplier_id)
-        mismatched = [row for row in members if group and row["supplier_id"] != supplier_id]
-        if mismatched:
-            label = (
-                (label or "未选供应商")
-                + "；"
-                + "、".join(
-                    "工序 {} 当前供应商 {}".format(
-                        row["seq"], names.get(row["supplier_id"]) or row["supplier_id"] or "未选"
-                    )
-                    for row in mismatched
-                )
-            )
         return {
             "operation_refs": [row["ref"] for row in members],
             "sequences": [row["seq"] for row in members],
             "supplier_id": supplier_id,
-            "supplier_label": label,
+            "supplier_label": names.get(supplier_id),
             "total_us": total_us,
             "merge_mode": group["merge_mode"] if group else "merged",
         }
@@ -149,7 +136,6 @@ class GroupsWritePlan:
     """外协段改动的完整最终写计划。"""
 
     departing: List[Dict[str, Any]]
-    groups_by_id: Dict[str, Dict[str, Any]]
     discarded: List[Dict[str, Any]]
     header_updates: List[Tuple[str, Dict[str, Any], Any, List[Dict[str, Any]]]]
     created_groups: List[Dict[str, Any]]
@@ -170,8 +156,6 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes):
         }
         for item in updated_items
     }
-    groups_by_id = {group["group_id"]: group for group in discarded}
-    groups_by_id.update({item["old"]["group_id"]: item["old"] for item in updated_items})
 
     departing = [
         op
@@ -219,7 +203,6 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes):
 
     return GroupsWritePlan(
         departing=departing,
-        groups_by_id=groups_by_id,
         discarded=list(discarded),
         header_updates=header_updates,
         created_groups=created_groups,
@@ -229,8 +212,8 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes):
 
 def apply_groups_plan(conn, part_no, plan: GroupsWritePlan) -> None:
     group_repo = ExternalGroupRepository(conn)
-    # 1. 先解绑离段/转段成员并保留其解绑前有效供应商，再删已解除的段头。
-    detach_group_members(conn, plan.departing, groups_by_id=plan.groups_by_id)
+    # 1. 先解绑离段/转段成员，再删已解除的段头。
+    detach_group_members(conn, plan.departing)
     for group in plan.discarded:
         group_repo.delete_for_part(part_no, group["group_id"])
     # 2. 更新保留段头并单向同步仍附着的活跃 merged 成员供应商；新建段头。

@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from decimal import Decimal
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
+from core.models.exact_qty import ExactQty
 from core.models.workbench_dashboard import MAX_FACT_ROWS, bounded
 from core.shared.stored_dates import accumulate_arrival_day
 from core.shared.strict_json import canonical_json
@@ -53,12 +53,12 @@ _PENDING_BATCHES_VERSION_WHERE_SQL = (
 )
 _ACTIVE_REPORTED_OPERATION_REFS_SQL = 'SELECT DISTINCT operation_ref FROM "WorkbenchProductionReports" WHERE voided = 0'
 _REVIEWED_ARRIVALS_SQL = (
-    "SELECT a.requirement_id, a.arrival_date, a.quantity "
+    "SELECT a.requirement_id, a.arrival_date, a.qty_micro, a.qty_rem, a.qty_den "
     "FROM json_each(?) j "
     'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
 )
 _BATCH_ARRIVALS_SQL = (
-    "SELECT a.requirement_id, a.id, a.arrival_date, a.quantity "
+    "SELECT a.requirement_id, a.id, a.arrival_date, a.qty_micro, a.qty_rem, a.qty_den, a.origin_id "
     "FROM json_each(?) j "
     'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
 )
@@ -255,20 +255,26 @@ class DashboardSourceRepository:
             cursor = self.conn.execute(_EXITED_TASKS_SQL + " AND s.task_ref = ?", (version, task_ref))
         return frozenset(row[0] for row in cursor)
 
-    def reviewed_arrival_totals(self, requirement_ids: Sequence[int], day: str) -> Dict[int, Optional[Decimal]]:
+    def reviewed_arrival_totals(self, requirement_ids: Sequence[int], day: str) -> Dict[int, Optional[ExactQty]]:
         """按已复核需求主键集合流式归约 ``<= day`` 的精确到料累计量；任一到料行日期非法则记 ``None``，空集合零 SQL。"""
         if not requirement_ids:
             return {}
-        totals: Dict[int, Optional[Decimal]] = {req_id: Decimal(0) for req_id in requirement_ids}
-        for req_id, raw_date, qty in self.conn.execute(_REVIEWED_ARRIVALS_SQL, (json.dumps(requirement_ids),)):
-            totals[req_id] = accumulate_arrival_day(totals[req_id], raw_date, qty, day)
+        totals: Dict[int, Optional[ExactQty]] = {req_id: ExactQty.ZERO for req_id in requirement_ids}
+        for req_id, raw_date, qty_micro, qty_rem, qty_den in self.conn.execute(
+            _REVIEWED_ARRIVALS_SQL, (json.dumps(requirement_ids),)
+        ):
+            totals[req_id] = accumulate_arrival_day(
+                totals[req_id], raw_date, ExactQty(qty_micro, qty_rem, qty_den), day
+            )
         return totals
 
-    def iter_arrivals(self, requirement_ids: Sequence[int]) -> Iterator[Tuple[int, int, object, object]]:
+    def iter_arrivals(
+        self, requirement_ids: Sequence[int]
+    ) -> Iterator[Tuple[int, int, object, int, int, int, Optional[int]]]:
         """按已唯一需求主键集合与 ``idx_material_arrival_requirement``（每需求内按 ``id`` 升序）流式遍历到料行，空集合零 SQL。"""
         if not requirement_ids:
             return iter(())
         return (
-            (row[0], row[1], row[2], row[3])
+            (row[0], row[1], row[2], row[3], row[4], row[5], row[6])
             for row in self.conn.execute(_BATCH_ARRIVALS_SQL, (json.dumps(requirement_ids),))
         )

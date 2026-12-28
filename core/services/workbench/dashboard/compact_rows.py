@@ -36,12 +36,10 @@ class DashboardTask(NamedTuple):
     op_code: Optional[str]
     process_label: str
     source: str
-    piece_id: Optional[str]
     quantity: Optional[int]
     remaining_quantity: Optional[int]
     batch_quantity: Optional[int]
     quantity_basis: Optional[str]
-    quantity_reason: Optional[str]
     retention_reason: Optional[str]
     machine_id: Optional[str]
     machine_ref: Optional[str]
@@ -153,12 +151,10 @@ def compact_task(
         op_code=intern(raw["op_code"]) if source == "external" else None,
         process_label=_intern_req(intern, task["process_label"]),
         source=source,
-        piece_id=intern(task["piece_id"]),
         quantity=intern_int(task["quantity"]),
         remaining_quantity=intern_int(task["remaining_quantity"]),
         batch_quantity=intern_int(task["batch_quantity"]),
         quantity_basis=intern(task["quantity_basis"]),
-        quantity_reason=intern(task["quantity_reason"]),
         retention_reason=intern(task["retention_reason"]),
         machine_id=intern(raw["machine_id"]),
         machine_ref=intern(task["machine_ref"]),
@@ -230,12 +226,10 @@ def task_to_analysis_dto(task: DashboardTask, *, plan_ref: str, batch_ref: str) 
         "sequence": task.seq,
         "process_label": task.process_label,
         "source": task.source,
-        "piece_id": task.piece_id,
         "quantity": task.quantity,
         "remaining_quantity": task.remaining_quantity,
         "batch_quantity": task.batch_quantity,
         "quantity_basis": task.quantity_basis,
-        "quantity_reason": task.quantity_reason,
         "retention_reason": task.retention_reason,
         "slot_quantity": None,
         "required_standard_hours": None,
@@ -305,7 +299,6 @@ def task_external_row(task: DashboardTask) -> Dict[str, Any]:
         "start_us": task.start_us,
         "end_us": task.end_us,
         "batch_id": task.batch_id,
-        "piece_id": task.piece_id,
         "seq": task.seq,
         "op_code": task.op_code,
         "op_type_name": task.process_label,

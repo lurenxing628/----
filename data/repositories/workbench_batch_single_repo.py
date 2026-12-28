@@ -89,10 +89,7 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
         )
         parts = self.fetchall(raw_table_select_sql("Parts") + " WHERE part_no=? ORDER BY rowid", (part_no,))
         part_operations, external_groups = self._template_rows([part_no]) if include_template else ([], [])
-        extra_ref_rows = self._fetch_entity_refs_by_refs(
-            (ref for ref in extra_refs if ref != batch_ref),
-            active_only=True,
-        )
+        extra_ref_rows = self._fetch_entity_refs_by_refs(ref for ref in extra_refs if ref != batch_ref)
         machine_ids, operator_ids, supplier_ids, op_type_ids = resource_owner_keys(
             operations,
             external_contexts,
@@ -199,14 +196,80 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
             batches, [row["batch_id"] for row in batches], {batch_row["part_no"]}, seed_rows
         )
 
+    def single_materials_tables(
+        self,
+        batch_row: Dict[str, Any],
+        batch_identity: WorkbenchEntityIdentity,
+        *,
+        extra_refs: Sequence[str] = (),
+    ) -> Dict[str, Any]:
+        """单批物料维护窄读：仅读本批工序（核对用料工序归属与整批性）、本批物料需求/到料/用料绑定、关联物料及对应活跃身份，
+        不读零件、模板、外协、拆批、资源目录、计划成员与执行台账。"""
+        batch_id = batch_row["batch_id"]
+        batch_ref = batch_identity.ref
+        req_sub = 'SELECT id FROM "BatchMaterials" WHERE batch_id=?'
+        operations = self.fetchall(
+            f"{raw_table_select_sql('BatchOperations')} WHERE batch_id=? ORDER BY rowid", (batch_id,)
+        )
+        batch_materials = self.fetchall(
+            f"{raw_table_select_sql('BatchMaterials')} WHERE batch_id=? ORDER BY rowid", (batch_id,)
+        )
+        arrivals = self.fetchall(
+            f"{raw_table_select_sql('BatchMaterialArrivals')} WHERE requirement_id IN ({req_sub}) ORDER BY rowid",
+            (batch_id,),
+        )
+        stages = self.fetchall(
+            f"{raw_table_select_sql('BatchMaterialStages')} WHERE requirement_id IN ({req_sub}) ORDER BY rowid",
+            (batch_id,),
+        )
+        extra_ref_rows = self._fetch_entity_refs_by_refs(ref for ref in extra_refs if ref != batch_ref)
+        material_ids = {row["material_id"] for row in batch_materials} | {
+            row["entity_key"] for row in extra_ref_rows if row["kind"] == "material"
+        }
+        seed_rows = [
+            {
+                "ref": batch_ref,
+                "kind": batch_identity.kind,
+                "entity_key": batch_identity.entity_key,
+                "revision": batch_identity.revision,
+                "active": int(batch_identity.active),
+            },
+            *extra_ref_rows,
+        ]
+        entity_refs = self._fetch_active_entity_refs_by_pairs(
+            (("material", mat_id) for mat_id in material_ids), seed_rows=seed_rows
+        )
+        return {
+            "Batches": [batch_row],
+            "BatchOperations": operations,
+            "BatchMaterials": batch_materials,
+            "BatchMaterialStages": stages,
+            "BatchMaterialArrivals": arrivals,
+            "Materials": self._fetch_union_by_rowid(
+                "Materials", (), [("material_id IN (SELECT value FROM json_each(?))", material_ids)]
+            ),
+            "WorkbenchEntityRefs": entity_refs,
+        }
+
     def split_parent_gate_tables(self, parent_id: str, parent_ref: str) -> Dict[str, Any]:
-        """详情读取里卡的父批过结构门要的两项点查：父批工序编号（报工由调用方经同一台账读出）与外协登记数（与各读取同一
+        """详情读取里卡的父批过结构门要的三项点查：父批工序编号、有效报工数（直查台账读模型）与外协登记数（与各读取同一
         ``_outsourcing_receipt_counts``）。"""
         operation_ids = [
             row["id"]
             for row in self.fetchall('SELECT id FROM "BatchOperations" WHERE batch_id=? ORDER BY rowid', (parent_id,))
         ]
+        report_count = int(
+            self.fetchvalue(
+                "SELECT COALESCE(SUM(oes.active_report_count), 0) "
+                'FROM "BatchOperations" bo '
+                'JOIN "WorkbenchPlanSourceRefs" psr ON psr.active = 1 AND psr.source_key = CAST(bo.id AS TEXT) '
+                'JOIN "OperationExecutionStates" oes ON oes.operation_ref = psr.ref '
+                "WHERE bo.batch_id = ?",
+                (parent_id,),
+            )
+        )
         return {
             "operation_ids": operation_ids,
+            "report_count": report_count,
             "outsourcing_receipt_counts": self._outsourcing_receipt_counts([parent_ref]),
         }

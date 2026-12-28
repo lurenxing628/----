@@ -1,8 +1,8 @@
 """Read-model composition, independent from Flask transport and export rendering.
 
-``WorkbenchCalibrationService`` reads stored rows inside the caller's read snapshot; ``evaluate_calibration``,
-``calibration_workspace``, ``export_suggestions`` and ``suggestion_detail`` only work on facts
-already read, so they run after the read transaction is released.
+``WorkbenchCalibrationService`` reads stored rows inside the caller's read snapshot; ``calibration_workspace``,
+``export_suggestions`` and ``suggestion_detail`` only work on facts already read, so they run after the read
+transaction is released.
 """
 
 from datetime import datetime
@@ -15,6 +15,7 @@ from core.shared.pagination import page_count
 
 from .facts import (
     DEFAULT_DETAIL_SAMPLE_PAGING,
+    NOT_IN_FILTER_MESSAGE,
     CalibrationFacts,
     DetailSamplePageRequest,
     project_detail_samples,
@@ -22,11 +23,9 @@ from .facts import (
     read_single_template_row,
 )
 from .method import CalibrationSuggestion, calibration_method_spec, public_sample
-from .samples import active_sample_reports, template_snapshot_text
+from .samples import template_snapshot_text
 from .table import filter_rows
 from .template_lineage_calibration import CalibrationEvaluation
-
-_NOT_IN_FILTER_MESSAGE = "这条建议不在当前筛选结果里。数据可能已更新，请刷新后重新选择。"
 
 _SORT_KEYS: Dict[str, Callable[[CalibrationSuggestion], Any]] = {
     "part_no": lambda row: row.part_no,
@@ -34,7 +33,7 @@ _SORT_KEYS: Dict[str, Callable[[CalibrationSuggestion], Any]] = {
     "old_unit_hours": lambda row: row.old_unit_us,
     "suggested_unit_hours": lambda row: row.suggested_unit_us,
     "sample_count": lambda row: row.sample_count,
-    "absolute_deviation_percent": lambda row: row.absolute_deviation_percent,
+    "absolute_deviation_percent": lambda row: None if row.exact_deviation is None else abs(row.exact_deviation),
     "status": lambda row: row.status,
 }
 
@@ -77,7 +76,6 @@ def calibration_workspace(
     evaluation: CalibrationEvaluation,
     query: CalibrationQuery,
     *,
-    clamp_page: bool,
     check_suggestion_ref: Optional[str],
     generated_at: str,
 ) -> Dict[str, Any]:
@@ -93,19 +91,13 @@ def calibration_workspace(
     rows = _sort_suggestions(matched_rows, query)
     total = len(rows)
     pages = page_count(total, query.size)
-    if clamp_page:
-        number = min(query.number, pages)
-    else:
-        if query.number > pages:
-            raise WorkbenchCommandRejected("snapshot_stale", "列表已更新，页码超出当前页数，请刷新列表。", 409)
-        number = query.number
+    number = min(query.number, pages)
     start = (number - 1) * query.size
     items = [row.to_list_item(generated_at=generated_at) for row in rows[start : start + query.size]]
     result: Dict[str, Any] = {
         "scope": query.scope(),
         "method_version": METHOD_VERSION,
         "method": calibration_method_spec(),
-        "source_constraints": [item.to_dict() for item in evaluation.source_constraints],
         "summary": {
             "total": len(base_rows),
             "suggested": sum(row.status == "suggested" for row in base_rows),
@@ -137,26 +129,24 @@ def export_suggestions(evaluation: CalibrationEvaluation, query: CalibrationQuer
 
 
 def suggestion_detail(detail, query: CalibrationQuery, *, as_of: datetime) -> Dict[str, Any]:
-    """One suggestion and its bounded visible sample pages (active reports only; correction histories load on demand)."""
+    """One suggestion and its bounded visible sample pages (per-sample reports load on demand)."""
     loaded = detail["loaded"]
-    if not filtered_suggestions((loaded.suggestion,), query):
-        raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
+    as_of_text = as_of.isoformat(timespec="seconds")
     samples_by_ref, sample_revisions = project_detail_samples(loaded, as_of=as_of)
-    ordered_refs = list(loaded.selected_refs) + list(loaded.excluded_page_refs) + list(loaded.unbound_page_refs)
-    samples = [public_sample(active_sample_reports(samples_by_ref[ref])) for ref in ordered_refs]
+    ordered_refs = list(loaded.selected_refs) + list(loaded.excluded_page_refs)
+    samples = [public_sample(samples_by_ref[ref]) for ref in ordered_refs]
     return {
         "scope": query.scope(),
         "method_version": METHOD_VERSION,
         "method": calibration_method_spec(),
-        "source_constraints": [item.to_dict() for item in loaded.source_constraints],
         "exports": {
             "formats": ["csv", "xlsx"],
         },
         "suggestion": loaded.suggestion.to_export_dict(
             template_snapshot=template_snapshot_text(loaded.template.operation_ref, loaded.template.revision),
             sample_revisions=sample_revisions,
-            snapshot=detail["snapshot"],
-            generated_at=as_of.isoformat(timespec="seconds"),
+            as_of=as_of_text,
+            generated_at=as_of_text,
         ),
         "samples": samples,
         "sample_pages": loaded.sample_pages,
@@ -175,19 +165,22 @@ class WorkbenchCalibrationService(CalibrationFacts):
         query,
         suggestion_ref: str,
         *,
-        bind_snapshot,
+        as_of: datetime,
         sample_paging: DetailSamplePageRequest = DEFAULT_DETAIL_SAMPLE_PAGING,
     ):
         """The stored facts of one suggestion's summary and visible sample pages; ``suggestion_ref`` is already validated."""
-        snapshot = self._bind(bind_snapshot)
-        as_of = datetime.fromisoformat(snapshot["as_of"])
         part_identity = self._resolve_part_identity(query)
         template = read_single_template_row(self.repo, suggestion_ref, query, part_identity=part_identity)
         if template is None:
-            raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
+            raise WorkbenchCommandRejected("entity_not_found", NOT_IN_FILTER_MESSAGE, 404)
         return {
-            "loaded": self.load_detail_template(ledger_scope, template, as_of=as_of, paging=sample_paging),
-            "snapshot": snapshot,
+            "loaded": self.load_detail_template(
+                ledger_scope,
+                template,
+                as_of=as_of,
+                paging=sample_paging,
+                accept_suggestion=lambda item: bool(filtered_suggestions((item,), query)),
+            ),
         }
 
     def read_sample_reports(
@@ -196,14 +189,11 @@ class WorkbenchCalibrationService(CalibrationFacts):
         query,
         suggestion_ref: str,
         sample_ref: str,
-        *,
-        bind_snapshot,
     ):
-        """On-demand full report history load for one sample belonging to ``suggestion_ref`` under the same snapshot."""
-        snapshot = self._bind(bind_snapshot)
+        """On-demand full report history load for one sample belonging to ``suggestion_ref``."""
         part_identity = self._resolve_part_identity(query)
         template = read_single_template_row(self.repo, suggestion_ref, query, part_identity=part_identity)
         if template is None:
-            raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
+            raise WorkbenchCommandRejected("entity_not_found", NOT_IN_FILTER_MESSAGE, 404)
         row, ledger = self.load_sample_reports(ledger_scope, template, sample_ref)
-        return {"row": row, "ledger": ledger, "snapshot": snapshot}
+        return {"row": row, "ledger": ledger}

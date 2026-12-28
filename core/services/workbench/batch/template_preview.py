@@ -29,7 +29,6 @@ def template_operation(prepared, projection, machine, operator) -> Dict[str, Any
     group = None if prepared.context is None else group_from_context(prepared.context)
     return {
         "sequence": row["seq"],
-        "piece_id": None,
         "label": row["op_type_name"],
         "source": row["source"],
         # 合并外协段按整段周期排产，成员的逐序周期不生效，与批次工序投影同一口径。

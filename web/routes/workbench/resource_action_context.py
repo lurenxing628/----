@@ -1,21 +1,17 @@
-"""Server-owned action/export values held directly by public token bindings."""
+"""Server-owned action/export values held in the bounded PreviewRegistry."""
 
-from dataclasses import dataclass
-from datetime import datetime
-from types import MappingProxyType
 from typing import cast
 
-from core.errors import ValidationError
 from core.models.workbench_action_values import UPSERT_IMPORT_MODES
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_resource_action import public_action_row, resource_scope_request, wire_resource_scope
+from core.models.workbench_resource_action import public_action_row, resource_scope_request
 from core.models.workbench_resource_file import instructions_for, public_columns
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_table_catalog import table_descriptor
 from core.models.workbench_table_descriptor import FILE_FORMATS
 from core.services.workbench.facts.file_issues_csv import ImportIssue, import_issues_csv
 from core.shared.key_sets import keys_conform
-from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token
+from web.public_token_registry import preview_digest
 
 from .api_responses import worded_read_endpoint
 from .request_json import (
@@ -27,20 +23,14 @@ from .request_json import (
     rejecter,
     single_value_arguments,
 )
-from .write_context import (
-    AdmittedPreviewToken,
-    preview_write_context,
-    retain_action_preview,
-    validate_preview_confirmation,
-)
+from .write_context import admit_preview, retain_preview
 
 PREVIEW_SCOPE = "workbench-resource-preview-v1"
-EXPORT_SCOPE = "workbench-resource-export-v1"
-EXPIRED_MESSAGE = "预检结果已过期，请重新预检。"
+EXPIRED_MESSAGE = "预检结果已失效，请重新预检。"
 IMPORT_MISMATCH_MESSAGE = "预检结果和这次操作对不上，数据没有改动。请点「重新预检」。"
 STALE_REF_MESSAGE = "这次操作的编号已失效，数据没有改动。请关掉弹窗后重新打开。"
 CONFIRM_MISMATCH_MESSAGE = "只能确认刚才预检过的那一批，数据没有改动。请点「重新预检」。"
-PAGE_STALE_MESSAGE = "本页数据已过期，数据没有改动。请刷新页面后重新填写。"
+PAGE_STALE_MESSAGE = "本页数据已变化，数据没有改动。请刷新页面后重新填写。"
 # Duplicate keys share the syntax-error text rather than silently taking the last scope or ref.
 BODY = BodyTexts(
     transport="提交的内容格式不正确，数据没有改动。请刷新页面后重新填写。",
@@ -49,15 +39,21 @@ BODY = BodyTexts(
 )
 
 
-@dataclass(frozen=True)
-class RetainedContext:
-    document: object
-    content: object
-
-
 read_endpoint = worded_read_endpoint(
     "资源预检或下载没有完成，数据没有改动。请刷新重试；仍不行请联系维护人员，并告知下方编号。"
 )
+
+
+def extract_expected_revision(
+    raw_input, key="expected_revision", *, message="提交内容缺少有效的版本信息，请刷新页面后重试。"
+):
+    """Validate and non-destructively peel a required positive integer revision key from ``raw_input``."""
+    if type(raw_input) is not dict or key not in raw_input:
+        raise WorkbenchCommandRejected("invalid_input", message, 400)
+    revision = raw_input[key]
+    if type(revision) is not int or revision <= 0:
+        raise WorkbenchCommandRejected("invalid_input", message, 400)
+    return revision, {name: value for name, value in raw_input.items() if name != key}
 
 
 def json_body(required, optional=()):
@@ -68,85 +64,76 @@ def json_body(required, optional=()):
 
 
 def scope_input(kind, body):
-    """The viewed list's validated request, its read-binding scope and snapshot token."""
-    request = resource_scope_request(kind, body["scope"], size=body.get("page_size", 20))
-    return request, request.scope(), opaque_ref(body["snapshot_ref"], STALE_REF_MESSAGE)
+    """The viewed list's validated request."""
+    return resource_scope_request(kind, body["scope"])
 
 
-def export_identity(arguments):
-    """The JSON view of export arguments: the request's wire scope plus any explicit refs."""
-    return {
-        **{key: value for key, value in arguments.items() if key != "request"},
-        "scope": wire_resource_scope(arguments["request"]),
-    }
+def _action_preview_target_identity(document):
+    action = document["operation"]
+    request = document["request"]
+    if "actual_source_ref" in request:
+        return (action, request["actual_source_ref"])
+    if "refs" in request:
+        return (action, tuple(sorted(request["refs"])))
+    return (action, request["kind"])
 
 
-def retain_context(namespace, document, content, *, key):
-    """Retain an export or field-report document, read-only, with its read binding or parsed source."""
-    token, expiry = issue_public_token_with_expiry(
-        namespace, RetainedContext(MappingProxyType(document), content), key=key, ttl_seconds=900
+def retain_action_preview_record(scope, preview):
+    document = preview.as_dict()
+    return retain_preview(
+        scope,
+        target_identity=_action_preview_target_identity(document),
+        normalized_input=preview,
+        preview_output_digest=preview_digest(document),
     )
-    return token, datetime.fromtimestamp(expiry).isoformat(timespec="seconds")
 
 
-def resolve_context(namespace, ref, code, *, expired_message=EXPIRED_MESSAGE):
-    try:
-        value = resolve_public_token(
-            namespace, ref, message="预检结果已过期，数据没有改动。请重新预检。", field="preview_ref"
-        )
-    except ValidationError as exc:
-        raise WorkbenchCommandRejected(code, expired_message) from exc
-    return value.document, value.content
-
-
-def retain_export(kind, document, read_binding, *, key):
-    """Retain a resource, relation or calendar export: the three share ``EXPORT_SCOPE``, so the document and its
-    reuse key both lead with ``kind``, the family ``resolve_export`` checks before any family field is read.
-    ``read_binding`` is the list snapshot the preview checked; a calendar export retains ``None`` and resolves its
-    own read snapshot when downloaded."""
-    return retain_context(EXPORT_SCOPE, {"kind": kind, **document}, read_binding, key=(kind,) + key)
-
-
-def resolve_export(ref, kind):
-    """The export document and read binding ``ref`` retained, refused as stale when it was issued for another kind."""
-    document, read_binding = resolve_context(EXPORT_SCOPE, ref, "snapshot_stale")
-    if document["kind"] != kind:
-        raise WorkbenchCommandRejected(
-            "snapshot_stale", "这次导出的编号属于另一类记录，没有开始下载。请刷新页面后重新点「导出」。"
-        )
-    return document, read_binding
-
-
-def admit_retained_context(namespace, ref, write_token) -> AdmittedPreviewToken:
-    """Step 0 retained-context admission: resolve once and validate write_token before prefetch or write lock."""
-    document, content = resolve_context(namespace, ref, "stale_write")
-    validate_preview_confirmation(write_token, ref)
-    return AdmittedPreviewToken(namespace, ref, (document, content), EXPIRED_MESSAGE)
+def admit_action_preview_record(
+    scope,
+    ref,
+    operation,
+    *,
+    stale_message=EXPIRED_MESSAGE,
+    mismatch_message=IMPORT_MISMATCH_MESSAGE,
+):
+    record = admit_preview(
+        scope,
+        ref,
+        stale_message=stale_message,
+        mismatch_message=mismatch_message,
+    )
+    preview = record.normalized_input
+    if preview.as_dict()["operation"] != operation:
+        raise WorkbenchCommandRejected("stale_write", mismatch_message)
+    return preview
 
 
 def issue_preview(kind, preview):
-    ref, expires_at = retain_action_preview(PREVIEW_SCOPE, preview)
+    ref = retain_action_preview_record(PREVIEW_SCOPE, preview)
     body = preview.as_dict()
     action = body["operation"]
-    context = preview_write_context(ref, expires_at, [action])
     rejected = body["summary"]["rejected"] != 0
-    if rejected:
-        context["capabilities"][action] = False
-        context["blocked_reasons"] = [
+    capabilities = {action: not rejected}
+    blocked_reasons = (
+        [
             {
                 "action": action,
                 "code": "constraint_conflict",
                 "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。",
             }
         ]
+        if rejected
+        else []
+    )
     result = {
         "preview_ref": ref,
-        "expires_at": expires_at,
         "operation": action,
         "summary": body["summary"],
         "rows": [public_action_row(row) for row in body["rows"]],
+        "notices": body["notices"],
         "can_confirm": not rejected,
-        "write_context": context,
+        "capabilities": capabilities,
+        "blocked_reasons": blocked_reasons,
         "columns": public_columns(kind),
     }
     if action.endswith(".import"):
@@ -162,28 +149,31 @@ def issue_preview(kind, preview):
 
 def issue_file_preview(preview, *, columns, instructions):
     """导入预检的公开响应。关联资料与日历文件家族共用；资源家族的 issue_preview 还要兼顾批量删除，不并进来。"""
-    ref, expires_at = retain_action_preview(PREVIEW_SCOPE, preview)
+    ref = retain_action_preview_record(PREVIEW_SCOPE, preview)
     body = preview.as_dict()
     action = body["operation"]
-    context = preview_write_context(ref, expires_at, [action])
     rejected = body["summary"]["rejected"] != 0
-    if rejected:
-        context["capabilities"][action] = False
-        context["blocked_reasons"] = [
+    capabilities = {action: not rejected}
+    blocked_reasons = (
+        [
             {
                 "action": action,
                 "code": "constraint_conflict",
                 "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。",
             }
         ]
+        if rejected
+        else []
+    )
     return {
         "preview_ref": ref,
-        "expires_at": expires_at,
         "operation": action,
         "summary": body["summary"],
         "rows": [public_action_row(row) for row in body["rows"]],
+        "notices": body["notices"],
         "can_confirm": not rejected,
-        "write_context": context,
+        "capabilities": capabilities,
+        "blocked_reasons": blocked_reasons,
         "columns": columns,
         "scope": body["request"]["scope"],
         "actual_source_ref": body["request"]["actual_source_ref"],
@@ -204,6 +194,15 @@ def upload_body():
         )
     content = read_upload_file("文件超过允许的大小，请缩小文件后重新选择，再点「开始预检」。")
     return content, fmt, mode
+
+
+def admit_export_format(body):
+    fmt = body["format"]
+    if fmt not in FILE_FORMATS:
+        raise WorkbenchCommandRejected(
+            "invalid_input", "下载只支持 CSV 或 XLSX 格式，没有开始下载。请重新选择格式后点「导出」。", 400
+        )
+    return fmt
 
 
 def admit_export_selection(body, *, explicit_value="selected", message):
@@ -261,11 +260,12 @@ def issues_query_ref():
 
 
 def _retained_import(namespace, operation, ref, expired_message):
-    """这张表一份还在有效期内的导入预检。同一保存区还放着别的表和批量删除的预检，编号属于别的操作同样按过期拒绝。"""
+    """这张表一份还在保留池里的导入预检。同一保存区还放着别的表和批量删除的预检，编号属于别的操作同样按失效拒绝。"""
     try:
-        preview = resolve_public_token(namespace, ref, message=expired_message, field="preview_ref")
-    except ValidationError as exc:
+        record = admit_preview(namespace, ref, stale_message=expired_message, mismatch_message=expired_message)
+    except WorkbenchCommandRejected as exc:
         raise WorkbenchCommandRejected("snapshot_stale", expired_message) from exc
+    preview = record.normalized_input
     if preview.as_dict()["operation"] != operation:
         raise WorkbenchCommandRejected("snapshot_stale", expired_message)
     return preview

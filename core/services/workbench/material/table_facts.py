@@ -3,15 +3,13 @@
 from dataclasses import dataclass
 from typing import Any, Dict
 
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.table_columns import index_columns
 from core.services.workbench.facts.table_index import ResourceTableIndex
-from core.shared.strict_parse import is_stored_number
 
 
 @dataclass(frozen=True)
 class MaterialRow:
-    """A stored Materials row whose permanent ref and stock passed the storage check."""
+    """A stored Materials row joined with its active identity; stock_qty is constrained by table CHECK."""
 
     raw: Dict[str, Any]
     ref: str
@@ -19,16 +17,8 @@ class MaterialRow:
 
 
 def material_row(raw):
-    """The one storage-boundary check of a read Materials row, which joins its active identity."""
-    stock = raw["stock_qty"]
-    if stock is not None and not is_stored_number(stock):
-        cause = ValueError("Materials material_id={!r} stock_qty={!r}".format(raw["material_id"], stock))
-        raise WorkbenchCommandRejected(
-            "storage_failure",
-            "物料「{}」的库存数量不是有效数字或超出有效范围，请核对原资料。".format(raw["material_id"]),
-            500,
-        ) from cause
-    return MaterialRow(raw, raw["ref"], stock)
+    """Wrap a read Materials row joined with its active identity."""
+    return MaterialRow(raw, raw["ref"], raw["stock_qty"])
 
 
 def material_table_index(rows):

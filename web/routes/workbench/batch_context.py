@@ -1,18 +1,15 @@
-"""Batch request shapes and signed previews, using common contexts and receipts."""
+"""Batch request shapes and retained previews backed by PreviewRegistry."""
 
 import re
-from datetime import datetime
 from types import MappingProxyType
 from typing import Dict, Union
 
-from core.errors import ValidationError
 from core.models.workbench_batch_query import SCOPE_FIELDS, batch_scope
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
-from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token
+from web.public_token_registry import PreviewRecord, preview_digest
 
-from .read_context import fact_value
 from .request_json import BodyTexts, single_value_arguments
-from .write_context import AdmittedPreviewToken, validate_preview_confirmation
+from .write_context import admit_preview, retain_preview
 
 PREVIEW_SCOPE = "workbench-batch-preview-v1"
 BODY = BodyTexts(
@@ -20,7 +17,7 @@ BODY = BodyTexts(
     malformed="提交的内容不完整或有多余项，还没有保存。请刷新页面后重新填写。",
     incomplete=SHAPE_REJECTED,
 )
-STALE = "本页数据已过期，还没有保存。请点「刷新资料」后重新填写。"
+STALE = "本页数据已变化，还没有保存。请点「刷新资料」后重新填写。"
 
 
 def read_scope():
@@ -38,15 +35,13 @@ def read_scope():
     return batch_scope(values)
 
 
-def save_preview(action, ref, payload, fingerprint, *, with_expiry=False):
-    token, expiry = issue_public_token_with_expiry(
+def save_preview(action, ref, payload, *, target_identity, preview_output) -> str:
+    return retain_preview(
         PREVIEW_SCOPE,
-        MappingProxyType({"action": action, "ref": ref, "input": payload, "fingerprint": fingerprint}),
-        key=(action, ref, fact_value(payload)),
-        group=fact_value(fingerprint),
-        ttl_seconds=900,
+        target_identity=target_identity,
+        normalized_input=MappingProxyType({"action": action, "ref": ref, "input": payload}),
+        preview_output_digest=preview_digest(preview_output),
     )
-    return (token, datetime.fromtimestamp(expiry).isoformat(timespec="seconds")) if with_expiry else token
 
 
 # 预检编号失效或对不上时：按动作说清没做成什么，并点名页面上真正用来重做这一步的按钮。
@@ -66,7 +61,6 @@ _RETRY = {
         "文件还没有导入",
         "点「重新预检」（若已修改文件内容，请先点「更换文件」重新选择文件）",
     ),
-    "export": ("导出范围", "没有开始下载", "重新点「下载批次清单」"),
 }
 _BULK_RETRY = {
     "update": "重新点「预览变更」",
@@ -86,22 +80,12 @@ def retry_message(action, reason, payload=None):
     return reason + "，" + _RETRY[action][1] + "。请" + retry_hint(action, payload) + "。"
 
 
-def load_preview(token, action, ref):
+def load_preview(token, action, ref) -> PreviewRecord:
     noun = _RETRY[action][0]
-    code = "snapshot_stale" if action == "export" else "stale_write"
-    expired = retry_message(action, noun + "已过期")
-    try:
-        binding = resolve_public_token(PREVIEW_SCOPE, token, message=expired, field="preview_ref")
-    except ValidationError as exc:
-        raise WorkbenchCommandRejected(code, expired) from exc
+    stale = retry_message(action, noun + "已失效")
+    mismatch = retry_message(action, noun + "和当前批次操作对不上")
+    record = admit_preview(PREVIEW_SCOPE, token, stale_message=stale, mismatch_message=mismatch)
+    binding = record.normalized_input
     if binding["action"] != action or binding["ref"] != ref:
-        raise WorkbenchCommandRejected(code, retry_message(action, noun + "和当前批次操作对不上"))
-    return binding
-
-
-def admit_preview(token, action, ref, write_token) -> AdmittedPreviewToken:
-    """Step 0 batch preview admission before taking the write lock."""
-    binding = load_preview(token, action, ref)
-    validate_preview_confirmation(write_token, token)
-    expired = retry_message(action, _RETRY[action][0] + "已过期")
-    return AdmittedPreviewToken(PREVIEW_SCOPE, token, binding, expired)
+        raise WorkbenchCommandRejected("stale_write", mismatch)
+    return record

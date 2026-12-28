@@ -61,14 +61,15 @@ def write_xlsx(kind, rows, template):
     columns = file_columns(kind)
     wb = openpyxl.Workbook(write_only=True)
     ws = wb.create_sheet(descriptor["sheet_name"])
-    notes, count = cell_notes(descriptor), 0
+    notes = cell_notes(descriptor) if template else None
+    count = 0
     try:
         configure_export_sheet(ws, (44 if field in ("route_raw", "remark") else 24 for field in columns))
         headers = []
         for index, field in enumerate(columns, 1):
             cell = WriteOnlyCell(ws, value=LABELS[field])
             cell.font = Font(bold=True)
-            if template:
+            if notes is not None:
                 cell.comment = Comment(notes[index - 1], "APS")
             headers.append(cell)
         ws.append(headers)

@@ -1,7 +1,7 @@
 """Exact actual-Gantt cohort and independent local-view export filters."""
 
 from dataclasses import dataclass, field
-from typing import Dict, NoReturn, Optional, Tuple
+from typing import Any, Mapping, NoReturn, Optional, Tuple
 
 from core.models.resource_identity import resource_search_text
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -120,31 +120,48 @@ class ActualGanttScope:
         return cls(**args)
 
 
-def resource_search_names(resources) -> Dict[str, str]:
-    """基于 data['resources'] 构造 ref -> 资源搜索文本映射，与前端 ActualGanttModel 保持同一搜索口径。"""
-    return {row["ref"]: resource_search_text(row["business_code"], row["label"]) for row in resources}
+def planned_identity(
+    task: Mapping[str, Any],
+    kind: str,
+    directory: Mapping[str, Mapping[str, Any]],
+) -> Optional[Tuple[Optional[str], Optional[str]]]:
+    """计划设备/人员唯一身份：``(directory[ref].business_code, task[kind + "_label"])``，不借实际目录名补计划历史。"""
+    ref = task[kind + "_ref"]
+    if ref is None:
+        return None
+    return directory[ref]["business_code"], task[kind + "_label"]
 
 
-def _search_name(names, ref):
-    """资源搜索词：没有引用为空；有引用就按本次资源目录取（计划与报工引用到的资源都已进目录）。"""
-    return "" if ref is None else names[ref]
+def _planned_search_name(task, kind: str, directory: Mapping[str, Mapping[str, Any]]) -> str:
+    identity = planned_identity(task, kind, directory)
+    return "" if identity is None else resource_search_text(*identity)
 
 
-def search_text(item, names):
-    """与前端 ActualGanttModel 同一组搜索词。计划执行主体按这一版冻结的工序来源取（ArrangementExecutor.searchWords）：
-    外协只取冻结的供应商名（没记供应商不出词），自制取计划设备、人员；报工取报工单号与实际设备、人员。"""
+def _actual_search_name(ref: Optional[str], directory: Mapping[str, Mapping[str, Any]]) -> str:
+    if ref is None:
+        return ""
+    resource = directory[ref]
+    return resource_search_text(resource["business_code"], resource["label"])
+
+
+def search_text(item, directory: Mapping[str, Mapping[str, Any]]) -> str:
+    """与前端 ActualGanttModel 同一组搜索词：外协只取冻结供应商名；自制计划侧仅取本行冻结名配业务编码（不拼目录实际名）；
+    报工侧取报工单号与实际资源目录的业务编码配实际名称。"""
     task, execution = item["task"], item["execution"]
     if task["source"] == "external":
         executor = [task["supplier_label"] or ""]
     else:
-        executor = [_search_name(names, task["machine_ref"]), _search_name(names, task["operator_ref"])]
-    terms = [task["batch_id"], str(task["sequence"]), task["process_label"], task["piece_id"] or "", *executor]
+        executor = [
+            _planned_search_name(task, "machine", directory),
+            _planned_search_name(task, "operator", directory),
+        ]
+    terms = [task["batch_id"], str(task["sequence"]), task["process_label"], *executor]
     for report in execution["reports"]:
         terms.extend(
             [
                 report["report_no"],
-                _search_name(names, report["actual_machine_ref"]),
-                _search_name(names, report["actual_operator_ref"]),
+                _actual_search_name(report["actual_machine_ref"], directory),
+                _actual_search_name(report["actual_operator_ref"], directory),
             ]
         )
     return " ".join(terms).lower()
@@ -171,7 +188,7 @@ def admit_actual_gantt_view(values) -> AdmittedActualGanttView:
     return AdmittedActualGanttView(query=query.strip(), late=late, selected_task_ref=selected, feedback=feedback)
 
 
-def view_items(data, view: AdmittedActualGanttView):
+def view_items(data, view: AdmittedActualGanttView, directory: Mapping[str, Mapping[str, Any]]):
     selected = view.selected_task_ref
     if selected is not None:
         matched = next((item for item in data["items"] if item["task"]["task_ref"] == selected), None)
@@ -181,7 +198,6 @@ def view_items(data, view: AdmittedActualGanttView):
     else:
         candidates = data["items"]
     query, late, feedback = view.query.lower(), view.late, view.feedback
-    search_names = resource_search_names(data["resources"]) if query else None
     return [
         item
         for item in candidates
@@ -194,5 +210,5 @@ def view_items(data, view: AdmittedActualGanttView):
                 else item["execution"]["execution_state"] == "unreported"
             )
         )
-        and (not query or query in search_text(item, search_names))
+        and (not query or query in search_text(item, directory))
     ]

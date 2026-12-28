@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_master_overview import DOMAINS, STATUS, MasterOverviewScope
@@ -15,7 +15,7 @@ from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 
 from .overview_calendar import add_calendar
-from .overview_facts import Bound, MasterOverviewFacts
+from .overview_facts import MasterOverviewFacts
 from .overview_graph import MasterOverviewGraph, text
 from .overview_process import add_process
 from .overview_relations import batch_relations, resource_profile_fields
@@ -56,24 +56,24 @@ def _matches_row(scope, row, needle):
     return any(needle in text(value).casefold() for value in searchable if value is not None)
 
 
+def _entity_issues(entity: Dict[str, Any]):
+    issue_count, relation_count = entity["issue_count"], entity["relation_count"]
+    for issue in entity["issues"]:
+        yield {**issue, "issue_count": issue_count, "relation_count": relation_count}
+
+
 @dataclass
 class MasterOverviewReadScope:
     facts: Any
     graph: MasterOverviewGraph
     entities: List[Dict[str, Any]]
     entity_by_key: Dict[Tuple[str, str], Dict[str, Any]]
-    issues: List[Dict[str, Any]]
 
     @classmethod
     def from_graph(cls, facts: Any, graph: MasterOverviewGraph) -> MasterOverviewReadScope:
         entities = graph.finalize()
         entity_by_key = {(row["domain"], row["ref"]): row for row in entities}
-        issues = [
-            {**issue, "issue_count": entity["issue_count"], "relation_count": entity["relation_count"]}
-            for entity in entities
-            for issue in entity["issues"]
-        ]
-        return cls(facts=facts, graph=graph, entities=entities, entity_by_key=entity_by_key, issues=issues)
+        return cls(facts=facts, graph=graph, entities=entities, entity_by_key=entity_by_key)
 
     def overview(self):
         by_domain = {domain: [] for domain, _ in DOMAINS}
@@ -94,14 +94,18 @@ class MasterOverviewReadScope:
             "basis": BASIS,
             "stats": {
                 "entities": len(self.entities),
-                "issues": len(self.issues),
+                "issues": sum(row["issue_count"] for row in self.entities),
                 "affected": sum(bool(row["issue_count"]) for row in self.entities),
                 "relations": len(self.graph.edges),
             },
         }
 
     def matched(self, scope):
-        rows = self.issues if scope.view == "issues" else self.entities
+        rows = (
+            (item for entity in self.entities for item in _entity_issues(entity))
+            if scope.view == "issues"
+            else self.entities
+        )
         needle = scope.query.casefold()
         matched = [row for row in rows if _matches_row(scope, row, needle)]
         matched.sort(key=lambda row: (row["business_code"], row["key"]))
@@ -111,8 +115,7 @@ class MasterOverviewReadScope:
     def page(self, scope, number, *, matched_rows=None, selected_entity=None):
         rows = self.matched(scope) if matched_rows is None else matched_rows
         pages = page_count(len(rows), scope.size)
-        if number > pages:
-            raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
+        number = min(number, pages)
         start = (number - 1) * scope.size
         page_rows = rows[start : start + scope.size]
         default_op_type_category = (
@@ -144,14 +147,7 @@ class MasterOverviewReadScope:
     def detail(self, scope, domain, ref, section, page):
         entity = self.resolve(domain, ref)
         needle = scope.query.casefold()
-        candidates = (
-            (
-                {**issue, "issue_count": entity["issue_count"], "relation_count": entity["relation_count"]}
-                for issue in entity["issues"]
-            )
-            if scope.view == "issues"
-            else (entity,)
-        )
+        candidates = _entity_issues(entity) if scope.view == "issues" else (entity,)
         if not any(_matches_row(scope, row, needle) for row in candidates):
             raise WorkbenchCommandRejected(
                 "scope_mismatch", "这条资料不在当前筛选范围里。请先清除筛选，或者从相关项里点进去。", 409
@@ -210,12 +206,10 @@ class MasterOverviewService:
         self.facts = MasterOverviewFacts(conn)
 
     def read(
-        self, *, as_of: datetime, bind_snapshot: Callable[[Dict[str, Any], str], Bound]
-    ) -> Tuple[MasterOverviewReadScope, Bound]:
-        """读事务只读来源修订、绑定读取范围并整批拉取资料表；身份索引、外协诊断、关联图和各视图都在事务外构建，不占着读锁。
-
-        ``bind_snapshot(state, as_of)`` 由路由给出，在读事务里拉表之前绑定这次读取；它的返回值（路由的读快照）随视图一起交回。"""
-        fact_scope, bound = self.facts.read(as_of=as_of, bind_snapshot=bind_snapshot)
+        self, *, as_of: datetime, verify_revisions: Optional[Callable[[Dict[str, int], str], Any]] = None
+    ) -> MasterOverviewReadScope:
+        """读事务只读来源修订、可选版本戳核对并整批拉取资料表；身份索引、外协诊断、关联图和各视图都在事务外构建，不占着读锁。"""
+        fact_scope = self.facts.read(as_of=as_of, verify_revisions=verify_revisions)
         graph = MasterOverviewGraph(fact_scope)
         add_resources(graph)
         add_process(graph)
@@ -223,4 +217,4 @@ class MasterOverviewService:
         resource_links(graph)
         resource_profile_fields(graph)
         batch_relations(graph)
-        return MasterOverviewReadScope.from_graph(fact_scope, graph), bound
+        return MasterOverviewReadScope.from_graph(fact_scope, graph)

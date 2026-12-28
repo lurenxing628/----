@@ -26,10 +26,6 @@ class CalendarDefaultsSnapshot:
     row: Optional[Dict[str, Any]]
     facts: PeriodFacts
 
-    @property
-    def write_binding(self) -> Dict[str, Any]:
-        return {"row": self.row}
-
 
 class WorkbenchCalendarDefaultsService:
     def __init__(self, conn):

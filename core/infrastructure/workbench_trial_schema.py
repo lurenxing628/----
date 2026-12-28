@@ -22,7 +22,7 @@ def workbench_trial_objects():
             row_count INTEGER NOT NULL CHECK(typeof(row_count)='integer' AND row_count>0),
             revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=1),
             status TEXT NOT NULL {status},
-            validation_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             local_operator TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE
         )""".format(
             _REF.format("draft_ref"),
@@ -54,16 +54,16 @@ def workbench_trial_objects():
             FOREIGN KEY(draft_ref) REFERENCES WorkbenchTrialDrafts(draft_ref)
         )""".format(_REF.format("scenario_ref")),
         "WorkbenchTrialScenarioRows": """CREATE TABLE WorkbenchTrialScenarioRows (
-            row_ref {} PRIMARY KEY, task_ref {} UNIQUE, scenario_ref TEXT NOT NULL,
+            scenario_ref TEXT NOT NULL,
             source_row_ref TEXT NOT NULL,
             ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>=0),
             operation_ref TEXT NOT NULL,
             current_json TEXT NOT NULL,
             payload_json TEXT NOT NULL,
-            UNIQUE(scenario_ref,source_row_ref), UNIQUE(scenario_ref,ordinal),
+            PRIMARY KEY(scenario_ref,source_row_ref), UNIQUE(scenario_ref,ordinal),
             FOREIGN KEY(scenario_ref) REFERENCES WorkbenchTrialScenarios(scenario_ref),
             FOREIGN KEY(source_row_ref) REFERENCES WorkbenchTrialRows(row_ref)
-        )""".format(_REF.format("row_ref"), _REF.format("task_ref")),
+        )""",
         # 试调目录的分页子查询（草稿默认、按状态、按来源，方案默认）各按一条与目录顺序同向的索引取当页，不做临时排序；
         # 草稿页的方案计数/最近保存时间、方案按草稿筛选走 idx_wb_trial_scenario_draft；方案按来源先经来源索引找到草稿。
         "idx_wb_trial_updated": "CREATE INDEX idx_wb_trial_updated ON WorkbenchTrialDrafts(updated_at DESC,draft_ref ASC)",

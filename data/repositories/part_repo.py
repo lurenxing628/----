@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Tuple, cast
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, cast
 
 from core.models.part import Part
 
 from .base_repo import BaseRepository
+from .workbench_identity_repo import WorkbenchIdentityRepository
 
 _PROCESS_READINESS_SQL = """
 WITH part_flags AS (
@@ -44,6 +45,16 @@ class PartRepository(BaseRepository):
                 (part.part_no,),
             ),
         )
+
+    def create_many(self, parts: Sequence[Part]) -> Dict[str, str]:
+        if not parts:
+            return {}
+        self.executemany(
+            "INSERT INTO Parts (part_no, part_name, route_raw, route_parsed, remark) VALUES (?, ?, ?, ?, ?)",
+            ((part.part_no, part.part_name, part.route_raw, part.route_parsed, part.remark) for part in parts),
+        )
+        identities = WorkbenchIdentityRepository(self.conn).active_map("part", [part.part_no for part in parts])
+        return {part.part_no: identities[part.part_no].ref for part in parts}
 
     def update(self, part_no: str, updates: Dict[str, Any]) -> None:
         set_parts = [f"{k} = ?" for k in updates] + ["updated_at = CURRENT_TIMESTAMP"]

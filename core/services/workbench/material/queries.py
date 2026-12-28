@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Iterator, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterator, List
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_material_query import MaterialPageRequest
 from core.models.workbench_resource_table_query import toolbar_scope
-from core.services.workbench.facts.source_revisions import MATERIAL_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.facts.table_columns import sql_order
 from core.shared.pagination import page_count
 from core.shared.refs import is_ref
-from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_material_query_repo import WorkbenchMaterialQueryRepository
 
 from .table_facts import MaterialRow, material_row, material_table_index
@@ -26,9 +24,6 @@ class MaterialReadRecord:
     identity: WorkbenchEntityIdentity
     entity: Dict[str, Any]
     state: Dict[str, Any]
-
-    def write_state(self) -> Dict[str, Any]:
-        return {"identity": asdict(self.identity), "material": self.state["material"]}
 
 
 def _filters(query: MaterialPageRequest):
@@ -63,18 +58,12 @@ def _project(row: MaterialRow):
 @dataclass
 class MaterialFactScope:
     reader: WorkbenchMaterialQueryService
-    fingerprint: Optional[Dict[str, Any]] = None
     checked: Dict[str, MaterialRow] = field(default_factory=dict)
     records: Dict[str, MaterialReadRecord] = field(default_factory=dict)
     indexes: Dict[Any, Any] = field(default_factory=dict)
     counts_by_scope: Dict[Any, Dict[str, int]] = field(default_factory=dict)
     filtered: Dict[Any, List[str]] = field(default_factory=dict)
     matches: Dict[Any, List[str]] = field(default_factory=dict)
-
-    def state_fingerprint(self) -> Dict[str, Any]:
-        if self.fingerprint is None:
-            self.fingerprint = {"revisions": read_source_revisions(self.reader.conn, MATERIAL_SOURCE_KEYS)}
-        return self.fingerprint
 
     def _checked(self, raw) -> MaterialRow:
         """Each captured row passes the storage check once per snapshot; every query path shares it."""
@@ -116,15 +105,6 @@ class MaterialFactScope:
             keys = self._filtered_keys(query) if query.column_filters else None
             self.counts_by_scope[key] = self.reader.repo.status_counts(query, keys)
         return self.counts_by_scope[key]
-
-    def resolve_many(self, refs) -> None:
-        if not refs:
-            return
-        identities = self.reader.identities.map_by_refs(refs)
-        for ref in refs:
-            identity = identities.get(ref)
-            if identity is None or not identity.active or identity.kind != "material":
-                raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请刷新后重新选择。", 404)
 
     def detail(self, ref) -> MaterialReadRecord:
         _validate_ref(ref)
@@ -212,7 +192,6 @@ class WorkbenchMaterialQueryService:
     def __init__(self, conn, logger=None):
         self.conn = conn
         self.repo = WorkbenchMaterialQueryRepository(conn, logger=logger)
-        self.identities = WorkbenchIdentityRepository(conn, logger=logger)
 
     @contextmanager
     def read_snapshot(self) -> Iterator[MaterialFactScope]:

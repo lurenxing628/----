@@ -1,8 +1,9 @@
 """Strict sparse report input; an omitted field never means zero or clearing."""
 
 import re
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, NoReturn, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from core.models.enums import REPORT_REVISION_ACTION_VALUES, ReportSource
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -12,7 +13,7 @@ from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, is_stored_number
 
 # 外协报工完整只看起止与数量：外协不占本厂设备人员，也不填有效工时。
 EXTERNAL_REQUIRED_FIELDS = ("actual_start", "actual_end", "completed_quantity")
-# 报工的实际数据：起止、数量、有效工时。当前模板为 14 列核心字段 + 末尾 2 列只读计划设备/人员参考列
+# 报工的实际数据：起止、数量、有效工时。当前模板为 12 列核心字段 + 末尾 2 列只读计划设备/人员参考列
 # （新行实际资源默认留空），判断 Excel 新行填没填实际数据只认这四项。
 ACTUAL_DATA_FIELDS = EXTERNAL_REQUIRED_FIELDS + ("effective_processing_hours",)
 REQUIRED_FIELDS = ACTUAL_DATA_FIELDS + ("actual_machine_ref", "actual_operator_ref")
@@ -37,6 +38,13 @@ def processing_hours_apply(source: str) -> bool:
 
 def reject(message: str, code: str = "invalid_input", status: int = 422, *, fields: Sequence[str] = ()) -> NoReturn:
     raise WorkbenchCommandRejected(code, message, status, fields=fields)
+
+
+def require_local_operator(actor_provider: Callable[[], str]) -> str:
+    actor = actor_provider()
+    if type(actor) is not str or not actor.strip() or "\x00" in actor or len(actor) > 200:
+        raise ValueError("Local application operator must be supplied by the server.")
+    return actor.strip()
 
 
 def public_ref(value: object) -> str:
@@ -116,7 +124,7 @@ def require_actual_data(payload):
     """真新增的报工至少要有一项实际数据。Excel 按已有单号导入的行是补齐，只带备注也行，所以这条只在
     定下真实动作之后核对（``prepare_report_batch``）。
 
-    当前模板为 14 列核心字段加末尾 2 列只读计划设备/人员参考列（新行实际设备、人员留空），
+    当前模板为 12 列核心字段加末尾 2 列只读计划设备/人员参考列（新行实际设备、人员留空），
     仅留着实际设备、人员不说明现场报了工，所以 Excel 新增只认数量、起止和工时；表单里的设备人员是现场明确选的，单填它们也算。"""
     fields = ACTUAL_DATA_FIELDS if payload["source"] == ReportSource.EXCEL.value else REQUIRED_FIELDS
     if not any(key in payload and payload[key] is not None for key in fields):
@@ -130,7 +138,8 @@ def _validate_revision(action, result):
     result.setdefault("reason", "")
     if action == "correct" and not result["reason"].strip():
         reject("更正报工必须填写原因。", fields=("reason",))
-    if not any(key in result for key in REPORT_FIELDS + ("temporary_cover",)):
+    content_fields = REPORT_FIELDS if action == "supplement" else REPORT_FIELDS + ("temporary_cover",)
+    if not any(key in result for key in content_fields):
         reject("没有填写要补齐或更正的内容。")
 
 
@@ -143,7 +152,7 @@ def normalize_report_input(
 ):
     """``temporary_cover`` 缺省时新报工为否、补齐与更正沿用原记录（``production_report_prepare`` 定这一条修订的取值），
     所以准入不补它；``grant_machine_permission`` 缺省为否。两个选择只由现场报工表单发出，Excel 导入的行不带。
-    公开表单与外协同步（``from_file=False``）禁止自传 ``source`` 或 ``report_no``；仅内部文件导入（``from_file=True``）
+    公开表单（``from_file=False``）禁止自传 ``source`` 或 ``report_no``；仅内部文件导入（``from_file=True``）
     要求携带预配号或既有单号 ``report_no`` 并由服务端固定写入 ``source="excel"``。"""
     if action not in REPORT_REVISION_ACTION_VALUES or type(payload) is not dict:
         reject("报工动作或输入结构无效。", status=400)
@@ -211,11 +220,72 @@ def validate_actual_values(values, now, *, parsed_times: Optional[Dict[str, date
             reject("有效工时不能超过实际起止时间的时长。", fields=("effective_processing_hours",))
 
 
-def closed_write_context():
+_SUMMARY_STATES = frozenset(("unreported", "started", "partial", "complete"))
+_SUMMARY_KEYS = (
+    "task_ref",
+    "execution_state",
+    "active_report_count",
+    "known_completed_quantity",
+    "unknown_quantity_count",
+    "open_pause_ref",
+)
+
+
+@dataclass(frozen=True)
+class AdmittedCreateBaseline:
+    """现场表单新增报工的乐观实绩摘要与可选客户端预生报工永久编号。"""
+
+    task_ref: str
+    execution_state: str
+    active_report_count: int
+    known_completed_quantity: int
+    unknown_quantity_count: int
+    open_pause_ref: Optional[str]
+    report_ref: Optional[str]
+
+
+def admit_create_command_input(
+    task_ref: str, payload: Mapping[str, Any]
+) -> Tuple[AdmittedCreateBaseline, Dict[str, Any]]:
+    """从表单新增报工载荷剥离并定型 5 标量实绩摘要与可选预生 ``report_ref``，余下字段交给 ``normalize_report_input``。"""
+    if type(payload) is not dict or "expected_summary" not in payload:
+        reject("报工提交缺少上次看到的报工数据，请刷新页面后重试。", status=400)
+    raw_summary = payload["expected_summary"]
+    if type(raw_summary) is not dict or not keys_conform(raw_summary, _SUMMARY_KEYS):
+        reject("上次看到的报工数据格式不正确，请刷新页面后重试。", status=400)
+    summary_task_ref = public_ref(raw_summary["task_ref"])
+    if summary_task_ref != task_ref:
+        reject("当前正式计划已更新，请刷新页面核对后再报工。", "stale_write", 409)
+    state = raw_summary["execution_state"]
+    if type(state) is not str or state not in _SUMMARY_STATES:
+        reject("上次看到的报工状态无效，请刷新页面后重试。", status=400)
+    active_count = raw_summary["active_report_count"]
+    known_qty = raw_summary["known_completed_quantity"]
+    unknown_count = raw_summary["unknown_quantity_count"]
+    for count_val in (active_count, known_qty, unknown_count):
+        if type(count_val) is not int or count_val < 0:
+            reject("上次看到的报工数量格式不正确，请刷新页面后重试。", status=400)
+    raw_pause = raw_summary["open_pause_ref"]
+    open_pause_ref = None if raw_pause is None else public_ref(raw_pause)
+    report_ref: Optional[str] = None
+    if "report_ref" in payload:
+        report_ref = public_ref(payload["report_ref"])
+    baseline = AdmittedCreateBaseline(
+        task_ref=summary_task_ref,
+        execution_state=state,
+        active_report_count=active_count,
+        known_completed_quantity=known_qty,
+        unknown_quantity_count=unknown_count,
+        open_pause_ref=open_pause_ref,
+        report_ref=report_ref,
+    )
+    report_payload = {key: value for key, value in payload.items() if key not in ("expected_summary", "report_ref")}
+    return baseline, report_payload
+
+
+def closed_action_policy():
     return {
-        "write_token": None,
-        "expires_at": None,
-        "capabilities": [],
+        "capabilities": {},
         "blocked_reasons": [{"code": "context_not_bound", "message": "本页数据已过期，请刷新后核对正式计划再录入。"}],
     }
 

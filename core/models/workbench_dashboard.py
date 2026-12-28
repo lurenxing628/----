@@ -152,16 +152,6 @@ class DashboardAnalysisQuery:
                 raise WorkbenchCommandRejected("invalid_input", "只有计划时间轴可以定位批次。", 400)
             reference(self.locate_batch_ref)
 
-    def scope(self, plan_ref):
-        # Locating a batch resolves a page within the same complete source scope.
-        return {
-            "kind": "dashboard-analysis",
-            "plan_ref": plan_ref,
-            "section": self.section,
-            "size": self.size,
-            "resource_ref": self.resource_ref,
-        }
-
 
 @dataclass(frozen=True)
 class DashboardExternalDueQuery:

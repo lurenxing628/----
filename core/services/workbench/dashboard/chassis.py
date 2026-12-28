@@ -19,7 +19,6 @@ from core.models.workbench_dashboard import (
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.resource_frames import UnreadCalendar
 from core.services.workbench.facts.resource_pressure import pressure_summary
-from core.services.workbench.facts.source_revisions import dashboard_analysis_source_keys
 from core.services.workbench.plan.delivery import OfficialDeliveryCache
 from core.shared.local_datetime import datetime_to_us
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
@@ -40,18 +39,16 @@ from .compact_rows import (
 )
 from .downtime import is_downtime_assessed, scan_downtime_hits, stored_time
 from .execution import evaluate_actual_operation
-from .external import load_external_from_plan
+from .external import DashboardExternalRawFacts, capture_external_raw_from_plan, project_external_from_raw
 from .external_handling import handling_counts
 from .facts import DashboardFacts, DashboardMaterialFacts, capture_dashboard_material, material_category_summary
 from .policy import read_stored
 from .projection import (
-    LiveDeliveryEvaluation,
     category,
     evaluate_live_delivery_batch,
     live_delivery_category_summary,
 )
 
-BASE_SOURCE_KEYS: Tuple[str, ...] = dashboard_analysis_source_keys("overview")
 _CHASSIS_EPOCH = datetime(1970, 1, 1, 0, 0, 0)
 
 
@@ -251,35 +248,28 @@ class BoardCaptureInputs(NamedTuple):
 
     plan_state: str
     plan_version: Optional[int]
-    planned_eval_tasks: Sequence[Tuple[str, str, int]]
+    planned_eval_tasks: Sequence[Tuple[str, str]]
     analysis_batch_refs: Dict[str, str]
     external_planned_rows: List[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
-class DashboardBoardCapture:
-    """Raw facts captured inside Step 2's read snapshot (paired with a matching ``DashboardPlanChassis`` outside SQLite)."""
+class DashboardBoardRawSnapshot:
+    """Date-granularity L1 cached dashboard raw facts (zero per-second fields, zero pre-baked overdue/analysis)."""
 
-    revisions: Dict[str, int]
-    as_of: datetime
-    as_of_text: str
+    plan_source_revisions: Dict[str, int]
     candidates: Dict[str, Any]
     stored: Dict[str, Dict[str, Any]]
-    live_delivery: Tuple[LiveDeliveryEvaluation, ...]
+    raw_live_delivery: Tuple[Mapping[str, Any], ...]
     execution_facts: Optional[Dict[str, Any]]
     material: DashboardMaterialFacts
-    external_summary: Dict[str, Any]
-    external_receipts: Dict[str, Dict[str, Any]]
-    external_source_gaps: Tuple[Dict[str, Any], ...]
-    external_due_items: Tuple[Dict[str, Any], ...]
+    external: DashboardExternalRawFacts
 
 
 @dataclass(frozen=True)
 class DashboardBoard:
-    """Cached lightweight dashboard board decoupled from ``DashboardPlanChassis``."""
+    """Per-second L2 projected dashboard board decoupled from ``DashboardPlanChassis``."""
 
-    revisions: Dict[str, int]
-    plan_source_revisions: Dict[str, int]
     as_of: datetime
     as_of_text: str
     categories: Dict[str, Dict[str, Any]]
@@ -289,113 +279,97 @@ class DashboardBoard:
     entries: Tuple[DashboardListEntry, ...]
     analysis: Optional[Dict[str, Any]]
     analysis_error: Optional[str]
-    analysis_error_5xx: bool
     external_receipts: Dict[str, Dict[str, Any]]
 
 
-def _capture_dashboard_board(
+def _capture_dashboard_board_raw(
     conn,
     inputs: BoardCaptureInputs,
-    as_of: datetime,
-    revisions: Dict[str, int],
-) -> DashboardBoardCapture:
+    material_day: str,
+    plan_source_revisions: Dict[str, int],
+) -> DashboardBoardRawSnapshot:
     dashboard_repo = WorkbenchDashboardRepository(conn)
     source_repo = DashboardSourceRepository(conn)
     with query_only(conn):
         stored = read_stored(dashboard_repo)
         candidates = candidate_catalog(conn)
 
-        now_us = datetime_to_us(as_of)
         execution_facts: Optional[Dict[str, Any]] = None
         if inputs.plan_state == "loaded" and inputs.planned_eval_tasks:
             reported_ops = source_repo.active_reported_operation_refs()
-            target_op_refs: List[str] = []
-            for op_ref, task_ref, start_us in inputs.planned_eval_tasks:
-                in_stored = dashboard_item_ref("actual", task_ref) in stored
-                needs_eval = start_us <= now_us or op_ref in reported_ops
-                if needs_eval or in_stored:
-                    target_op_refs.append(op_ref)
+            target_op_refs = [
+                op_ref
+                for op_ref, task_ref in inputs.planned_eval_tasks
+                if op_ref in reported_ops or dashboard_item_ref("actual", task_ref) in stored
+            ]
             if target_op_refs:
                 ledger = ExecutionLedgerService(conn, current_plan_provider=None)
                 with ledger.read_snapshot() as scope:
                     execution_facts = ledger.load(scope, target_op_refs, include_history=False)
 
         handled_material_refs = {row["batch_ref"] for row in stored.values() if row["category"] == "material"}
-        material = capture_dashboard_material(source_repo, handled_material_refs, as_of.date().isoformat())
+        material = capture_dashboard_material(source_repo, handled_material_refs, material_day)
 
         handled_external_refs = {row["outsourcing_ref"] for row in stored.values() if row["category"] == "external"}
-        external_summary, external_receipts, external_source_gaps, external_due_items = load_external_from_plan(
+        external = capture_external_raw_from_plan(
             conn,
-            as_of,
             plan_state=inputs.plan_state,
             analysis_batch_refs=inputs.analysis_batch_refs,
             planned_task_rows=inputs.external_planned_rows,
             handled_external_refs=handled_external_refs,
         )
 
-        live_delivery: Tuple[LiveDeliveryEvaluation, ...] = ()
+        raw_live_delivery: Tuple[Mapping[str, Any], ...] = ()
         if inputs.plan_state == "loaded" and inputs.plan_version is not None:
-            raw_live_delivery = SchedulePlanQueryRepository(conn).list_active_chassis_delivery_facts(
-                version=inputs.plan_version
+            raw_live_delivery = tuple(
+                SchedulePlanQueryRepository(conn).list_active_chassis_delivery_facts(version=inputs.plan_version)
             )
-            live_delivery = tuple(evaluate_live_delivery_batch(fact, as_of=as_of) for fact in raw_live_delivery)
 
-    return DashboardBoardCapture(
-        revisions=dict(revisions),
-        as_of=as_of,
-        as_of_text=as_of.isoformat(timespec="seconds"),
+    return DashboardBoardRawSnapshot(
+        plan_source_revisions=dict(plan_source_revisions),
         candidates=candidates,
         stored=stored,
-        live_delivery=live_delivery,
+        raw_live_delivery=raw_live_delivery,
         execution_facts=execution_facts,
         material=material,
-        external_summary=external_summary,
-        external_receipts=external_receipts,
-        external_source_gaps=external_source_gaps,
-        external_due_items=external_due_items,
+        external=external,
     )
 
 
-def capture_dashboard_board(
+def capture_dashboard_board_raw(
     conn,
     chassis: DashboardPlanChassis,
-    as_of: datetime,
-    revisions: Dict[str, int],
-) -> DashboardBoardCapture:
-    """Read board-specific facts inside Step 2's SQLite read snapshot against a matched ``chassis``."""
+    material_day: str,
+) -> DashboardBoardRawSnapshot:
+    """Read date-granularity L1 board raw facts inside SQLite against a matched ``chassis``."""
     inputs = BoardCaptureInputs(
         plan_state=chassis.plan_state,
         plan_version=chassis.plan["version"] if chassis.plan is not None else None,
-        planned_eval_tasks=[(task.operation_ref, task.task_ref, task.start_us) for task in chassis.planned_tasks],
+        planned_eval_tasks=[(task.operation_ref, task.task_ref) for task in chassis.planned_tasks],
         analysis_batch_refs=chassis.analysis_batch_refs,
         external_planned_rows=[task_external_row(task) for task in chassis.planned_tasks if task.source == "external"],
     )
-    return _capture_dashboard_board(conn, inputs, as_of, revisions)
+    return _capture_dashboard_board_raw(conn, inputs, material_day, chassis.base_revisions)
 
 
-def capture_dashboard_board_from_facts(
+def capture_dashboard_board_raw_from_facts(
     conn,
     facts: DashboardFacts,
-    as_of: datetime,
-    revisions: Dict[str, int],
-) -> DashboardBoardCapture:
-    """Read board-specific facts inside the same SQLite snapshot as raw ``DashboardFacts`` without Go IPC."""
+    material_day: str,
+    base_revisions: Dict[str, int],
+) -> DashboardBoardRawSnapshot:
+    """Read L1 board raw facts inside the same SQLite snapshot as raw ``DashboardFacts`` without Go IPC."""
     loaded = facts.plan_state == "loaded"
     inputs = BoardCaptureInputs(
         plan_state=facts.plan_state,
         plan_version=facts.plan["version"] if loaded and facts.plan is not None else None,
         planned_eval_tasks=(
-            [
-                (task["operation_ref"], task["task_ref"], raw["start_us"])
-                for task, raw in zip(facts.planned_tasks, facts.planned_task_rows)
-            ]
-            if loaded
-            else ()
+            [(task["operation_ref"], task["task_ref"]) for task in facts.planned_tasks] if loaded else ()
         ),
         analysis_batch_refs=facts.raw["analysis_batch_refs"] if loaded else {},
         external_planned_rows=[raw for raw in facts.planned_task_rows if raw["source"] == "external"] if loaded else [],
     )
-    return _capture_dashboard_board(conn, inputs, as_of, revisions)
+    return _capture_dashboard_board_raw(conn, inputs, material_day, base_revisions)
 
 
 def _finalize_category_summary(
@@ -420,14 +394,16 @@ def _finalize_category_summary(
 
 def _collect_delivery(
     chassis: DashboardPlanChassis,
-    capture: DashboardBoardCapture,
+    raw: DashboardBoardRawSnapshot,
+    as_of: datetime,
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
     category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
+    live_delivery = tuple(evaluate_live_delivery_batch(fact, as_of=as_of) for fact in raw.raw_live_delivery)
     known, gaps = 0, []
-    for ev in capture.live_delivery:
+    for ev in live_delivery:
         active = ev.active
         unspecified = ev.evaluation["due_state"] == DueState.UNSPECIFIED.value
         if active is True:
@@ -442,7 +418,7 @@ def _collect_delivery(
                 }
             )
         ref = dashboard_item_ref("delivery", ev.batch_ref)
-        saved = capture.stored.get(ref)
+        saved = raw.stored.get(ref)
         if saved is not None:
             seen_stored.add(ref)
             entries.append(
@@ -452,7 +428,7 @@ def _collect_delivery(
             entries.append(DashboardListEntry(ref, "delivery", ev.subject, None, None, ev.batch_ref, "current", ev))
     return _finalize_category_summary(
         "delivery",
-        live_delivery_category_summary(chassis.plan_state, chassis.plan_issues, capture.live_delivery),
+        live_delivery_category_summary(chassis.plan_state, chassis.plan_issues, live_delivery),
         known_risk_count=known,
         gaps=gaps,
         handled_rows=handled_rows,
@@ -462,7 +438,8 @@ def _collect_delivery(
 
 def _collect_actual(
     chassis: DashboardPlanChassis,
-    capture: DashboardBoardCapture,
+    raw: DashboardBoardRawSnapshot,
+    as_of: datetime,
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
@@ -470,46 +447,61 @@ def _collect_actual(
 ) -> Dict[str, Any]:
     known = unknown = 0
     gaps: List[Dict[str, Any]] = []
-    now_us = datetime_to_us(capture.as_of)
-    execution_facts = capture.execution_facts
-    active_reports = execution_facts["active_reports"] if execution_facts is not None else {}
+    now_us = datetime_to_us(as_of)
+    execution_facts = raw.execution_facts
+    loaded_ops = execution_facts["operations"] if execution_facts is not None else {}
     assessed_total = len(chassis.planned_tasks) if chassis.plan_state == "loaded" else 0
-    if chassis.plan_state == "loaded" and execution_facts is not None:
+    if chassis.plan_state == "loaded":
         for idx, task in enumerate(chassis.planned_tasks):
             op_ref = task.operation_ref
             ref = dashboard_item_ref("actual", task.task_ref)
-            saved = capture.stored.get(ref)
-            if not active_reports.get(op_ref) and saved is None and task.start_us > now_us:
-                continue
-            assessment = evaluate_actual_operation(
-                execution_facts,
-                capture.as_of,
-                operation_ref=op_ref,
-                source=task.source,
-                start_us=task.start_us,
-                end_us=task.end_us,
-                basis_unit_us=task.basis_unit_us,
-                basis_quantity=task.basis_quantity,
-            )
-            active = assessment.active
-            if active is True:
-                known += 1
-            elif active is None:
-                unknown += 1
-            subject = task.batch_id + " · " + task.process_label
-            gap = assessment.evaluation_gap(task.task_ref, subject)
-            if gap is not None:
-                gaps.append(gap)
-            if saved is not None:
-                seen_stored.add(ref)
-                entries.append(
-                    DashboardListEntry(
-                        ref, "actual", subject, saved["handling"], saved, task.task_ref, "current", (idx, assessment)
-                    )
+            saved = raw.stored.get(ref)
+            if op_ref in loaded_ops:
+                assessment = evaluate_actual_operation(
+                    execution_facts,
+                    as_of,
+                    operation_ref=op_ref,
+                    source=task.source,
+                    start_us=task.start_us,
+                    end_us=task.end_us,
+                    basis_unit_us=task.basis_unit_us,
+                    basis_quantity=task.basis_quantity,
                 )
-            elif active is True:
+                active = assessment.active
+                if active is True:
+                    known += 1
+                elif active is None:
+                    unknown += 1
+                subject = task.batch_id + " · " + task.process_label
+                gap = assessment.evaluation_gap(task.task_ref, subject)
+                if gap is not None:
+                    gaps.append(gap)
+                if saved is not None:
+                    seen_stored.add(ref)
+                    entries.append(
+                        DashboardListEntry(
+                            ref,
+                            "actual",
+                            subject,
+                            saved["handling"],
+                            saved,
+                            task.task_ref,
+                            "current",
+                            (idx, assessment),
+                        )
+                    )
+                elif active is True:
+                    entries.append(
+                        DashboardListEntry(
+                            ref, "actual", subject, None, None, task.task_ref, "current", (idx, assessment)
+                        )
+                    )
+            elif task.start_us <= now_us:
+                # 未报工且未处置的已到计划开工任务恒为 feedback_pending；当页 <=20 条在 prepare_workspace 补读 operation_rows。
+                known += 1
+                subject = task.batch_id + " · " + task.process_label
                 entries.append(
-                    DashboardListEntry(ref, "actual", subject, None, None, task.task_ref, "current", (idx, assessment))
+                    DashboardListEntry(ref, "actual", subject, None, None, task.task_ref, "current", (idx, None))
                 )
     base = (
         category(chassis.plan_state, issues=list(chassis.plan_issues))
@@ -528,7 +520,7 @@ def _collect_actual(
 
 def _collect_downtime(
     chassis: DashboardPlanChassis,
-    capture: DashboardBoardCapture,
+    raw: DashboardBoardRawSnapshot,
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
@@ -556,7 +548,7 @@ def _collect_downtime(
                     }
                 )
             ref = dashboard_item_ref("downtime", task.task_ref)
-            saved = capture.stored.get(ref)
+            saved = raw.stored.get(ref)
             if saved is not None:
                 seen_stored.add(ref)
                 subject = task.batch_id + " · " + task.process_label
@@ -584,14 +576,14 @@ def _collect_downtime(
 
 
 def _collect_material(
-    capture: DashboardBoardCapture,
+    raw: DashboardBoardRawSnapshot,
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
     category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
     known, gaps = 0, []
-    for fact in capture.material.facts:
+    for fact in raw.material.facts:
         active = fact.risk_active
         if active is None:
             gaps.append(
@@ -605,7 +597,7 @@ def _collect_material(
         elif active is True:
             known += 1
         ref = dashboard_item_ref("material", fact.batch_ref)
-        saved = capture.stored.get(ref)
+        saved = raw.stored.get(ref)
         if saved is not None:
             seen_stored.add(ref)
             entries.append(
@@ -619,7 +611,7 @@ def _collect_material(
             )
     return _finalize_category_summary(
         "material",
-        material_category_summary(capture.material),
+        material_category_summary(raw.material),
         known_risk_count=known,
         gaps=gaps,
         handled_rows=handled_rows,
@@ -628,14 +620,16 @@ def _collect_material(
 
 
 def _collect_external(
-    capture: DashboardBoardCapture,
+    stored: Mapping[str, Dict[str, Any]],
+    external_summary: Dict[str, Any],
+    external_receipts: Mapping[str, Dict[str, Any]],
     entries: List[DashboardListEntry],
     handled_rows: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     external_entries: List[DashboardListEntry] = []
-    for outsourcing_ref, receipt_entry in capture.external_receipts.items():
+    for outsourcing_ref, receipt_entry in external_receipts.items():
         ref = dashboard_item_ref("external", outsourcing_ref)
-        saved = capture.stored.get(ref)
+        saved = stored.get(ref)
         gap_row = receipt_entry["source_gap"]
         header = receipt_entry["header"]
         label = header["origin"]["batch"]["business_code"]
@@ -656,39 +650,44 @@ def _collect_external(
             )
         )
     entries.extend(external_entries)
-    return {**capture.external_summary, **handling_counts(handled_rows)}
+    return {**external_summary, **handling_counts(handled_rows)}
 
 
-def build_dashboard_board(
-    capture: DashboardBoardCapture,
+def project_dashboard_board(
+    raw: DashboardBoardRawSnapshot,
     chassis: DashboardPlanChassis,
+    as_of: datetime,
 ) -> DashboardBoard:
-    """Project lightweight category summaries, candidate entries and overview analysis outside SQLite."""
+    """Pure in-memory L2 per-second projection from cached L1 ``DashboardBoardRawSnapshot`` + ``DashboardPlanChassis``."""
     handled_by_category: Dict[str, List[Dict[str, Any]]] = {name: [] for name in CATEGORIES}
-    for row in capture.stored.values():
+    for row in raw.stored.values():
         if row["category"] in handled_by_category:
             handled_by_category[row["category"]].append(row)
+
+    external_summary, external_receipts, external_source_gaps, external_due_items = project_external_from_raw(
+        raw.external, as_of
+    )
 
     entries: List[DashboardListEntry] = []
     seen_stored: Set[str] = set()
     categories: Dict[str, Dict[str, Any]] = {}
     category_gaps: Dict[str, Tuple[Dict[str, Any], ...]] = {
-        "external:receipt_source_gap": capture.external_source_gaps,
+        "external:receipt_source_gap": external_source_gaps,
     }
     categories["delivery"] = _collect_delivery(
-        chassis, capture, entries, seen_stored, handled_by_category["delivery"], category_gaps
+        chassis, raw, as_of, entries, seen_stored, handled_by_category["delivery"], category_gaps
     )
     categories["actual"] = _collect_actual(
-        chassis, capture, entries, seen_stored, handled_by_category["actual"], category_gaps
+        chassis, raw, as_of, entries, seen_stored, handled_by_category["actual"], category_gaps
     )
     categories["downtime"] = _collect_downtime(
-        chassis, capture, entries, seen_stored, handled_by_category["downtime"], category_gaps
+        chassis, raw, entries, seen_stored, handled_by_category["downtime"], category_gaps
     )
     categories["material"] = _collect_material(
-        capture, entries, seen_stored, handled_by_category["material"], category_gaps
+        raw, entries, seen_stored, handled_by_category["material"], category_gaps
     )
 
-    for ref, saved in capture.stored.items():
+    for ref, saved in raw.stored.items():
         if ref in seen_stored or saved["category"] == "external":
             continue
         anchor = saved[DASHBOARD_ITEM_ANCHOR_COLUMNS[saved["category"]]]
@@ -705,11 +704,13 @@ def build_dashboard_board(
             )
         )
 
-    categories["external"] = _collect_external(capture, entries, handled_by_category["external"])
-    candidate_summary = category(capture.candidates["state"], issues=capture.candidates["issues"])
+    categories["external"] = _collect_external(
+        raw.stored, external_summary, external_receipts, entries, handled_by_category["external"]
+    )
+    candidate_summary = category(raw.candidates["state"], issues=raw.candidates["issues"])
     candidate_summary.update(
         kind="directory_not_risk",
-        run_count=capture.candidates["run_count"],
+        run_count=raw.candidates["run_count"],
         entry={"view": "analysis", "target": "/api/workbench/v1/scheduling/runs", "enabled": True},
     )
     categories["candidate"] = _finalize_category_summary(
@@ -723,27 +724,22 @@ def build_dashboard_board(
 
     analysis: Optional[Dict[str, Any]] = None
     analysis_error: Optional[str] = None
-    analysis_error_5xx = False
     try:
         analysis = project_dashboard_analysis_from_chassis(
-            chassis, query=DashboardAnalysisQuery("overview"), as_of=capture.as_of
+            chassis, query=DashboardAnalysisQuery("overview"), as_of=as_of
         )
     except WorkbenchCommandRejected as exc:
         analysis_error = str(exc)
-        analysis_error_5xx = exc.status >= 500
 
     return DashboardBoard(
-        revisions=capture.revisions,
-        plan_source_revisions=dict(chassis.base_revisions),
-        as_of=capture.as_of,
-        as_of_text=capture.as_of_text,
+        as_of=as_of,
+        as_of_text=as_of.isoformat(timespec="seconds"),
         categories={name: categories[name] for name in CATEGORIES},
         category_gaps=category_gaps,
-        external_due_items=capture.external_due_items,
-        candidate_catalog=capture.candidates,
+        external_due_items=external_due_items,
+        candidate_catalog=raw.candidates,
         entries=tuple(entries),
         analysis=analysis,
         analysis_error=analysis_error,
-        analysis_error_5xx=analysis_error_5xx,
-        external_receipts=capture.external_receipts,
+        external_receipts=external_receipts,
     )

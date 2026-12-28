@@ -14,7 +14,6 @@ from core.infrastructure.safe_files import UnsafeFixedFileError, remove_fixed_fi
 from core.infrastructure.transaction import TransactionManager
 from core.shared.strict_json import canonical_json
 from data.repositories.operation_log_repo import OperationLogRepository
-from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 
 from .telemetry import (
     classify_maintenance_result,
@@ -137,32 +136,6 @@ def cleanup_operation_logs_with_limit(
 
     log_repo.delete_oldest_before(cutoff, to_delete)
     return to_delete, {"total": total, "cutoff": cutoff, "candidates": cand, "allow": allow}
-
-
-def _format_utc_millis(moment: datetime) -> str:
-    """格式化为与 SQLite ``strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`` 等价的 UTC 毫秒文本。"""
-    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
-
-
-def cleanup_command_receipts_with_limit(
-    conn,
-    *,
-    keep_days: int,
-    min_keep_receipts: int,
-    max_delete: int,
-) -> Tuple[int, Dict[str, Any]]:
-    cutoff = _format_utc_millis(datetime.utcnow() - timedelta(days=keep_days))
-    deleted = WorkbenchCommandRepository(conn).delete_expired_receipts(
-        cutoff_utc=cutoff,
-        keep_recent=min_keep_receipts,
-        limit=max_delete,
-    )
-    return deleted, {
-        "cutoff": cutoff,
-        "min_keep": min_keep_receipts,
-        "max_delete_per_run": max_delete,
-        "skipped": deleted == 0,
-    }
 
 
 def run_auto_backup_cleanup(
@@ -313,85 +286,6 @@ def run_auto_log_cleanup(
             target_id=None,
             detail={"mode": "auto", "time_cost_ms": time_cost_ms},
             error_code="auto_log_cleanup_failed",
-            error_message=str(e),
-        )
-        write_job_state(
-            conn,
-            job_repo=job_repo,
-            job_key=job_key,
-            last_run_time=now,
-            last_run_detail=canonical_json({"error": str(e), "time_cost_ms": time_cost_ms}),
-            logger=logger,
-        )
-        return False
-
-
-def run_auto_receipt_cleanup(
-    conn,
-    *,
-    job_repo,
-    now: datetime,
-    keep_days: int,
-    min_keep_receipts: int,
-    max_receipt_delete_per_run: int,
-    job_key: str,
-    logger,
-    op_logger,
-) -> bool:
-    t0 = time.time()
-    try:
-        with TransactionManager(conn).transaction(begin_immediate=True):
-            deleted, meta = cleanup_command_receipts_with_limit(
-                conn,
-                keep_days=keep_days,
-                min_keep_receipts=min_keep_receipts,
-                max_delete=max_receipt_delete_per_run,
-            )
-            time_cost_ms = int((time.time() - t0) * 1000)
-            status = "completed" if deleted > 0 else "skipped"
-            job_repo.set_last_run(
-                job_key,
-                last_run_time=format_job_time(now),
-                last_run_detail=canonical_json(
-                    {"deleted_count": deleted, "status": status, "time_cost_ms": time_cost_ms, **meta}
-                ),
-            )
-        if deleted > 0:
-            detail = {
-                "mode": "auto",
-                "keep_days": keep_days,
-                "deleted_count": deleted,
-                "status": status,
-                "time_cost_ms": time_cost_ms,
-                **meta,
-            }
-            write_oplog(
-                conn,
-                op_logger=op_logger,
-                logger=logger,
-                level="info",
-                module="system",
-                action="receipts_cleanup",
-                target_type="command_receipt",
-                target_id=None,
-                detail=detail,
-            )
-        return True
-    except Exception as e:
-        reraise_if_sqlite_lock(e)
-        safe_log(logger, "error", f"自动清理命令回执失败：{e}")
-        time_cost_ms = int((time.time() - t0) * 1000)
-        write_oplog(
-            conn,
-            op_logger=op_logger,
-            logger=logger,
-            level="error",
-            module="system",
-            action="receipts_cleanup",
-            target_type="command_receipt",
-            target_id=None,
-            detail={"mode": "auto", "time_cost_ms": time_cost_ms},
-            error_code="auto_receipt_cleanup_failed",
             error_message=str(e),
         )
         write_job_state(

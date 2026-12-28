@@ -1,5 +1,5 @@
 """批次列表读取：两段式 SQL 第一阶段（真分页、计数、导出编号、列筛选候选值与候选行）、列表判“工序缺项”的读取、
-批次三态，以及批次清单导出与导出预检的身份读取。"""
+批次三态，以及批次清单导出与批量生成工序的窄读。"""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ _UNCLOSED_COMPLETED_SQL = (
     " AND r.source_key = CAST(o.id AS TEXT)"
     ' JOIN "OperationExecutionStates" e ON e.operation_ref = r.ref'
     " WHERE o.batch_id = bd.batch_id AND o.source = 'external'"
-    " GROUP BY o.piece_id, c.group_ref"
+    " GROUP BY c.group_ref"
     " HAVING MIN(e.first_actual_start) IS NOT MAX(e.first_actual_start)"
     " OR MIN(e.max_actual_end) IS NOT MAX(e.max_actual_end)"
     "))"
@@ -351,10 +351,6 @@ class WorkbenchBatchListRepository(BatchFactReads):
         )
         return {"BatchOperations": operations, **self._inspection_tables(operations)}
 
-    def scoped_batch_refs(self, target_refs: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
-        """仅按永久编号查询所选批次身份（``WorkbenchEntityRefs``），不读 ``Batches`` 与 ``Parts``。"""
-        return {"WorkbenchEntityRefs": self._fetch_entity_refs_by_refs(target_refs, kind="batch")}
-
     def export_tables(self, target_refs: Sequence[str]) -> Dict[str, Any]:
         """批次清单导出（``BatchExportProjection.export_entity``）读的全部事实：批次身份、批次头、三态 ``batch_statuses`` 与物料齐套两表，不读 ``Parts``、工序行与台账明细。"""
         tables = self._scoped_batch_headers(target_refs)
@@ -363,4 +359,28 @@ class WorkbenchBatchListRepository(BatchFactReads):
             **tables,
             "batch_statuses": self.batch_statuses(batch_ids),
             **self.material_readiness_tables(batch_ids, ordered=False),
+        }
+
+    def generate_tables(self, target_refs: Sequence[str]) -> Dict[str, Any]:
+        """批量生成工序（``batch_generate``）窄读：所选批次身份与批头、关联零件，以及已有工序的批次号集合。"""
+        tables = self._scoped_batch_headers(target_refs)
+        batch_ids = [row["batch_id"] for row in tables["Batches"]]
+        part_nos = {row["part_no"] for row in tables["Batches"]}
+        with_operations = (
+            {
+                row["batch_id"]
+                for row in self.fetchall(
+                    'SELECT DISTINCT batch_id FROM "BatchOperations" WHERE batch_id IN (SELECT value FROM json_each(?))',
+                    (json.dumps(batch_ids),),
+                )
+            }
+            if batch_ids
+            else set()
+        )
+        return {
+            **tables,
+            "Parts": self._fetch_union_by_rowid(
+                "Parts", (), [("part_no IN (SELECT value FROM json_each(?))", part_nos)]
+            ),
+            "operation_batch_ids": with_operations,
         }

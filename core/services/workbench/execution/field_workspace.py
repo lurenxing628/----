@@ -12,7 +12,6 @@ targets (``FieldFileCohortService``).
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Mapping, NoReturn, Optional, Tuple
 
-from core.models.content import content_text
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection
@@ -31,12 +30,7 @@ from core.services.workbench.execution.field_workspace_scope import (
     FieldWorkspaceReadScope,
 )
 from core.services.workbench.execution.ledger import ExecutionLedgerService
-from core.services.workbench.facts.execution_projection import ExecutionContextFactory, attach_context
-from core.services.workbench.facts.source_revisions import (
-    ARCHIVED_FIELD_SOURCE_KEYS,
-    EXECUTION_SOURCE_KEYS,
-    read_source_revisions,
-)
+from core.services.workbench.facts.execution_projection import attach_context
 from core.services.workbench.facts.zero_duration import point_event_dto
 from core.services.workbench.plan.projection import project_plan
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
@@ -160,11 +154,9 @@ class FieldWorkspaceService:
             "planned_start": planned_start,
             "planned_end": planned_end,
             "execution": execution,
-            "piece_id": row["piece_id"],
             "quantity": row["quantity"],
             "batch_quantity": row["batch_quantity"],
             "quantity_basis": row["quantity_basis"],
-            "quantity_reason": row["quantity_reason"],
         }
         if is_point:
             task.update(start=planned_start, end=planned_start, **point_event_dto())
@@ -228,17 +220,15 @@ class FieldWorkspaceService:
         plan_ref: str,
         version: int,
         row: Dict[str, Any],
-        context_factory: ExecutionContextFactory,
         archived: bool,
     ) -> Dict[str, Any]:
-        """One task with its full report history, voided reports and the write contexts recording uses.
+        """One task with its full report history, voided reports and pure action policies.
 
         Its execution is the one projection of the version viewed (``_project_row``): from its own archive against
         the work the task row froze, otherwise against the live operation. Recording acts on the live operation
-        whichever version is viewed: the write contexts are issued on the live facts and whether its reports can be
-        written is judged on the live operation, which the current official plan's projection measures itself (its
-        in-use task row is the operation's current task, so only invalid data stops it) and an archived projection
-        leaves to ``recordable``."""
+        whichever version is viewed: whether its reports can be written is judged on the live operation, which the
+        current official plan's projection measures itself (its in-use task row is the operation's current task, so
+        only invalid data stops it) and an archived projection leaves to ``recordable``."""
         ref = row["operation_ref"]
         facts = self.ledger.load(
             ws_scope.ledger_scope, [ref], comparison_task_refs={ref: row["task_ref"]}, include_history=True
@@ -249,13 +239,12 @@ class FieldWorkspaceService:
         )
         execution = attach_context(
             projection,
-            context_factory,
-            self.ledger.fact_snapshot(facts, ref),
             task_ref=row["task_ref"],
             histories=facts["reports"].get(ref, {}),
             voids=facts["voids"],
             closed_out=ref in self.ledger.closed_out_operation_refs(ws_scope.ledger_scope, facts),
             writable=writable,
+            source=row["source"],
         )
         reports = execution["reports"] + [item["report"] for item in execution["voided_reports"]]
         refs = {
@@ -302,22 +291,9 @@ class FieldWorkspaceService:
         if not self.conn.in_transaction:
             raise RuntimeError("Field cohort requires caller read snapshot.")
         plan_ref = self._plan_ref(ws_scope, scope.filters)
-        # 正式计划、批次工序与报工台账写入均由触发器推进来源修订：指纹只绑来源修订（有计划时另绑落到该计划的范围）。
-        # 页面票只证明页面所见：当前正式计划绑 EXECUTION_SOURCE_KEYS，回看历史版本只绑它归档读到的 ARCHIVED_FIELD_SOURCE_KEYS。
         if plan_ref is None:
-            state = content_text({"revisions": read_source_revisions(self.conn, EXECUTION_SOURCE_KEYS)})
-            return FieldReadState(None, scope, state)
-        _, archived = self._selected_plan(ws_scope, plan_ref)
-        effective = scope.with_plan(plan_ref)
-        state = content_text(
-            {
-                "scope": effective.filters,
-                "revisions": read_source_revisions(
-                    self.conn, ARCHIVED_FIELD_SOURCE_KEYS if archived else EXECUTION_SOURCE_KEYS
-                ),
-            }
-        )
-        return FieldReadState(plan_ref, effective, state)
+            return FieldReadState(None, scope)
+        return FieldReadState(plan_ref, scope.with_plan(plan_ref))
 
     @staticmethod
     def _file_task_base(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -326,7 +302,6 @@ class FieldWorkspaceService:
             "operation_ref": row["operation_ref"],
             "batch_id": row["batch_id"],
             "operation_label": operation_label(row["seq"], row["op_type_name"]),
-            "piece_id": row["piece_id"],
             "planned_machine_ref": row["planned_machine_ref"],
             "planned_operator_ref": row["planned_operator_ref"],
         }
@@ -443,15 +418,12 @@ class FieldWorkspaceService:
         locate_task_ref: Optional[str] = None,
         locate_operation_ref: Optional[str] = None,
         check_task_ref: Optional[str] = None,
-        clamp_page: bool = False,
     ) -> Dict[str, Any]:
         scope, bounds, range_us = read.scope.filters, read.scope.finish_bounds_us, read.scope.range_bounds_us
         locating = locate_task_ref is not None or locate_operation_ref is not None
         if read.plan_ref is None:
             if locating:
                 raise _not_in_scope()
-            if check_task_ref is None and not clamp_page and number > 1:
-                _reject_stale_page()
             result: Dict[str, Any] = {
                 "plan": None,
                 "scope": scope,
@@ -461,7 +433,7 @@ class FieldWorkspaceService:
                 "closed_out_batches": [],
             }
             if check_task_ref is not None:
-                result["checked_task"] = {"task_ref": check_task_ref, "in_scope": False}
+                result["checked_task"] = {"task_ref": check_task_ref, "in_scope": False, "exists_in_plan": False}
             return result
         entry, archived = self._selected_plan(ws_scope, read.plan_ref)
         version = entry.version
@@ -479,7 +451,11 @@ class FieldWorkspaceService:
         checked_task: Optional[Dict[str, Any]] = None
         if check_task_ref is not None:
             checked_index = None if located is None else located[0]
-            checked_task = {"task_ref": check_task_ref, "in_scope": checked_index is not None}
+            in_scope = checked_index is not None
+            exists_in_plan = (
+                True if in_scope else self.queries.task_exists_in_plan(version, check_task_ref, archived=archived)
+            )
+            checked_task = {"task_ref": check_task_ref, "in_scope": in_scope, "exists_in_plan": exists_in_plan}
             index = checked_index
             lost_operation_ref = None
         elif locating:
@@ -504,7 +480,7 @@ class FieldWorkspaceService:
         pages = page_count(total, size)
         if index is not None:
             number = index // size + 1
-        elif checked_task is not None or (clamp_page and not locating):
+        elif checked_task is not None or not locating:
             number = min(max(1, number), pages)
         elif number > pages:
             _reject_stale_page()
@@ -532,7 +508,6 @@ class FieldWorkspaceService:
         read: FieldReadState,
         task_ref: str,
         *,
-        context_factory: ExecutionContextFactory,
         locate_task_ref: Optional[str] = None,
         locate_operation_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -555,13 +530,19 @@ class FieldWorkspaceService:
             task_ref=task_ref,
         )
         if not rows:
+            if self.queries.task_exists_in_plan(version, task_ref, archived=archived):
+                raise WorkbenchCommandRejected(
+                    "task_filtered_out",
+                    "该任务状态或信息已变化，不再符合当前筛选条件。",
+                    409,
+                )
             raise _not_in_scope()
         # task_ref 在 Schedule 里唯一，按它最多读出一行。
         row = rows[0]
         if locate_operation_ref is not None and row["operation_ref"] != locate_operation_ref:
             raise _operation_conflict()
         return {
-            "task": self._detailed_task(ws_scope, read.plan_ref, version, row, context_factory, archived),
+            "task": self._detailed_task(ws_scope, read.plan_ref, version, row, archived),
             "scope": scope,
             "plan": project_plan(entry, read.plan_ref),
         }

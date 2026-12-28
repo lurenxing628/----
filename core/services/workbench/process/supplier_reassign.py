@@ -12,8 +12,8 @@ confirm_reassign(preview, *, now) -> WorkbenchCommandOutcome
     entire preview document via preview.check_current, updates eligible merged groups (preserving
     total_us) and standalone outsourced operations (preserving ext_us), and settles workflow
     confirmation stamps once for every actually updated part. Existing batches and their frozen
-    BatchExternalContexts are never touched. The first response, the stored receipt and every replay carry the
-    same scalar facts: the preview summary counts and how many parts and operations were reassigned.
+    BatchExternalContexts are never touched. The response carries the preview summary counts and
+    how many parts and operations were reassigned.
 """
 
 from __future__ import annotations

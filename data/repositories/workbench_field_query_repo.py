@@ -24,14 +24,14 @@ from .base_repo import BaseRepository
 from .schedule_lineage_sql import last_appearance_row_id_sql, planned_basis_join_sql
 from .schedule_plan_query_repo import range_overlap_sql, schedule_batch_in_sql
 from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL, withdrawn_schedule_row_sql
-from .sqlite_rows import batch_execution_summary_sql, sql_execution_state_expr, sql_target_quantity_expr
+from .sqlite_rows import batch_execution_summary_sql, sql_execution_state_expr
 
 STATES = ("unreported", "started", "partial", "complete")
 _PLANNED_BASIS_JOIN = planned_basis_join_sql()
 _PLANNED_RANGE_OVERLAP_SQL = range_overlap_sql("p")
 # 两种范围的目标数量、来源与零件名：在用范围读活表工序与批次，版本归档读这一版的排程行（目标数量、来源）与批次头（零件名）。
-_LIVE_TARGET_QTY_SQL = sql_target_quantity_expr(piece_id_sql="bo.piece_id", batch_quantity_sql="b.quantity")
-_ARCHIVED_TARGET_QTY_SQL = sql_target_quantity_expr(piece_id_sql="s.piece_id", batch_quantity_sql="s.batch_quantity")
+_LIVE_TARGET_QTY_SQL = "b.quantity"
+_ARCHIVED_TARGET_QTY_SQL = "s.batch_quantity"
 _LIVE_TASK_SOURCES = (
     "JOIN WorkbenchPlanSourceRefs o ON o.ref = s.operation_ref AND o.active = 1"
     " JOIN BatchOperations bo ON bo.id = CAST(o.source_key AS INTEGER)"
@@ -91,7 +91,6 @@ _SEARCHABLE_SQL = """instr(
         s.batch_id
         || ' ' || CAST(s.seq AS TEXT) || ' ' || s.op_type_name
         || ' ' || COALESCE({part_name}, '')
-        || CASE WHEN s.piece_id IS NOT NULL THEN ' ' || s.piece_id ELSE '' END
         || CASE WHEN {source} = 'external'
             THEN CASE WHEN p.supplier_label IS NOT NULL THEN ' ' || p.supplier_label ELSE '' END
             ELSE CASE WHEN pms.ref IS NOT NULL THEN ' ' || pms.search_text ELSE '' END
@@ -195,7 +194,6 @@ def _evaluated_cte_sql(
             p.is_point_event,
             s.quantity,
             s.quantity_basis,
-            s.quantity_reason,
             p.supplier_ref AS planned_supplier_ref,
             p.supplier_label AS planned_supplier_label,
             {part_name_sql} AS part_name,
@@ -219,7 +217,6 @@ def _evaluated_cte_sql(
             s.task_ref,
             s.operation_ref,
             s.batch_id,
-            s.piece_id,
             s.batch_quantity,
             s.seq,
             s.op_type_name,
@@ -593,7 +590,7 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         """报工文件导出与分次报工模板的窄列任务查询：保持与页面相同的范围/状态/关键字/排序语义，只读文件消费列。
 
         分次报工模板（``incomplete_only``）另读台账汇总，按来源挑待补齐报工；版本归档另读这一版排程行冻结的批次数量，
-        普通导出按它和来源、单件编号投影执行（``project_archived_operation``）。"""
+        普通导出按它和来源投影执行（``project_archived_operation``）。"""
         cte_sql, outer_where, params = self._export_scope_sql(
             version,
             scope,
@@ -606,7 +603,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
             "task_ref",
             "operation_ref",
             "batch_id",
-            "piece_id",
             "seq",
             "op_type_name",
             "planned_machine_ref",
@@ -632,11 +628,25 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         """报工文件导入：文件里每个任务编号所在那一版冻结的排程行，按任务编号。任务编号全局唯一，不论是哪一版、
         工序是否仍在用都读得到；按 Schedule(task_ref) 唯一索引点查，只读核对文件身份的列，不存在的编号不在结果里。"""
         rows = self.fetchall(
-            "SELECT task_ref, operation_ref, batch_id, seq, op_type_name, piece_id FROM Schedule"
+            "SELECT task_ref, operation_ref, batch_id, seq, op_type_name FROM Schedule"
             " WHERE task_ref IN (SELECT value FROM json_each(?))",
             (json.dumps(list(task_refs)),),
         )
         return {row["task_ref"]: row for row in rows}
+
+    def task_exists_in_plan(self, version: int, task_ref: str, *, archived: bool) -> bool:
+        """按 Schedule(task_ref) 唯一索引 O(1) 判定任务是否仍在所选计划版本内（在用范围排除已撤出批次）。"""
+        if archived:
+            sources, extra_where = _ARCHIVED_TASK_SOURCES, ""
+        else:
+            sources, extra_where = _LIVE_TASK_SOURCES, f" AND NOT {withdrawn_schedule_row_sql('s')}"
+        return (
+            self.fetchone(
+                f"SELECT 1 FROM Schedule s {sources} WHERE s.task_ref = ? AND s.version = ?{extra_where} LIMIT 1",
+                (task_ref, version),
+            )
+            is not None
+        )
 
     def field_task_rows_by_refs(
         self,
@@ -668,7 +678,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                 s.task_ref,
                 s.operation_ref,
                 s.batch_id,
-                s.piece_id,
                 s.seq,
                 s.op_type_name,
                 p.start_us,
@@ -677,7 +686,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                 s.quantity,
                 s.batch_quantity,
                 s.quantity_basis,
-                s.quantity_reason,
                 {part_name_sql} AS part_name,
                 {pinned_sql} AS batch_pinned,
                 {source_sql} AS source,
@@ -732,7 +740,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                 task_ref,
                 operation_ref,
                 batch_id,
-                piece_id,
                 seq,
                 op_type_name,
                 start_us,
@@ -741,7 +748,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                 quantity,
                 batch_quantity,
                 quantity_basis,
-                quantity_reason,
                 part_name,
                 batch_pinned,
                 source,

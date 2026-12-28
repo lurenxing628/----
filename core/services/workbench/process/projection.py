@@ -68,7 +68,6 @@ def project_part_counts(row, *, batch_count, counts, workflow):
         "relationships": {"batch_count": batch_count, **counts},
         "workflow": workflow,
         "issues": issues,
-        "write_context": None,
     }
 
 

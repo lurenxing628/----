@@ -109,33 +109,22 @@ class WorkbenchOperatorCalendarService:
         if not self.conn.in_transaction:
             raise RuntimeError("个人日历读取必须在快照事务中执行。")
 
-    def _month_raw(self, year: int, month: int) -> Tuple[List[date], Dict[str, Any]]:
+    def month(self, year: int, month: int, *, as_of: datetime) -> Dict[str, Any]:
+        """一个月的个人日历。没有单独设置的日期只回 explicit=False，不替排产猜它当天怎么上班。"""
         self._require_read_transaction()
         first = date(year, month, 1)
         dates = [first + timedelta(days=offset) for offset in range(calendar_module.monthrange(year, month)[1])]
         iso_dates = [day.isoformat() for day in dates]
         states = self.range_states(iso_dates[0], iso_dates[-1])
-        return dates, {"year": year, "month": month, "days": [self._raw_day(day, states) for day in iso_dates]}
-
-    def month_facts(self, year: int, month: int) -> Dict[str, Any]:
-        """一个月的原始日历事实：年月和这个月每天的原始事实，不读默认时段、不解码时段、不做展示。
-
-        月读的展示和写票、单日写保护核对的写票都从这一份算。年月由调用方边界准入：月读路由 ``_month_input``，
-        单日写保护取 ``calendar_date`` 准入后的日期。"""
-        return self._month_raw(year, month)[1]
-
-    def month(self, year: int, month: int, *, as_of: datetime) -> Dict[str, Any]:
-        """一个月的个人日历。没有单独设置的日期只回 explicit=False，不替排产猜它当天怎么上班。
-
-        ``facts`` 是展示所依据的 ``month_facts``，月读按它签写票。"""
-        dates, facts = self._month_raw(year, month)
-        default_periods = WorkbenchCalendarDefaultsService(self.conn).snapshot().facts.period_dicts()
+        defaults = WorkbenchCalendarDefaultsService(self.conn).snapshot()
+        self._periods.register(defaults.facts)
+        default_periods = defaults.facts.period_dicts()
         today = as_of.date()
         days = []
-        for day, raw in zip(dates, facts["days"]):
+        for day, iso_day in zip(dates, iso_dates):
             days.append(
                 {
-                    **self._listed_state(raw),
+                    **self._listed_state(self._raw_day(iso_day, states)),
                     "day": day.day,
                     "weekday": day.weekday(),
                     "is_weekend": day.weekday() >= 5,
@@ -150,7 +139,6 @@ class WorkbenchOperatorCalendarService:
             "time_basis": "factory_local",
             "days": days,
             "default_periods": default_periods,
-            "facts": facts,
             "previous_month": self._adjacent(year, month, -1),
             "next_month": self._adjacent(year, month, 1),
             "stats": {
@@ -158,10 +146,6 @@ class WorkbenchOperatorCalendarService:
                 "work_days": sum(is_working_row(day["row"], day["periods"]) for day in days if day["explicit"]),
             },
         }
-
-    def checked_day(self, facts: Dict[str, Any], day: str) -> Dict[str, Any]:
-        """单日写保护核对过 ``facts``（``month_facts``）之后，这一天写入前的状态。"""
-        return self._identified(next(raw for raw in facts["days"] if raw["date"] == day))
 
     @staticmethod
     def _adjacent(year: int, month: int, delta: int) -> Optional[Dict[str, int]]:
@@ -243,14 +227,13 @@ class WorkbenchOperatorCalendarService:
         return self._write(before, after)
 
     def _write(self, before, after) -> WorkbenchCommandOutcome:
-        return self.write_days([(before, after)])[0]
+        return self.write_days([(before, after, None if after is None else after.to_dict())])[0]
 
     def write_days(self, changes):
         self._require_write_transaction()
         results, calendars, deleted, created = [], [], [], []
-        for before, after in changes:
+        for before, after, row in changes:
             day, ref = before["date"], before["calendar_ref"]
-            row = None if after is None else after.to_dict()
             changed = row != before["row"]
             results.append(
                 WorkbenchCommandOutcome("committed" if changed else "unchanged", {"date": day, "calendar_ref": ref})
@@ -276,7 +259,7 @@ class WorkbenchOperatorCalendarService:
 
     def range_plan(
         self, request: Dict[str, Any]
-    ) -> Tuple[List[Tuple[Dict[str, Any], Optional[OperatorCalendar]]], List[Dict[str, Any]]]:
+    ) -> Tuple[List[Tuple[Dict[str, Any], Optional[OperatorCalendar], Optional[Dict[str, Any]]]], List[Dict[str, Any]]]:
         """范围设置或清除逐日的写入前状态与写入后的行，以及写票要绑定的逐日事实。预检与写锁内确认各算一次。
 
         ``request`` 是路由边界 ``normalize("range", ...)`` 交出的范围操作。按「应用到」展开日期（``calendar_range_dates``）：
@@ -285,12 +268,12 @@ class WorkbenchOperatorCalendarService:
         self._require_read_transaction()
         states = self.range_states(request["start_date"], request["end_date"])
         dates = calendar_range_dates(request)
-        changes: List[Tuple[Dict[str, Any], Optional[OperatorCalendar]]]
+        changes: List[Tuple[Dict[str, Any], Optional[OperatorCalendar], Optional[Dict[str, Any]]]]
         if request["operation"] == "delete":
             # 只从这段日期读到的个人行里挑选中的日子，没有个人行的日子不构造状态。
             selected = set(dates)
             changes = [
-                (self._identified(self._raw_day(day, states)), None)
+                (self._identified(self._raw_day(day, states)), None, None)
                 for day, state in states.items()
                 if state["row"] is not None and day in selected
             ]
@@ -299,21 +282,30 @@ class WorkbenchOperatorCalendarService:
             changes = []
             for day in dates:
                 before = self._identified(self._raw_day(day, states))
-                payload, _facts = self._prepare_operator_payload(patch, before)
-                changes.append((before, self._admin.build_operator_calendar_from_payload(payload)))
-        facts = [{**before, "after": None if after is None else after.to_dict()} for before, after in changes]
+                payload, period_facts = self._prepare_operator_payload(patch, before)
+                if period_facts is not None:
+                    self._periods.register(period_facts)
+                after = self._admin.build_operator_calendar_from_payload(payload)
+                changes.append((before, after, after.to_dict()))
+        facts = [{**before, "after": after_row} for before, _after, after_row in changes]
         return changes, facts
 
-    def preview_range(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        """只读：这次范围设置或清除逐日会写成什么样。每天给出结果（new/update/unchanged/delete）与前后两份对外投影；
-        ``facts`` 是预检所依据的 ``range_plan`` 逐日事实，预检按它签写票。"""
-        _changes, facts = self.range_plan(request)
+    def plan_and_preview_range(
+        self, request: Dict[str, Any]
+    ) -> Tuple[List[Tuple[Dict[str, Any], Optional[OperatorCalendar], Optional[Dict[str, Any]]]], Dict[str, Any]]:
+        """同时返回本次范围操作的待写变更列表与公开预览摘要，供预检和确认共用同一计算口径。"""
+        changes, facts = self.range_plan(request)
         days = [self._preview_day(day) for day in facts]
-        return {
+        preview = {
             "days": days,
             "facts": facts,
             "counts": {"selected": len(days), "changed": sum(day["result"] != "unchanged" for day in days)},
         }
+        return changes, preview
+
+    def preview_range(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """只读：这次范围设置或清除逐日会写成什么样。每天给出结果（new/update/unchanged/delete）与前后两份对外投影。"""
+        return self.plan_and_preview_range(request)[1]
 
     def _preview_day(self, day: Dict[str, Any]) -> Dict[str, Any]:
         before, after = self.public_day(self._listed_state(day)), day["after"]

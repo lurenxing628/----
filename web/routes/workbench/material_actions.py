@@ -2,19 +2,16 @@
 
 All paths start /api/workbench/v1. Previews are read-only QuerySuccess values:
   POST entities/material/bulk-preview:
-    {action:'delete', refs:[EntityRef], scope:{query?,status?,sort?,direction?},
-     snapshot_ref:<list meta.snapshot_ref>, page_size?:20}
+    {action:'delete', refs:[EntityRef], scope:{query?,status?,sort?,direction?}}
   POST imports/material/preview: multipart file, format=csv|xlsx, mode=upsert.
   POST imports/material/preview-retained {preview_ref, action}: refresh or prune the retained source.
   GET imports/material/import-errors?preview_ref=: the preview's problem list as CSV.
   POST entities/material/bulk-confirm or imports/material/confirm:
-    {request_key, write_token:<preview write_context.write_token>, input:{preview_ref}}
+    {request_key, input:{preview_ref}}
 
-Confirmation accepts no client facts. Its normalized intent is the opaque,
-immutable server preview reference. CommandService compares that intent and
-action before resolving any expiring token, so committed requests still replay
-after expiry/restart. The guard resolves the canonical preview and write context;
-the domain mutation revalidates every original fact under the same transaction.
+Confirmation accepts no client facts. It resolves the retained server preview
+from PreviewRegistry and revalidates every original fact inside the command
+transaction.
 """
 
 from __future__ import annotations
@@ -34,37 +31,36 @@ from .api_responses import api_endpoint
 from .material_actions_context import (
     BODY,
     CONFIRM_MISMATCH_MESSAGE,
-    EXPIRED_MESSAGE,
     PREVIEW_SCOPE,
     STALE_REF_MESSAGE,
+    admit_material_preview,
     issue_preview,
     json_body,
     read_endpoint,
     scope_input,
 )
-from .material_actions_export import material_export, material_export_preview, material_template
-from .read_context import current_snapshot_time, rebind_read_snapshot, unbound_snapshot
+from .material_actions_export import material_export, material_template
 from .request_json import preview_confirm_body, read_upload_file, read_upload_form
+from .request_params import current_snapshot_time
 from .resource_action_context import import_issues_response, retained_import_preview
-from .write_context import admit_action_preview
 
 
 @read_endpoint
 def material_bulk_preview():
-    body = json_body({"action", "refs", "scope", "snapshot_ref"}, {"page_size"})
+    body = json_body({"action", "refs", "scope"})
     if body["action"] != "delete":
         raise WorkbenchCommandRejected(
             "invalid_input", "批量操作只支持删除选中的物料，这次没有改动任何物料。请先勾选要删除的物料。", 400
         )
-    page_request, query_scope, token = scope_input(body)
+    page_request = scope_input(body)
+    as_of = current_snapshot_time()
     reader = WorkbenchMaterialQueryService(g.db, current_app.logger)
-    with reader.read_snapshot() as scope:
-        snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), token)
+    with reader.read_snapshot():
         preview = WorkbenchMaterialBulkService(g.db, current_app.logger).preview_delete(
             body["refs"], scope=page_request
         )
         data = issue_preview(preview)
-    return query_success(data, snapshot)
+    return query_success(data, as_of)
 
 
 def _upload():
@@ -85,7 +81,7 @@ def _upload():
 
 
 def _import_response(preview, as_of):
-    return query_success(issue_preview(preview), unbound_snapshot(as_of), preview.as_dict()["notices"])
+    return query_success(issue_preview(preview), as_of)
 
 
 @read_endpoint
@@ -117,22 +113,11 @@ def _apply_preview(action, preview):
 @api_endpoint
 def material_action_confirm(action):
     body = preview_confirm_body(BODY, stale_ref=STALE_REF_MESSAGE, mismatch=CONFIRM_MISMATCH_MESSAGE)
-    ref = body["input"]["preview_ref"]
+    preview = admit_material_preview(body["input"]["preview_ref"], action)
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
         action=action,
-        context_ref=ref,
-        normalized_input={"preview_ref": ref},
-        admit_ticket=lambda: admit_action_preview(
-            PREVIEW_SCOPE,
-            ref,
-            action,
-            body["write_token"],
-            expired_message=EXPIRED_MESSAGE,
-            mismatch_message="预检结果不适用于这次操作，物料没有改动。请点「重新预检」。",
-        ),
-        guard=lambda ticket: ticket.confirm_live(),
-        mutate=lambda preview: _apply_preview(action, preview),
+        guard=lambda: preview,
+        mutate=lambda current_preview: _apply_preview(action, current_preview),
     )
     return json_response(outcome)
 
@@ -154,6 +139,5 @@ def register_material_action_routes(bp):
             defaults={"action": action},
             methods=["POST"],
         )
-    bp.add_url_rule(base + "/exports/material/preview", view_func=material_export_preview, methods=["POST"])
-    bp.add_url_rule(base + "/exports/material", view_func=material_export, methods=["GET"])
+    bp.add_url_rule(base + "/exports/material", view_func=material_export, methods=["POST"])
     bp.add_url_rule(base + "/templates/material", view_func=material_template, methods=["GET"])

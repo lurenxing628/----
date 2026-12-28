@@ -1,16 +1,16 @@
 """Public batch facts, never guessed scheduling or execution state."""
 
 from functools import cached_property
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, List, Mapping, cast
 
 from core.models.duration import us_to_days, us_to_hours
 from core.models.external_context import group_from_context, merged_supplier_problem
 from core.models.workbench_batch import FIELDS
+from core.models.workbench_batch_material import material_row_key
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_template_lineage import operation_code
 from core.services.material.stage_availability import MaterialReadiness, row_review_required
 from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts
-from core.shared.stored_dates import stored_day
 
 from .execution import batch_progress, copied_execution, operation_execution_fields, operation_progress
 from .facts import (
@@ -31,13 +31,6 @@ from .resource_choices import BatchResourceFacts
 
 def issue(message, code="data_gap"):
     return {"code": code, "message": message}
-
-
-def date_text(value, issues, label):
-    """未挂物理日期约束字段的展示文本；非空且不是合法 ``YYYY-MM-DD`` 时另记一条原值不合法。"""
-    if value is not None and stored_day(value) is None:
-        issues.append(issue(label + "原值不合法，请核对。"))
-    return None if value is None else str(value)
 
 
 def active_entity_refs(facts):
@@ -197,7 +190,7 @@ class BatchOperationInspector:
                 problem = merged_supplier_problem(
                     context,
                     row["supplier_id"],
-                    self.external_members.get((row["batch_id"], context["group_ref"], row["piece_id"])),
+                    self.external_members.get((row["batch_id"], context["group_ref"])),
                 )
             if not merged and row["ext_us"] is None:
                 # 外协周期的值域由表约束保证，只剩没填一种情况。
@@ -259,6 +252,9 @@ class BatchProjection(_MaterialProjectionBase):
         super().__init__(facts)
         self.parts = {row["part_no"]: row for row in facts["Parts"]}
         self.refs = active_entity_refs(facts)
+        self.revisions = {
+            (row["kind"], row["entity_key"]): row["revision"] for row in facts["WorkbenchEntityRefs"] if row["active"]
+        }
         self.relations = index_relations(facts) if relations is None else relations
         self._record_issues = record_issues
         if inspector is not None:
@@ -311,7 +307,7 @@ class BatchProjection(_MaterialProjectionBase):
 
     def copied_operation(self, created, row):
         """复制出的工序：保留原工序的 id/batch_id 去核对随之复制的外协周期和合并组；执行情况是新批次里一道还没报工的新工序。"""
-        copied = {**row, "op_code": operation_code(created["batch_id"], row["seq"], row["piece_id"])}
+        copied = {**row, "op_code": operation_code(created["batch_id"], row["seq"])}
         ref = self.facts["operation_refs"][row["id"]]
         plan_identity = self.facts["execution"]["projections"][ref].plan_identity
         execution = copied_execution(copied, created["quantity"], plan_identity)
@@ -342,7 +338,6 @@ class BatchProjection(_MaterialProjectionBase):
             "operation_ref": ref,
             "business_code": row["op_code"],
             "sequence": row["seq"],
-            "piece_id": row["piece_id"],
             "label": row["op_type_name"],
             "source": row["source"],
             **execution,
@@ -387,18 +382,22 @@ class BatchProjection(_MaterialProjectionBase):
             "quantity_splits": (),
             "plan_membership": {"state": "not_in_plan", "version": source_facts["plan_membership"]["version"]},
         }
-        # 复制出的需求行与提交后同口径：沿用需求量，到料量从 0 开始，未核对 (NULL, 0)。
+        # 复制出的需求行与提交后同口径：继承源行核对与待复核状态；到料量从 0 开始，不复制分日到料。
         copied = MaterialReadiness(
             requirements=[
                 {
                     "id": index,
                     "batch_id": created["batch_id"],
                     "material_id": row["material_id"],
-                    "required_qty": row["required_qty"],
-                    "available_qty": 0,
+                    "required_micro": row["required_micro"],
+                    "required_rem": row["required_rem"],
+                    "required_den": row["required_den"],
+                    "available_micro": 0,
+                    "available_rem": 0,
+                    "available_den": 1,
                     "ready_status": "no",
-                    "reviewed_batch_quantity": None,
-                    "quantity_review_required": 0,
+                    "reviewed_batch_quantity": row["reviewed_batch_quantity"],
+                    "quantity_review_required": row["quantity_review_required"],
                 }
                 for index, row in enumerate(materials)
             ],
@@ -428,6 +427,7 @@ class BatchProjection(_MaterialProjectionBase):
         has_open_pause = any(self._ledger(op)[1].open_pause is not None for op in facts["operations"])
         entity = {
             "ref": ref,
+            "revision": None if ref is None else self.revisions[("batch", row["batch_id"])],
             "business_code": row["batch_id"],
             "plan_code": row["plan_code"],
             "label": part["part_name"],
@@ -450,7 +450,6 @@ class BatchProjection(_MaterialProjectionBase):
             "pin_action": pin_action_eligibility(pinned, facts["plan_membership"]["state"], has_open_pause),
             "all_operations_complete": all_complete,
             "issues": issues,
-            "write_context": None,
         }
         if include_operations:
             entity["operations"] = ops
@@ -476,19 +475,32 @@ class BatchProjection(_MaterialProjectionBase):
         }
 
     def materials(self, batch):
-        from core.models.workbench_batch_material import material_row_key
-
         availability = self.material_availability
         materials = {row["material_id"]: row for row in self.facts["Materials"]}
         batch_relations = self.relations[batch["batch_id"]]
         stage_by_req = batch_relations["stage_by_req"]
         rows = []
-        batch_ref = self.ref("batch", batch["batch_id"])
+        batch_ref = cast(str, self.ref("batch", batch["batch_id"]))
         for row in sorted(batch_relations["materials"], key=lambda row: row["id"]):
             material = materials[row["material_id"]]
             issues = []
             stage_op = stage_by_req.get(row["id"])
             op_ref = None if stage_op is None else self.facts["operation_refs"][stage_op["id"]]
+            required = availability.amount(row, "required_")
+            available = availability.amount(row, "available_")
+            snap = availability.arrival_snapshot(row)
+            arrivals_dto = []
+            for aid, day, qty, _origin in snap.records:
+                if aid in snap.invalid_ids:
+                    issues.append(issue("到料日期原值不合法，请核对。"))
+                arrivals_dto.append(
+                    {
+                        "arrival_key": material_row_key(batch_ref, aid),
+                        "arrival_date": str(day),
+                        "quantity": qty.to_display_float(),
+                        "quantity_fraction": qty.fraction_text(),
+                    }
+                )
             rows.append(
                 {
                     "row_key": material_row_key(batch_ref, row["id"]),
@@ -496,19 +508,15 @@ class BatchProjection(_MaterialProjectionBase):
                     "business_code": row["material_id"],
                     "label": material["name"],
                     "unit": material["unit"],
-                    "required_quantity": row["required_qty"],
-                    "available_quantity": row["available_qty"],
+                    "required_quantity": required.to_display_float(),
+                    "required_quantity_fraction": required.fraction_text(),
+                    "available_quantity": available.to_display_float(),
+                    "available_quantity_fraction": available.fraction_text(),
                     "ready_status": row["ready_status"],
                     "review_required": row_review_required(row),
                     "issues": issues,
                     "operation_ref": op_ref,
-                    "arrivals": [
-                        {
-                            "arrival_date": date_text(item["arrival_date"], issues, "到料日期"),
-                            "quantity": item["quantity"],
-                        }
-                        for item in availability.arrivals[row["id"]]
-                    ],
+                    "arrivals": arrivals_dto,
                 }
             )
         return {

@@ -22,8 +22,6 @@ SOURCE_TITLES = {
     "supplier_missing": ("operation.supplier.unbound", "工序供应商未选"),
     "supplier_invalid": ("operation.supplier", "工序供应商状态或能力待核对"),
     "group_members_invalid": ("group.members", "外协组成员无效"),
-    "group_supplier_mismatch": ("group.supplier", "合并外协组供应商不一致"),
-    "group_supplier_invalid": ("group.supplier_invalid", "合并外协组供应商状态或能力待核对"),
     "internal_external_binding": ("operation.internal_external", "自制工序保留了外协设置"),
 }
 

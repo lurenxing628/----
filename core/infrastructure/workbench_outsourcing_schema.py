@@ -79,7 +79,7 @@ def workbench_outsourcing_objects():
         ),
         "idx_wb_outsourcing_external_ops": (
             "CREATE INDEX idx_wb_outsourcing_external_ops "
-            "ON BatchOperations(batch_id COLLATE NOCASE, piece_id COLLATE NOCASE, seq, id) WHERE source='external'"
+            "ON BatchOperations(batch_id COLLATE NOCASE, seq, id) WHERE source='external'"
         ),
         "WorkbenchOutsourcingFacts": """CREATE TABLE WorkbenchOutsourcingFacts (
             fact_ref """

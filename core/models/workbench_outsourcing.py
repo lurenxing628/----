@@ -24,7 +24,7 @@ RECORDABLE_STATES = (OutsourcingConfirmedState.IN_TRANSIT.value, OutsourcingConf
 MAX_MEMBERS = 200
 MAX_BYTES = 8 * 1024 * 1024
 # Stored BatchOperations columns of receipt evidence: member identity, then the revision fingerprint.
-MEMBER_KEYS = ("op_code", "batch_id", "piece_id", "seq", "op_type_id", "op_type_name", "source", "supplier_id")
+MEMBER_KEYS = ("op_code", "batch_id", "seq", "op_type_id", "op_type_name", "source", "supplier_id")
 OPERATION_REVISION_KEYS = ("id", "machine_id", "operator_id", "setup_us", "unit_us", "ext_us", "created_at")
 
 

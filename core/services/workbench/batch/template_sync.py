@@ -195,9 +195,9 @@ class _Index:
     material_names: Dict[str, str]
 
 
-def plan_sync(facts, relations, batch_ref, prepared, selection, *, quantity) -> SyncPlan:
+def plan_sync(facts, relations, batch_ref, prepared, selection, *, quantity, collect_problems: bool) -> SyncPlan:
     """``relations`` 是这一批的 ``index_relations``；``prepared`` 是零件现用模板工序准备好的行；``selection`` 是路由准入后的
-    ``{"choices", "materials"}``；``quantity`` 是批次数量。"""
+    ``{"choices", "materials"}``；``quantity`` 是批次数量。``collect_problems=False`` 供确认写入跳过无人消费的预检文案构造。"""
     operation_refs = facts["operation_refs"]
     origins = {row["operation_ref"]: row for row in facts["WorkbenchTemplateLineageOrigins"]}
     contexts = {row["operation_id"]: row for row in facts["BatchExternalContexts"]}
@@ -216,8 +216,11 @@ def plan_sync(facts, relations, batch_ref, prepared, selection, *, quantity) -> 
     index = _Index(
         {step.row["id"]: step for step in steps if step.row is not None},
         {step.template_ref: step for step in steps if step.template is not None},
-        {row["material_id"]: row["name"] for row in facts["Materials"]},
+        {row["material_id"]: row["name"] for row in facts["Materials"]} if collect_problems else {},
     )
+    if not collect_problems:
+        moves = _material_moves(relations, batch_ref, index, selection["materials"], None)
+        return SyncPlan(steps, moves, [], {})
     problems = _choice_problems(steps, choices)
     moves = _material_moves(relations, batch_ref, index, selection["materials"], problems)
     problems.extend(_merged_segment_problems(steps))
@@ -246,7 +249,7 @@ def _choice_problems(steps, choices):
 
 def _material_moves(relations, batch_ref, index: _Index, selected, problems) -> List[MaterialMove]:
     """绑在按模板替换的工序上的用料跟到替换它的新工序；绑在要删除的工序上的用料逐条按选择改绑；其余不动。"""
-    moves, expected = [], set()
+    moves = []
     for requirement in relations["materials"]:
         bound = relations["stage_by_req"].get(requirement["id"])
         if bound is None:
@@ -258,38 +261,42 @@ def _material_moves(relations, batch_ref, index: _Index, selected, problems) -> 
             continue
         if source.outcome != "remove":
             continue
-        expected.add(row_key)
-        name = index.material_names[requirement["material_id"]]
-        if row_key not in selected:
-            problems.append(
-                _problem(
-                    "material_choice_missing",
-                    "物料“"
-                    + name
-                    + "”用在第 "
-                    + str(source.sequence)
-                    + " 道，这道工序更新后会删除。请选它改用在哪道工序，或改为开工前用料。",
+        if problems is not None:
+            name = index.material_names[requirement["material_id"]]
+            if row_key not in selected:
+                problems.append(
+                    _problem(
+                        "material_choice_missing",
+                        "物料“"
+                        + name
+                        + "”用在第 "
+                        + str(source.sequence)
+                        + " 道，这道工序更新后会删除。请选它改用在哪道工序，或改为开工前用料。",
+                    )
                 )
-            )
-            moves.append(MaterialMove(requirement, row_key, source, "choose", None, False))
-            continue
-        key = selected[row_key]
-        if key is not None and key not in index.positions:
-            problems.append(
-                _problem("material_target_invalid", "物料“" + name + "”选的去处不在更新后的工序里，请重新选择。")
-            )
-            moves.append(MaterialMove(requirement, row_key, source, "choose", None, False))
-            continue
+                moves.append(MaterialMove(requirement, row_key, source, "choose", None, False))
+                continue
+            key = selected[row_key]
+            if key is not None and key not in index.positions:
+                problems.append(
+                    _problem("material_target_invalid", "物料“" + name + "”选的去处不在更新后的工序里，请重新选择。")
+                )
+                moves.append(MaterialMove(requirement, row_key, source, "choose", None, False))
+                continue
+        else:
+            key = selected[row_key]
         moves.append(
             MaterialMove(requirement, row_key, source, "choose", None if key is None else index.positions[key], True)
         )
-    if set(selected) - expected:
-        problems.append(
-            _problem(
-                "material_choice_unexpected",
-                "提交的用料去处里有不需要改的物料需求，资料可能已变化。请按这次预检重新选择。",
+    if problems is not None:
+        expected = {move.row_key for move in moves if move.handling == "choose"}
+        if set(selected) - expected:
+            problems.append(
+                _problem(
+                    "material_choice_unexpected",
+                    "提交的用料去处里有不需要改的物料需求，资料可能已变化。请按这次预检重新选择。",
+                )
             )
-        )
     return moves
 
 

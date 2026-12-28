@@ -1,9 +1,9 @@
 """Append-only persistence. Caller must already own the ordinary command transaction."""
 
-import json
+from typing import Mapping, Sequence
 
-from core.models.hours import exact_hours_text, hours_text, stored_hours, sum_hours
-from core.models.workbench_execution_input import required_report_fields
+from core.models.hours import exact_hours_text, hours_text, sum_hours
+from core.models.workbench_execution import ProductionReport
 from core.shared.strict_json import canonical_json
 
 
@@ -23,17 +23,10 @@ class WorkbenchExecutionReportRepository:
         )
         return [f"BG-{number:08d}" for number in range(start, start + count)]
 
-    def _sync_operation_states(self, operation_refs):
-        """Reduce each operation's active reports into its one OperationExecutionStates row: one read, one batched upsert."""
-        grouped = {ref: [] for ref in operation_refs}
-        for row in self.conn.execute(
-            """SELECT operation_ref, actual_start, actual_end, completed_quantity, effective_processing_hours,
-                      actual_machine_ref, actual_operator_ref
-               FROM WorkbenchProductionReports
-               WHERE operation_ref IN (SELECT value FROM json_each(?)) AND voided = 0""",
-            (json.dumps(list(grouped)),),
-        ):
-            grouped[row["operation_ref"]].append(row)
+    def _upsert_operation_states(self, operation_reports: Mapping[str, Sequence[ProductionReport]]) -> None:
+        """Upsert each fact-touched operation's 11-column OperationExecutionStates row directly from in-memory DTOs."""
+        if not operation_reports:
+            return
         self.conn.executemany(
             """INSERT INTO OperationExecutionStates (
                    operation_ref, active_report_count, known_completed_quantity, unknown_quantity_count,
@@ -51,10 +44,18 @@ class WorkbenchExecutionReportRepository:
                    max_actual_end = excluded.max_actual_end,
                    known_effective_hours_text = excluded.known_effective_hours_text,
                    unknown_hour_count = excluded.unknown_hour_count""",
-            [_operation_state(ref, rows) for ref, rows in grouped.items()],
+            [_operation_state_from_reports(ref, reports) for ref, reports in operation_reports.items()],
         )
 
-    def append_void(self, fact, *, operation_ref, request_key, receipt_ref):
+    def append_void(
+        self,
+        fact,
+        *,
+        operation_ref: str,
+        after_reports: Sequence[ProductionReport],
+        request_key,
+        receipt_ref,
+    ):
         if not self.conn.in_transaction:
             raise RuntimeError("Report void persistence requires the outer command transaction.")
         fields = (
@@ -78,15 +79,22 @@ class WorkbenchExecutionReportRepository:
             "UPDATE WorkbenchProductionReports SET voided = 1 WHERE report_ref = ?",
             (fact["report_ref"],),
         )
-        self._sync_operation_states((operation_ref,))
+        self._upsert_operation_states({operation_ref: after_reports})
 
-    def append_many(self, rows, *, request_key, receipt_ref):
-        """Write each prepared revision in order, then reduce every touched operation's state once."""
+    def append_many(
+        self,
+        rows,
+        *,
+        operation_reports: Mapping[str, Sequence[ProductionReport]],
+        request_key,
+        receipt_ref,
+    ):
+        """Write each prepared revision in order, then materialize fact-changed operations directly from memory."""
         if not self.conn.in_transaction:
             raise RuntimeError("Report persistence requires the outer command transaction.")
         for row in rows:
             self._write_revision(row, request_key, receipt_ref)
-        self._sync_operation_states(row["operation_ref"] for row in rows)
+        self._upsert_operation_states(operation_reports)
 
     def _write_revision(self, row, request_key, receipt_ref):
         """Write one revision: its report values go to ``values_json``; its temporary-cover flag has a column of its own
@@ -177,24 +185,35 @@ class WorkbenchExecutionReportRepository:
             )
 
 
-def _operation_state(operation_ref, rows):
-    """An operation's state row from its active reports; with none left, every count is 0 and every
-    start, end and known-hours value is NULL (unknown), never a zero amount. The internal and external
-    completeness flags check ``required_report_fields`` of each source, as ``report_totals`` does."""
-    internal, external = required_report_fields("internal"), required_report_fields("external")
-    starts = [row["actual_start"] for row in rows if row["actual_start"]]
-    ends = [row["actual_end"] for row in rows if row["actual_end"]]
-    hours = sum_hours(
-        None if row["effective_processing_hours"] is None else stored_hours(row["effective_processing_hours"])
-        for row in rows
+def _operation_state_from_reports(operation_ref: str, reports: Sequence[ProductionReport]):
+    """An operation's 11-column state row from its projected active ``ProductionReport`` DTOs; with none left,
+    every count is 0 and every start, end and known-hours value is NULL (unknown), never a zero amount."""
+    starts = [report.actual_start for report in reports if report.actual_start]
+    ends = [report.actual_end for report in reports if report.actual_end]
+    hours = sum_hours(report.effective_processing_hours for report in reports)
+    external_complete = int(
+        bool(reports)
+        and all(
+            report.actual_start is not None and report.actual_end is not None and report.completed_quantity is not None
+            for report in reports
+        )
+    )
+    internal_complete = int(
+        bool(external_complete)
+        and all(
+            report.effective_processing_hours is not None
+            and report.actual_machine_ref is not None
+            and report.actual_operator_ref is not None
+            for report in reports
+        )
     )
     return (
         operation_ref,
-        len(rows),
-        sum(row["completed_quantity"] for row in rows if row["completed_quantity"] is not None),
-        sum(row["completed_quantity"] is None for row in rows),
-        int(bool(rows) and all(all(row[key] is not None for key in internal) for row in rows)),
-        int(bool(rows) and all(all(row[key] is not None for key in external) for row in rows)),
+        len(reports),
+        sum(report.completed_quantity for report in reports if report.completed_quantity is not None),
+        sum(report.completed_quantity is None for report in reports),
+        internal_complete,
+        external_complete,
         int(bool(ends)),
         min(starts) if starts else None,
         max(ends) if ends else None,

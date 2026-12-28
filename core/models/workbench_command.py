@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 if TYPE_CHECKING:
     from typing_extensions import TypeGuard
@@ -51,16 +51,11 @@ def validate_request_key(value: object) -> str:
     return value
 
 
-#: 普通数据库命令仅有的两种结果状态：写入了（committed）或没有改动（unchanged）；回执读回时据此校验存储的结果。
-COMMAND_OUTCOME_RESULTS = ("committed", "unchanged")
-
-
 @dataclass(frozen=True)
 class WorkbenchCommandOutcome:
     result: str
     data: Any
     warnings: List[Dict[str, Any]] = field(default_factory=list)
-    after_receipt: Optional[Callable[[str, str], None]] = field(default=None, repr=False, compare=False)
 
     def payload(self) -> Dict[str, Any]:
         return {"result": self.result, "data": self.data, "warnings": self.warnings}

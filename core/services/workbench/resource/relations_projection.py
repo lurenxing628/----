@@ -34,7 +34,6 @@ def _base_entity(kind, row):
         "status": status,
         "fields": {"remark": row["remark"]},
         "issues": [],
-        "write_context": None,
     }
     if kind == "machine":
         entity["fields"]["category"] = row["category"]

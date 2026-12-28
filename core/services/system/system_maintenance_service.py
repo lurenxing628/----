@@ -15,7 +15,6 @@ from core.services.system.maintenance.cleanup_task import (
     reraise_if_sqlite_lock,
     run_auto_backup_cleanup,
     run_auto_log_cleanup,
-    run_auto_receipt_cleanup,
 )
 from core.services.system.maintenance.telemetry import (
     classify_maintenance_result,
@@ -46,7 +45,6 @@ class _MaintenancePlan:
     backup_cleanup_blocked_by_last_backup: bool
     due_log_cleanup_cfg: Optional[AutoLogCleanupConfig]
     log_cleanup_cfg_error: Optional[str]
-    receipt_cleanup_due: bool
 
     @property
     def backup_cleanup_runnable(self) -> bool:
@@ -68,7 +66,7 @@ class SystemMaintenanceService:
 
     约束：
     - 不另启维护线程，复用宿主已有的运行线程（运行线程持有单调时钟节流）
-    - 受配置控制的排他维护项在排他维护窗内重读配置与作业状态后执行；无开关的命令回执清理在排他窗外以单事务执行
+    - 受配置控制的排他维护项在排他维护窗内重读配置与作业状态后执行
     """
 
     # 运行线程的单调时钟节流间隔：避免静态资源/频繁刷新导致重复检查
@@ -78,15 +76,10 @@ class SystemMaintenanceService:
     MAX_BACKUP_DELETE_PER_RUN = 200
     MAX_LOG_DELETE_PER_RUN = 2000
     MIN_KEEP_LOGS = 50  # 至少保留最近 N 条日志，避免过度清理
-    RECEIPT_CLEANUP_INTERVAL_MINUTES = 60
-    RECEIPT_KEEP_DAYS = 7
-    MIN_KEEP_RECEIPTS = 5000
-    MAX_RECEIPT_DELETE_PER_RUN = 1000
 
     JOB_AUTO_BACKUP = "auto_backup"
     JOB_AUTO_BACKUP_CLEANUP = "auto_backup_cleanup"
     JOB_AUTO_LOG_CLEANUP = "auto_log_cleanup"
-    JOB_AUTO_RECEIPT_CLEANUP = "auto_receipt_cleanup"
 
     @classmethod
     def run_if_due(
@@ -121,19 +114,6 @@ class SystemMaintenanceService:
             cls._log_config_errors(plan, logger)
             if plan.backup_cfg_error is not None and plan.backup_cleanup_cfg is not None:
                 cls._log_backup_cleanup_paused(logger)
-
-        if plan.receipt_cleanup_due:
-            run_auto_receipt_cleanup(
-                conn,
-                job_repo=job_repo,
-                now=plan.now,
-                keep_days=cls.RECEIPT_KEEP_DAYS,
-                min_keep_receipts=cls.MIN_KEEP_RECEIPTS,
-                max_receipt_delete_per_run=cls.MAX_RECEIPT_DELETE_PER_RUN,
-                job_key=cls.JOB_AUTO_RECEIPT_CLEANUP,
-                logger=logger,
-                op_logger=op_logger,
-            )
 
     @classmethod
     def _plan(
@@ -180,9 +160,6 @@ class SystemMaintenanceService:
             and cls._is_due(job_states.get(cls.JOB_AUTO_LOG_CLEANUP), now, active_log_cleanup_cfg.interval_minutes)
             else None
         )
-        receipt_cleanup_due = cls._is_due(
-            job_states.get(cls.JOB_AUTO_RECEIPT_CLEANUP), now, cls.RECEIPT_CLEANUP_INTERVAL_MINUTES
-        )
         return _MaintenancePlan(
             now=now,
             backup_cfg_error=backup_cfg_error,
@@ -193,7 +170,6 @@ class SystemMaintenanceService:
             backup_cleanup_blocked_by_last_backup=backup_cleanup_blocked_by_last_backup,
             due_log_cleanup_cfg=due_log_cleanup_cfg,
             log_cleanup_cfg_error=log_cleanup_cfg_error,
-            receipt_cleanup_due=receipt_cleanup_due,
         )
 
     @classmethod

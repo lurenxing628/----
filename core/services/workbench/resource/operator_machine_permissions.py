@@ -1,36 +1,30 @@
-"""人员详情的可操作设备：矩阵候选读取，以及整份清单的预检与原子替换。"""
+"""人员详情的可操作设备：矩阵候选读取，以及单步稀疏变动对的原子保存。"""
 
 from core.errors import ValidationError
 from core.models.enums import SKILL_LEVEL_VALUES, YESNO_VALUES
 from core.models.resource_capabilities import authorization_applies, machine_type_index
-from core.models.workbench_action_values import AtomicActionPreview
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_resource_action import resource_refs
 from core.models.workbench_resource_query import ResourcePageRequest
+from core.models.workbench_resource_status import public_resource_status
 from core.services.personnel.operator_machine_changes import LINK_FIELDS, prepare_operator_machine_changes
 from core.services.personnel.operator_machine_service import OperatorMachineService
 from core.services.personnel.operator_qualification import OperatorQualificationService
+from core.shared.key_sets import keys_conform
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
 
 from .queries import WorkbenchResourceQueryService
 
 OPERATION = "operator.machine_permissions"
+_STALE_MESSAGE = "人员、设备或授权已变化，还没有保存。请刷新页面后重新核对。"
 
 
-def permission_row(number, related, diff):
-    """授权预检的一行。``related`` 是对面那一端的关联资料（人员侧是设备，设备侧是人员），
-    结果、修改前后和改动明细都取共同差异 ``diff``。"""
-    return {
-        "row": number,
-        "entity_ref": related["identity"]["ref"],
-        "business_code": related["identity"]["entity_key"],
-        "label": related["record"]["name"],
-        "result": diff.result,
-        "before": diff.before,
-        "after": diff.after,
-        "changes": diff.changes,
-        "errors": [],
-    }
+def admit_link_state(value, field):
+    if type(value) is not dict or set(value) != set(LINK_FIELDS):
+        raise ValidationError("授权属性需包含技能等级和主操标记。", field=field)
+    if value["skill_level"] not in SKILL_LEVEL_VALUES or value["is_primary"] not in YESNO_VALUES:
+        raise ValidationError("请选择有效的技能等级和主操标记。", field=field)
+    return {"skill_level": value["skill_level"], "is_primary": value["is_primary"]}
 
 
 def operator_facts(tables, codes):
@@ -84,78 +78,109 @@ class WorkbenchOperatorMachinePermissions:
             ],
         }
 
-    def preview(self, operator_ref, permissions):
-        """Normalize in memory first, then capture the closure inside a read snapshot."""
-        requested = self._normalize(permissions)
-        with self.reader.read_snapshot(capture_fingerprint=False):
-            return self._prepare(operator_ref, requested)[0]
-
-    def _prepare(self, operator_ref, requested):
-        """人员是写入主体，所选设备只按永久编号捕获。已授权设备与新选设备是同一份关联资料（``related_fact``）：
-        前者已在人员写状态里，后者另记在 ``expected_new_machines``，两者都签进预检文档，确认时整份重算比对。
-        整份清单就是请求：列出的设备按所填属性保存，已授权却没列出的设备解除授权。"""
-        requested_by_ref = {row["machine_ref"]: row for row in requested}
-        preparation = self.reader.preparation(refs=[operator_ref], selected_refs=list(requested_by_ref))
-        identity = preparation.identity("operator", operator_ref)
-        code = identity.entity_key
-        before = preparation.state("operator", code)
-        machines = {item["identity"]["ref"]: item for item in before["authorized_machines"]}
-        new_machines = {
-            ref: preparation.facts.raw_related("machine", preparation.identity("machine", ref).entity_key)
-            for ref in sorted(requested_by_ref.keys() - machines.keys())
-        }
-        machines.update(new_machines)
-        refs = sorted(machines)
-        keys = {ref: (code, machines[ref]["identity"]["entity_key"]) for ref in refs}
-        changes = prepare_operator_machine_changes(
-            before["machine_authorizations"],
-            {
-                keys[ref]: {key: requested_by_ref[ref][key] for key in LINK_FIELDS} if ref in requested_by_ref else None
-                for ref in refs
-            },
-        )
-        rows = [permission_row(number, machines[ref], changes.diffs[keys[ref]]) for number, ref in enumerate(refs, 1)]
-        request = {
-            "operator_ref": operator_ref,
-            "machine_permissions": requested,
-            "expected_operator": before,
-            "expected_new_machines": new_machines,
-        }
-        return AtomicActionPreview.build(OPERATION, request, rows), changes, identity
-
     @staticmethod
-    def _normalize(permissions):
-        """表单只收存储代号；主操是每台设备各自的属性，一个人可以有多台主操设备。"""
-        if type(permissions) is not list:
-            raise ValidationError("可操作设备必须是完整的关联列表。", field="machine_permissions")
-        if any(
-            type(row) is not dict or set(row) != {"machine_ref", "skill_level", "is_primary"} for row in permissions
-        ):
-            raise ValidationError("每台设备需包含设备编号、技能等级和主操标记。", field="machine_permissions")
-        resource_refs([row["machine_ref"] for row in permissions], allow_empty=True)
-        if any(
-            row["skill_level"] not in SKILL_LEVEL_VALUES or row["is_primary"] not in YESNO_VALUES for row in permissions
-        ):
-            raise ValidationError("请选择有效的技能等级和主操标记。", field="machine_permissions")
-        return sorted(permissions, key=lambda row: row["machine_ref"])
+    def normalize_changes(changes):
+        if type(changes) is not list:
+            raise ValidationError("可操作设备变更必须是变动列表。", field="changes")
+        normalized = []
+        refs = []
+        for index, row in enumerate(changes):
+            path = f"changes.{index}"
+            if not keys_conform(row, ("machine_ref", "op", "before_state", "after_state")):
+                raise ValidationError("每条设备授权变更需包含设备编号、操作类型和变更前后状态。", field=path)
+            op = row["op"]
+            if op not in ("add", "update", "remove"):
+                raise ValidationError("不支持的授权变更操作。", field=path + ".op")
+            before_raw, after_raw = row["before_state"], row["after_state"]
+            if op == "add":
+                if before_raw is not None:
+                    raise ValidationError("新增授权的变更前状态必须为空。", field=path + ".before_state")
+                before_state = None
+                after_state = admit_link_state(after_raw, path + ".after_state")
+            elif op == "update":
+                before_state = admit_link_state(before_raw, path + ".before_state")
+                after_state = admit_link_state(after_raw, path + ".after_state")
+            else:
+                before_state = admit_link_state(before_raw, path + ".before_state")
+                if after_raw is not None:
+                    raise ValidationError("解除授权的变更后状态必须为空。", field=path + ".after_state")
+                after_state = None
+            refs.append(row["machine_ref"])
+            normalized.append(
+                {
+                    "machine_ref": row["machine_ref"],
+                    "op": op,
+                    "before_state": before_state,
+                    "after_state": after_state,
+                }
+            )
+        resource_refs(refs, allow_empty=True)
+        return sorted(normalized, key=lambda item: item["machine_ref"])
 
-    def confirm(self, preview):
+    def apply_changes(self, operator_ref, changes):
+        """在写锁内逐对核验 ``before_state``；仅 ``add`` / ``update`` 核人员在岗、设备启用与技能资格，``remove`` 跳过。"""
         if not self.conn.in_transaction:
             raise RuntimeError("设备授权保存必须由工作台命令事务负责。")
-        request = preview.as_dict()["request"]
+        target_refs = [item["machine_ref"] for item in changes]
         try:
-            current, changes, identity = self._prepare(request["operator_ref"], request["machine_permissions"])
+            preparation = self.reader.preparation(refs=[operator_ref], selected_refs=target_refs)
+            identity = preparation.identity("operator", operator_ref)
+            machine_identities = {ref: preparation.identity("machine", ref) for ref in target_refs}
         except WorkbenchCommandRejected as exc:
-            raise WorkbenchCommandRejected("stale_write", "人员、设备或关联已变化，请重新预检。") from exc
-        rows = preview.check_current(current)["rows"]
-        self.domain.apply_changes(changes)
-        count = sum(row["result"] != "unchanged" for row in rows)
+            raise WorkbenchCommandRejected("stale_write", _STALE_MESSAGE) from exc
+        code = identity.entity_key
+        before = preparation.state("operator", code)
+        current_by_machine = {
+            row["machine_id"]: {key: row[key] for key in LINK_FIELDS} for row in before["machine_authorizations"]
+        }
+        need_qualification = any(item["op"] in ("add", "update") for item in changes)
+        qualification = None
+        machine_types = {}
+        machine_rows = {}
+        if need_qualification:
+            op_status = public_resource_status("operator", before["record"]["status"], before.get("profile"))
+            if op_status != "active":
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict", "人员当前不在岗或已停用，不能新增或调整设备授权。"
+                )
+            tables = preparation.facts.repo
+            qualification = operator_facts(tables, [code])[1][code]
+            checked_codes = sorted(
+                {machine_identities[item["machine_ref"]].entity_key for item in changes if item["op"] != "remove"}
+            )
+            raw_machines = tables.raw_rows("machine", checked_codes)
+            machine_rows = {row["machine_id"]: row for row in raw_machines}
+            machine_types = machine_type_index(
+                raw_machines, tables.relation_rows("machine_capabilities", (("machine_id", checked_codes),))
+            )
+
+        requested = {}
+        for item in changes:
+            machine_code = machine_identities[item["machine_ref"]].entity_key
+            if current_by_machine.get(machine_code) != item["before_state"]:
+                raise WorkbenchCommandRejected("stale_write", _STALE_MESSAGE)
+            if item["op"] in ("add", "update"):
+                machine = machine_rows[machine_code]
+                if machine["status"] != "active":
+                    raise WorkbenchCommandRejected(
+                        "constraint_conflict", f"设备“{machine['name']}”当前未启用，不能新增或调整授权。"
+                    )
+                if not authorization_applies(qualification, machine_types[machine_code]):
+                    raise WorkbenchCommandRejected(
+                        "constraint_conflict", f"该人员不具备设备“{machine['name']}”所需工种资格，不能新增或调整授权。"
+                    )
+            requested[(code, machine_code)] = item["after_state"]
+
+        planned = prepare_operator_machine_changes(before["machine_authorizations"], requested)
+        self.domain.apply_changes(planned)
+        changed_count = sum(diff.result != "unchanged" for diff in planned.diffs.values())
+        final_count = len(current_by_machine) + len(planned.added) - len(planned.removed)
         return WorkbenchCommandOutcome(
-            "committed" if count else "unchanged",
+            "committed" if changed_count else "unchanged",
             {
                 "entity_ref": identity.ref,
-                "business_code": identity.entity_key,
-                "permission_count": len(request["machine_permissions"]),
-                "changed_count": count,
+                "business_code": code,
+                "permission_count": final_count,
+                "changed_count": changed_count,
             },
         )

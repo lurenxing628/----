@@ -38,6 +38,8 @@ def template_status(facts, op_types):
     workflow = project_part_workflow(part)
     # 单模板快照只读零件的现用工序。
     rows = facts["PartOperations"]
+    if workflow["ready"] and rows:
+        return {**workflow, "operation_count": len(rows), "diagnostics": []}
     diagnostics = _source_diagnostics(facts, rows, op_types)
     if not rows:
         diagnostics.insert(0, issue("尚未录入有效工序，请先完善工艺路线。"))

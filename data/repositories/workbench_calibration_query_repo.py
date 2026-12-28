@@ -69,12 +69,11 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
         )
 
     def iter_candidate_instance_chunks(self, part_numbers, template_refs, *, chunk_size: int = 4000):
-        """Stream same-part candidate narrow rows with non-correlated effective pause lookup, no 20001 cap."""
-        # 没有模板就没有候选：下面的 lineage_ref IS NULL 分支本会放进同零件的未绑定实例。
+        """Stream linked candidate narrow rows with non-correlated effective pause lookup, no 20001 cap."""
         if not template_refs:
             return
         cur = self.execute(
-            """SELECT bo.piece_id, bo.source,
+            """SELECT bo.source,
                       b.part_no, b.quantity AS batch_quantity,
                       r.ref AS operation_ref,
                       lo.lineage_ref, lo.template_operation_ref, lo.template_revision,
@@ -94,14 +93,13 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
                           WHERE p.closed_kind IS NULL
                              OR p.closed_kind != 'cancelled'
                       )) AS has_effective_pause
-               FROM Batches b
-               CROSS JOIN BatchOperations bo ON bo.batch_id=b.batch_id
-               CROSS JOIN WorkbenchPlanSourceRefs r ON r.active=1
-                   AND r.source_key=CAST(bo.id AS TEXT)
-               LEFT JOIN WorkbenchTemplateLineageOrigins lo ON lo.operation_ref=r.ref
+               FROM WorkbenchTemplateLineageOrigins lo
+               INNER JOIN WorkbenchPlanSourceRefs r ON r.ref=lo.operation_ref AND r.active=1
+               INNER JOIN BatchOperations bo ON bo.id=CAST(r.source_key AS INTEGER)
+               INNER JOIN Batches b ON b.batch_id=bo.batch_id
                LEFT JOIN OperationExecutionStates oes ON oes.operation_ref=r.ref
                WHERE b.part_no IN (SELECT value FROM json_each(?))
-                 AND (lo.lineage_ref IS NULL OR lo.template_operation_ref IN (SELECT value FROM json_each(?)))""",
+                 AND lo.template_operation_ref IN (SELECT value FROM json_each(?))""",
             (json.dumps(part_numbers), json.dumps(template_refs)),
         )
         try:
@@ -114,7 +112,7 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
             cur.close()
 
     def iter_template_candidate_chunks(self, part_no, template_ref, *, order_by: str = "bo_id", chunk_size: int = 4000):
-        """Stream one template's linked and same-part unbound candidate narrow rows in deterministic order."""
+        """Stream one template's linked candidate narrow rows in deterministic order."""
         if order_by == "bo_id":
             order_sql = "ORDER BY bo.id"
         elif order_by == "ref":
@@ -122,7 +120,7 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
         else:
             raise ValueError("Unsupported candidate order: " + order_by)
         cur = self.execute(
-            """SELECT bo.piece_id, bo.source,
+            """SELECT bo.source,
                       b.part_no, b.quantity AS batch_quantity,
                       r.ref AS operation_ref,
                       lo.lineage_ref, lo.template_operation_ref, lo.template_revision,
@@ -142,13 +140,12 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
                           WHERE p.closed_kind IS NULL
                              OR p.closed_kind != 'cancelled'
                       )) AS has_effective_pause
-               FROM Batches b
-               CROSS JOIN BatchOperations bo ON bo.batch_id=b.batch_id
-               CROSS JOIN WorkbenchPlanSourceRefs r ON r.active=1
-                   AND r.source_key=CAST(bo.id AS TEXT)
-               LEFT JOIN WorkbenchTemplateLineageOrigins lo ON lo.operation_ref=r.ref
+               FROM WorkbenchTemplateLineageOrigins lo
+               INNER JOIN WorkbenchPlanSourceRefs r ON r.ref=lo.operation_ref AND r.active=1
+               INNER JOIN BatchOperations bo ON bo.id=CAST(r.source_key AS INTEGER)
+               INNER JOIN Batches b ON b.batch_id=bo.batch_id
                LEFT JOIN OperationExecutionStates oes ON oes.operation_ref=r.ref
-               WHERE b.part_no=? AND (lo.template_operation_ref=? OR lo.lineage_ref IS NULL)
+               WHERE b.part_no=? AND lo.template_operation_ref=?
                """
             + order_sql,
             (part_no, template_ref),
@@ -163,7 +160,7 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
             cur.close()
 
     def template_candidate_rows_by_refs(self, part_no, template_ref, operation_refs):
-        """Point lookup of full candidate rows for a bounded subset of refs belonging to template_ref or unbound."""
+        """Point lookup of full candidate rows for a bounded subset of refs linked to template_ref."""
         if not operation_refs:
             return []
         return self.fetchall(
@@ -172,13 +169,13 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
                       lo.lineage_ref, lo.template_operation_ref, lo.template_revision,
                       lo.source_eligible, lo.instance_modified
                FROM WorkbenchPlanSourceRefs r
-               CROSS JOIN BatchOperations bo ON bo.id=CAST(r.source_key AS INTEGER)
-               CROSS JOIN Batches b ON b.batch_id=bo.batch_id
-               LEFT JOIN WorkbenchTemplateLineageOrigins lo ON lo.operation_ref=r.ref
+               INNER JOIN WorkbenchTemplateLineageOrigins lo ON lo.operation_ref=r.ref
+               INNER JOIN BatchOperations bo ON bo.id=CAST(r.source_key AS INTEGER)
+               INNER JOIN Batches b ON b.batch_id=bo.batch_id
                WHERE r.active=1
                  AND r.ref IN (SELECT value FROM json_each(?))
                  AND b.part_no=?
-                 AND (lo.template_operation_ref=? OR lo.lineage_ref IS NULL)
+                 AND lo.template_operation_ref=?
                ORDER BY bo.id""",
             (json.dumps(list(operation_refs)), part_no, template_ref),
         )

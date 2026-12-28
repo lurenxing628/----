@@ -3,8 +3,9 @@
 A history read takes out every source its projection reads in its read step (``history.queries``), then seals the
 reader: the projection runs after the snapshot closes and any further query raises."""
 
+import json
 from datetime import datetime
-from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Hashable, List, Mapping, NamedTuple, Optional, Protocol, Sequence, Tuple, Union
 
 from core.models.workbench_changeover import ChangeoverPhysicalKey
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -40,11 +41,19 @@ from core.services.workbench.trial.impacts import load_trial_impacts
 from core.services.workbench.trial.occupancy import admission_actuals
 from core.services.workbench.trial.preparation import current_changeover_input, saved_scenario_execution
 from core.shared.local_datetime import LocalWindow
+from core.shared.strict_json import canonical_json
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 _SEALED_MESSAGE = (
     "历史读快照已关闭，投影阶段不能再查数据库。请在历史读取步骤（读快照内，HistoryReader.seal 之前）先取出这项来源。"
 )
+
+
+class TrialHistoryEntryCache(Protocol):
+    """Byte-pool cache for immutable trial-history metric projections (0 snapshot slots, zero core->web import)."""
+
+    def get_trial_entry(self, key: Hashable) -> Optional[bytes]: ...
+    def put_trial_entry(self, key: Hashable, data: bytes) -> None: ...
 
 
 def _condition_key(packet):
@@ -94,11 +103,18 @@ class HistoryReader:
     batch: the projection's first scan sends them all to the kernel in one frame. Every resource index the request
     measures (each run window's decision source, each trial's metrics) keeps its cells in one ``occupancy_budget``."""
 
-    def __init__(self, conn, *, common_window: Optional[LocalWindow]):
+    def __init__(
+        self,
+        conn,
+        *,
+        common_window: Optional[LocalWindow],
+        entry_cache: Optional[TrialHistoryEntryCache] = None,
+    ):
         if not conn.in_transaction:
             raise RuntimeError("History sources require the caller's read transaction")
         self._conn, self._sealed = conn, False
         self.common_window = common_window
+        self.entry_cache = entry_cache
         self._store = CandidateStore(conn)
         self._run_repo = WorkbenchRunRepository(conn)
         self._runs = {}
@@ -119,6 +135,83 @@ class HistoryReader:
         self.occupancy_budget = OccupancyBudget()
         self._window_bounds: Dict[Tuple[datetime, int], LocalWindow] = {}
         self.history_metrics_cache = {}
+        self.cached_trial_metrics: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}
+
+    def trial_cache_key(
+        self, scenario_ref: str, resource_window_days: int, metric_keys: Tuple[str, ...]
+    ) -> Tuple[Any, ...]:
+        common_key = (
+            None
+            if self.common_window is None
+            else (self.common_window.start.isoformat(), self.common_window.end.isoformat())
+        )
+        return ("trial_history_entry", scenario_ref, common_key, resource_window_days, metric_keys)
+
+    def lookup_cached_trial_metrics(
+        self,
+        scenario_ref: str,
+        resource_window_days: int,
+        metric_keys: Sequence[str],
+        *,
+        superset_keys: Optional[Sequence[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Look up cached trial metrics in request memory or the shared byte pool; slice superset cache when present."""
+        req_tuple = tuple(metric_keys)
+        mem = self.cached_trial_metrics.get((scenario_ref, req_tuple))
+        if mem is not None:
+            return mem
+        candidates = [req_tuple]
+        if superset_keys is not None:
+            sup_tuple = tuple(superset_keys)
+            if sup_tuple != req_tuple:
+                sup_mem = self.cached_trial_metrics.get((scenario_ref, sup_tuple))
+                if sup_mem is not None:
+                    sliced = {**sup_mem, "metrics": {key: sup_mem["metrics"][key] for key in req_tuple}}
+                    self.cached_trial_metrics[(scenario_ref, req_tuple)] = sliced
+                    return sliced
+                candidates.append(sup_tuple)
+        if self.entry_cache is None:
+            return None
+        for keys_tuple in candidates:
+            raw = self.entry_cache.get_trial_entry(self.trial_cache_key(scenario_ref, resource_window_days, keys_tuple))
+            if raw is None:
+                continue
+            decoded = json.loads(raw)
+            self.cached_trial_metrics[(scenario_ref, keys_tuple)] = decoded
+            if keys_tuple == req_tuple:
+                return decoded
+            sliced = {**decoded, "metrics": {key: decoded["metrics"][key] for key in req_tuple}}
+            self.cached_trial_metrics[(scenario_ref, req_tuple)] = sliced
+            return sliced
+        return None
+
+    def store_cached_trial_metrics(
+        self,
+        scenario_ref: str,
+        resource_window_days: int,
+        metric_keys: Sequence[str],
+        projected: Dict[str, Any],
+    ) -> None:
+        keys_tuple = tuple(metric_keys)
+        self.cached_trial_metrics[(scenario_ref, keys_tuple)] = projected
+        if self.entry_cache is not None:
+            self.entry_cache.put_trial_entry(
+                self.trial_cache_key(scenario_ref, resource_window_days, keys_tuple),
+                canonical_json(projected).encode("utf-8"),
+            )
+
+    def cached_trial_window(self, scenario_ref: str) -> Optional[LocalWindow]:
+        """Recover the resource window bounds from an already-hit trial cache entry without deserializing admission JSON."""
+        for (ref, _keys), projected in self.cached_trial_metrics.items():
+            if ref == scenario_ref:
+                rw = projected["reading_context"]["resource_window"]
+                if rw["start"] is not None and rw["end"] is not None:
+                    return LocalWindow(
+                        datetime.fromisoformat(rw["start"]),
+                        datetime.fromisoformat(rw["end"]),
+                        end_inclusive=False,
+                    )
+        return None
 
     def _unsealed(self, value):
         if self._sealed:
@@ -354,17 +447,6 @@ class HistoryReader:
             lambda: load_verified_scenario_for_store(self.store, ref),
         )
         return TrialPacket(ref, source.saved, source.head, source.rows, source.origin)
-
-    def source_state(self, descriptor):
-        refs, kind, ref = self._descriptor_identity(descriptor)
-        return {
-            "kind": kind,
-            "ref": ref,
-            "entry_ref": descriptor["entry_ref"],
-            "source": refs,
-            "state": descriptor["state"],
-            "source_issue": None,
-        }
 
     def run_source(self, run_ref, candidate_ref, *, window: Optional[LocalWindow]):
         """``candidate_ref``'s decision source over ``window``; every window of one run shares the run's

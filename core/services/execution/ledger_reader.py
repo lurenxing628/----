@@ -63,12 +63,21 @@ def _project_loaded(facts, ref, work):
     else:
         histories = facts["reports"].get(ref, {})
         voids = facts["voids"]
+        validated_chains = facts["validated_chains"]
+        validated_void_chains = facts["validated_void_chains"]
         reports = []
         for report_ref, rows in histories.items():
+            cache_key = (report_ref, rows[-1]["revision_ref"])
             if report_ref in voids:
-                validate_history_chain(rows)
+                if cache_key not in validated_void_chains and cache_key not in validated_chains:
+                    validate_history_chain(rows)
+                    validated_void_chains.add(cache_key)
+            elif cache_key in validated_chains:
+                reports.append(validated_chains[cache_key])
             else:
-                reports.append(report_dto(rows))
+                dto = report_dto(rows)
+                validated_chains[cache_key] = dto
+                reports.append(dto)
         reports.sort(key=lambda row: (row.recorded_at, row.report_no))
     current = facts["current_tasks"].get(ref)
     latest_pause = facts["latest_pauses"].get(ref)
@@ -95,18 +104,17 @@ def _project_loaded(facts, ref, work):
 
 
 def project_loaded_operation(facts, ref):
-    """``ref``'s projection measured against its live operation: the source, piece and batch quantity the
+    """``ref``'s projection measured against its live operation: the source and batch quantity the
     operation and its batch hold now (``_project_loaded``)."""
     return _project_loaded(facts, ref, facts["operations"][ref])
 
 
 def project_archived_operation(facts, ref, task):
     """``ref``'s projection measured against the work its task row ``task`` froze in the comparison plan, the
-    version being viewed (``_project_loaded``): the row's ``source``, ``piece_id`` and ``batch_quantity`` give the
-    target quantity and its basis (``target_quantity``, the rule that wrote the row's ``quantity``) and the report
-    fields required, so deleting or changing the batch or operation later leaves a review of that version as it was
-    published. Whether the operation identity is still valid stays the live fact, so a deleted operation keeps its
-    ``operation_retired`` gap.
+    version being viewed (``_project_loaded``): the row's ``source`` and ``batch_quantity`` give the target quantity
+    and its basis (batch quantity) and the report fields required, so deleting or changing the batch or operation
+    later leaves a review of that version as it was published. Whether the operation identity is still valid stays the
+    live fact, so a deleted operation keeps its ``operation_retired`` gap.
 
     The work is a mapping of its own: the snapshot's shared operation rows, which write contexts check against,
     stay the live ones."""
@@ -114,7 +122,6 @@ def project_archived_operation(facts, ref, task):
         "operation_ref": ref,
         "identity_active": facts["operations"][ref]["identity_active"],
         "source": task["source"],
-        "piece_id": task["piece_id"],
         "batch_quantity": task["batch_quantity"],
     }
     return _project_loaded(facts, ref, work)
@@ -224,6 +231,8 @@ class ExecutionLedgerReadScope:
             "progress_loaded": set(),
             "latest_pauses": {},
             "finish_estimates": {},
+            "validated_chains": {},
+            "validated_void_chains": set(),
         }
     )
 
@@ -484,6 +493,8 @@ class ExecutionLedgerReader:
                 "latest_pauses": latest_pauses,
                 "finish_estimates": finish_estimates,
                 "plan": plan,
+                "validated_chains": stored["validated_chains"],
+                "validated_void_chains": stored["validated_void_chains"],
             }
         missing = {ref: row for ref, row in operations.items() if ref not in stored["loaded"]}
         if missing:
@@ -516,4 +527,6 @@ class ExecutionLedgerReader:
             "latest_pauses": latest_pauses,
             "finish_estimates": finish_estimates,
             "plan": plan,
+            "validated_chains": stored["validated_chains"],
+            "validated_void_chains": stored["validated_void_chains"],
         }

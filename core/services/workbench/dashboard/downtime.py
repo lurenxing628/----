@@ -54,7 +54,7 @@ def is_downtime_assessed(raw_task, exited) -> bool:
 def _scan(facts, raw_tasks) -> ProjectResponse:
     """一次内核任务相交扫描；没有要评估的任务或没有有效停机时不组帧，结果即全零。累计相交对数超过上限即拒绝。"""
     if not raw_tasks or not facts.raw["MachineDowntimes"]:
-        empty = ProjectResponse._make([False, 0] + [[] for _field in ProjectResponse._fields[2:]])
+        empty = ProjectResponse._make([False] + [[] for _field in ProjectResponse._fields[1:]])
         return empty._replace(task_overlaps=[_NO_OVERLAP] * len(raw_tasks))
     downtimes = facts.raw["MachineDowntimes"]
     machine_index: Dict[str, int] = {}
@@ -67,7 +67,6 @@ def _scan(facts, raw_tasks) -> ProjectResponse:
         ProjectRequest(
             output_mask=BIT_DOWNTIME_OVERLAP,
             mode=PROJECT_MODE_TASK_INTERSECTION_SCAN,
-            need_hit_details=True,
             max_intersections=MAX_FACT_ROWS,
             machine_count=len(machine_index),
             operator_count=0,

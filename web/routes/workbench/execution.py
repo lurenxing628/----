@@ -8,26 +8,32 @@ from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.services.workbench.execution.field_workspace import FieldWorkspaceService
 from core.services.workbench.execution.field_workspace_scope import normalize_scope, page_input
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+from core.services.workbench.facts.source_revisions import (
+    ARCHIVED_FIELD_SOURCE_KEYS,
+    EXECUTION_SOURCE_KEYS,
+    read_source_revisions,
+)
 from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
 from web.routes.workbench.api_responses import api_endpoint
 from web.routes.workbench.read_budget import FIELD_READ_SLOTS
-from web.routes.workbench.read_context import (
-    bind_read_snapshot,
-    current_snapshot_time,
-    read_snapshot_time,
-    unbound_snapshot,
-)
-from web.routes.workbench.write_context import admit_write_context, issue_write_context
+from web.routes.workbench.request_params import current_snapshot_time, format_source_stamp
+from web.routes.workbench.write_context import admit_preview, retain_preview
 from web.runtime_host import wall_clock
 
 from .execution_files import register_execution_file_routes
 from .execution_request import field_command, field_read
-from .request_json import BodyTexts, read_json_body, rejecter
+from .request_json import BodyTexts, preview_confirm_body, read_json_body, rejecter
 
 _VOID_PREVIEW_REJECTED = "请填写撤销原因后重新查看影响。"
 _VOID_PREVIEW = BodyTexts(
     transport=_VOID_PREVIEW_REJECTED, malformed=_VOID_PREVIEW_REJECTED, incomplete=_VOID_PREVIEW_REJECTED
+)
+_VOID_CONFIRM_UNREADABLE = "提交的内容格式不正确，请刷新页面后重新填写。"
+_VOID_CONFIRM = BodyTexts(
+    transport=_VOID_CONFIRM_UNREADABLE,
+    malformed=_VOID_CONFIRM_UNREADABLE,
+    incomplete="提交的内容不完整或有多余项，请刷新页面后重新填写。",
 )
 
 
@@ -38,24 +44,18 @@ def field_query(task_ref=None):
     locate_task_ref = args.get("task_ref")
     locate_operation_ref = args.get("operation_ref")
     check_task_ref = args.get("check_task_ref")
-    token = args.get("snapshot_ref")
-    as_of, binding = read_snapshot_time(token)
+    as_of = current_snapshot_time()
     reader = FieldWorkspaceService(g.db)
     # 单条任务详情按 task_ref 唯一索引点查，脱槽直读；列表/搜索走独立有界池 FIELD_READ_SLOTS，响应 JSON 在槽外编码。
     slot_cm = nullcontext() if task_ref else FIELD_READ_SLOTS.slot()
     with slot_cm:
         with reader.read_snapshot() as ws_scope:
             read_state = reader.prepare_read(ws_scope, scope)
-            snapshot = bind_read_snapshot(
-                {"kind": "field", **read_state.scope.filters}, read_state.state, token, as_of=as_of, binding=binding
-            )
-            # Only a task's detail issues write contexts; the list carries none.
             data = (
                 reader.detail(
                     ws_scope,
                     read_state,
                     task_ref,
-                    context_factory=issue_write_context,
                     locate_task_ref=locate_task_ref,
                     locate_operation_ref=locate_operation_ref,
                 )
@@ -68,10 +68,16 @@ def field_query(task_ref=None):
                     locate_task_ref=locate_task_ref,
                     locate_operation_ref=locate_operation_ref,
                     check_task_ref=check_task_ref,
-                    clamp_page=token is None,
                 )
             )
-    return query_success(data, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES)
+            plan = data["plan"]
+            source_keys = (
+                ARCHIVED_FIELD_SOURCE_KEYS
+                if plan is not None and not plan["is_current_official"]
+                else EXECUTION_SOURCE_KEYS
+            )
+            source_stamp = format_source_stamp(read_source_revisions(g.db, source_keys), source_keys)
+    return query_success(data, as_of, source_stamp=source_stamp, byte_limit=MAX_WINDOW_RESPONSE_BYTES)
 
 
 @api_endpoint
@@ -85,15 +91,23 @@ def field_task(task_ref):
 
 
 def save_report(action, ref):
-    body = field_command()
     service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app))
-    result = service.execute(
-        action,
-        ref,
-        body["input"],
-        request_key=body["request_key"],
-        admit_context=lambda subject, operation: admit_write_context(body["write_token"], subject, operation),
-    )
+    if action == "report_void":
+        body = preview_confirm_body(
+            _VOID_CONFIRM,
+            stale_ref="撤销影响预检已过期，请重新查看撤销影响。",
+            mismatch="只能确认刚才查看过影响的那次撤销，请重新查看撤销影响。",
+        )
+        result = service.execute(
+            action,
+            ref,
+            body["input"],
+            request_key=body["request_key"],
+            preview_admitter=admit_preview,
+        )
+    else:
+        body = field_command()
+        result = service.execute(action, ref, body["input"], request_key=body["request_key"])
     return json_response(result)
 
 
@@ -124,9 +138,9 @@ def field_report_void_preview(report_ref):
         rejecter(_VOID_PREVIEW_REJECTED)()
     now = current_snapshot_time()
     service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app))
-    preview = service.preview_void(report_ref, body["input"], now=now, context_factory=issue_write_context)
-    # 撤销预检是一次性结果，不绑数据版本；确认时由写令牌核对预检时的报工事实。
-    return query_success(preview, unbound_snapshot(now), byte_limit=MAX_WINDOW_RESPONSE_BYTES)
+    preview = service.preview_void(report_ref, body["input"], now=now, preview_retainer=retain_preview)
+    # 撤销预检是一次性结果，不绑数据版本；确认时由进程内存预检句柄与确定性摘要核对报工事实。
+    return query_success(preview, now, byte_limit=MAX_WINDOW_RESPONSE_BYTES)
 
 
 def register_execution_routes(bp):

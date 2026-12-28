@@ -6,7 +6,6 @@ from typing import Dict, Iterable, Optional
 from core.models.duration import total_internal_demand_us
 from core.models.external_context import merged_supplier_problem
 from core.models.resource_capabilities import supports_source
-from core.models.target_quantity import target_quantity
 from core.models.workbench_batch import object_fields
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.personnel.operator_qualification import OperatorQualificationError
@@ -96,7 +95,7 @@ class WorkbenchBatchOperationService:
             raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
         return {"choices": choices, "materials": materials}
 
-    def _prepare_sync(self, facts, ref, batch, relations, payload):
+    def _prepare_sync(self, facts, ref, batch, relations, payload, *, collect_problems: bool = True):
         """从工艺更新工序的前提（结构门、零件工时章）与按这份选择算出的同步规划；预检与确认共用。"""
         require_structure_editable(relations)
         [part] = facts["Parts"]
@@ -105,7 +104,9 @@ class WorkbenchBatchOperationService:
         writer = TemplateLineageWriter(self.conn)
         groups = {row["group_id"]: row for row in facts["ExternalGroups"]}
         prepared = writer.prepare_templates(facts["PartOperations"], facts=facts, groups=groups)
-        return writer, plan_sync(facts, relations, ref, prepared, payload, quantity=batch["quantity"])
+        return writer, plan_sync(
+            facts, relations, ref, prepared, payload, quantity=batch["quantity"], collect_problems=collect_problems
+        )
 
     def sync_preview_normalized(self, scope: BatchFactScope, ref, payload):
         facts = scope.load()
@@ -132,7 +133,9 @@ class WorkbenchBatchOperationService:
         facts = scope.load()
         batch = scope.batch(ref)
         batch_id = batch["batch_id"]
-        writer, plan = self._prepare_sync(facts, ref, batch, index_relations(facts)[batch_id], payload)
+        writer, plan = self._prepare_sync(
+            facts, ref, batch, index_relations(facts)[batch_id], payload, collect_problems=False
+        )
         data = {
             "entity_ref": ref,
             "business_code": batch_id,
@@ -237,7 +240,7 @@ class WorkbenchBatchOperationService:
                 total_internal_demand_us(
                     row["setup_us"],
                     row["unit_us"],
-                    target_quantity(row["piece_id"], batch["quantity"])[1],
+                    batch["quantity"],
                     field="fields.unit_hours" if "unit_us" in changes else "fields.setup_hours",
                     subject="这道工序",
                 )
@@ -266,7 +269,7 @@ class WorkbenchBatchOperationService:
             problem = merged_supplier_problem(
                 context,
                 row["supplier_id"],
-                members.get((row["batch_id"], context["group_ref"], row["piece_id"])),
+                members.get((row["batch_id"], context["group_ref"])),
             )
             if problem is not None:
                 raise WorkbenchCommandRejected("constraint_conflict", problem)

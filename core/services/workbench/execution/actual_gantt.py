@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from fractions import Fraction
-from typing import Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from core.models.hours import exact_hours_text
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -36,14 +36,26 @@ from .ledger import ExecutionLedgerService, resource_collections
 MAX_ACTUAL_RESPONSE_BYTES = 256 * 1024 * 1024
 
 
-def _bind_deviations(data, clock_dt: datetime) -> List[int]:
+def _plan_end_us_by_ref(rows) -> Dict[str, int]:
+    return {row["task_ref"]: row["start_us"] if row["is_point_event"] else row["end_us"] for row in rows}
+
+
+def bind_item_deviations(
+    data,
+    as_of,
+    *,
+    plan_end_us_by_ref: Mapping[str, int],
+) -> List[int]:
+    """Derive each item's finish/unclosed deviation against the pinned snapshot clock in place."""
+    clock_dt = datetime.fromisoformat(as_of)
     as_of_us, as_of_iso = datetime_to_us(clock_dt), clock_dt.isoformat()
     finish_us_values: List[int] = []
     for item in data["items"]:
         execution = item["execution"]
         state = execution["execution_state"]
+        plan_end_us = plan_end_us_by_ref[item["task"]["task_ref"]]
         deviation, finish_us, _elapsed_us = execution_deviation_with_raw(
-            datetime_to_us(datetime.fromisoformat(item["task"]["end"])),
+            plan_end_us,
             datetime_to_us(datetime.fromisoformat(execution["confirmed_finish"])) if state == "complete" else None,
             state,
             as_of_us,
@@ -55,16 +67,10 @@ def _bind_deviations(data, clock_dt: datetime) -> List[int]:
     return finish_us_values
 
 
-def bind_item_deviations(data, as_of):
-    """Derive each item's finish/unclosed deviation against the pinned snapshot clock."""
-    _bind_deviations(data, datetime.fromisoformat(as_of))
-    return data
-
-
-def bind_axis_time(data, as_of):
+def bind_axis_time(data, as_of, *, plan_end_us_by_ref: Mapping[str, int]):
     """The visible clock is derived from the pinned as_of, not the browser clock."""
     clock_dt = datetime.fromisoformat(as_of)
-    finish_us_values = _bind_deviations(data, clock_dt)
+    finish_us_values = bind_item_deviations(data, as_of, plan_end_us_by_ref=plan_end_us_by_ref)
     clock = clock_dt.replace(minute=0, second=0, microsecond=0)
     start = clock.isoformat(timespec="seconds")
     end = (clock + timedelta(hours=1)).isoformat(timespec="seconds")
@@ -87,67 +93,6 @@ def _execution_summary(data, finish_us_values: List[int]):
         "known_finish_count": len(finish_us_values),
         "scope": "full_response_cohort",
     }
-
-
-def _merge_resources(
-    planned,
-    actual,
-    *,
-    version_labels_loader,
-    frozen_segment_labels_loader,
-    live_resources_loader,
-):
-    entries = {row["ref"]: row for row in planned}
-    actual_labels: Dict[str, str] = {}
-    machine_refs = [row["ref"] for row in planned if row["kind"] == "machine"]
-    operator_refs = [row["ref"] for row in planned if row["kind"] == "operator"]
-    for kind, key, target in (("machine", "machines", machine_refs), ("operator", "operators", operator_refs)):
-        for row in actual[key]:
-            ref = row["ref"]
-            actual_labels[ref] = row["label"]
-            if ref not in entries:
-                entries[ref] = {
-                    "kind": kind,
-                    "ref": ref,
-                    "business_code": row["business_code"],
-                    "label": row["label"],
-                }
-                target.append(ref)
-
-    frozen_labels: Dict[str, str] = {}
-    if machine_refs or operator_refs:
-        frozen_labels = version_labels_loader(machine_refs=machine_refs, operator_refs=operator_refs)
-        missing_machines = [ref for ref in machine_refs if ref not in frozen_labels]
-        missing_operators = [ref for ref in operator_refs if ref not in frozen_labels]
-        if missing_machines or missing_operators:
-            for ref, label in frozen_segment_labels_loader(missing_machines, missing_operators).items():
-                frozen_labels.setdefault(ref, label)
-            all_refs = (*machine_refs, *operator_refs)
-            missing_refs = [ref for ref in all_refs if ref not in frozen_labels and ref not in actual_labels]
-            if missing_refs:
-                for row in live_resources_loader(missing_refs):
-                    actual_labels[row["ref"]] = row["label"]
-
-    result = []
-    for ref in sorted(entries):
-        row = entries[ref]
-        if row["kind"] == "supplier":
-            result.append(row)
-            continue
-        label = frozen_labels.get(ref)
-        if label is None:
-            label = actual_labels.get(ref, row["label"])
-        result.append(
-            row
-            if label == row["label"]
-            else {
-                "kind": row["kind"],
-                "ref": ref,
-                "business_code": row["business_code"],
-                "label": label,
-            }
-        )
-    return result
 
 
 @contextmanager
@@ -211,10 +156,8 @@ def _span(plan_span, items):
     for item in items:
         # 执行种子任务画的是原计划条，可能早于这份计划的跨度。
         times.extend((item["task"]["start"], item["task"]["end"]))
-        e = item["execution"]
-        for report in e["reports"]:
+        for report in item["execution"]["reports"]:
             times.extend(value for value in (report["actual_start"], report["actual_end"]) if value is not None)
-        times.extend(value for value in (e["first_actual_start"], e["confirmed_finish"]) if value is not None)
     return {"start": min(times), "end": max(times)}
 
 
@@ -306,48 +249,57 @@ class ActualGanttService:
         self,
         gantt_scope: ActualGanttReadScope,
         version: int,
-        planned_resources,
+        planned_rows,
         actual_resources,
     ):
-        context = gantt_scope.plan_context
-        ledger_scope = gantt_scope.ledger_scope
-
-        def version_labels_loader(*, machine_refs, operator_refs):
-            return self.planned_basis.frozen_resource_labels(
+        entries = {row["ref"]: row for row in resource_directory(row_resource_entries(planned_rows))}
+        actual_machines = actual_resources["machines"]
+        actual_operators = actual_resources["operators"]
+        machine_refs = [row["ref"] for row in actual_machines]
+        operator_refs = [row["ref"] for row in actual_operators]
+        frozen_labels: Dict[str, str] = {}
+        if machine_refs or operator_refs:
+            frozen_labels = self.planned_basis.frozen_resource_labels(
                 version, machine_refs=machine_refs, operator_refs=operator_refs
             )
+            missing_machines = [ref for ref in machine_refs if ref not in frozen_labels]
+            missing_operators = [ref for ref in operator_refs if ref not in frozen_labels]
+            if missing_machines or missing_operators:
+                for ref, label in gantt_scope.plan_context.archive.frozen_segment_resource_labels(
+                    version, machine_refs=missing_machines, operator_refs=missing_operators
+                ).items():
+                    frozen_labels.setdefault(ref, label)
 
-        def frozen_segment_labels_loader(missing_machines, missing_operators):
-            return context.archive.frozen_segment_resource_labels(
-                version, machine_refs=missing_machines, operator_refs=missing_operators
-            )
+        for kind, rows in (("machine", actual_machines), ("operator", actual_operators)):
+            for row in rows:
+                ref = row["ref"]
+                entries[ref] = {
+                    "kind": kind,
+                    "ref": ref,
+                    "business_code": row["business_code"],
+                    "label": frozen_labels.get(ref, row["label"]),
+                }
+        return [entries[ref] for ref in sorted(entries)]
 
-        def live_resources_loader(refs):
-            return self.ledger.resources(ledger_scope, refs)
-
-        return _merge_resources(
-            planned_resources,
-            actual_resources,
-            version_labels_loader=version_labels_loader,
-            frozen_segment_labels_loader=frozen_segment_labels_loader,
-            live_resources_loader=live_resources_loader,
-        )
-
-    def export_workspace(self, gantt_scope: ActualGanttReadScope, scope):
+    def export_workspace(
+        self,
+        gantt_scope: ActualGanttReadScope,
+        scope,
+        *,
+        include_plan_ends: bool = False,
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, int]]]:
         """CSV 导出只读当前筛选范围的计划基准与执行投影，不加载甘特关系图。"""
         entry, _, _, selected, projection = self._load_scoped_projection(
             gantt_scope, scope, include_window_resources=False
         )
         tasks = project_tasks(scope.plan_ref, selected, None)
-        planned_resources = resource_directory(row_resource_entries(selected))
-        return {
+        data = {
             "plan": project_plan(entry, scope.plan_ref),
             "scope": scope.scope(),
             "items": _items(tasks, projection),
-            "resources": self._merge_version_resources(
-                gantt_scope, entry.version, planned_resources, projection["resources"]
-            ),
+            "resources": self._merge_version_resources(gantt_scope, entry.version, selected, projection["resources"]),
         }
+        return data, (_plan_end_us_by_ref(selected) if include_plan_ends else None)
 
     def workspace(
         self,
@@ -355,7 +307,7 @@ class ActualGanttService:
         scope,
         *,
         include_gantt_graph: bool = True,
-    ):
+    ) -> Tuple[Dict[str, Any], Dict[str, int]]:
         """现场实际甘特工作区：``include_gantt_graph=False`` 时由路由层拼接版本级静态图字节缓存，
         否则在同快照内按命中批次 ∪ 关键链窄读并投影 ``gantt_graph``。"""
         entry, span, rows, selected, projection = self._load_scoped_projection(
@@ -364,11 +316,8 @@ class ActualGanttService:
         # 报工上限已在台账装载时核过：之后才投影计划任务和工序图，超限拒绝时不白算。
         # 任务按计划基准行投影，不进读上下文按任务行缓存的计划任务；计划基准行按原计划安排，只占自己这一行（无实占段）。
         tasks = project_tasks(scope.plan_ref, selected, None)
-        planned_resources = resource_directory(row_resource_entries(rows))
         items = _items(tasks, projection)
-        resources_directory = self._merge_version_resources(
-            gantt_scope, entry.version, planned_resources, projection["resources"]
-        )
+        resources_directory = self._merge_version_resources(gantt_scope, entry.version, rows, projection["resources"])
         _add_exact_hours(items)
         data = {
             "plan": project_plan(entry, scope.plan_ref),
@@ -399,4 +348,4 @@ class ActualGanttService:
                 include_reservations=True,
             )
             data["gantt_graph"] = graph_inputs.project()
-        return data
+        return data, _plan_end_us_by_ref(selected)

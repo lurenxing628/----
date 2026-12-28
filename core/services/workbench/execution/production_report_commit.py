@@ -22,9 +22,9 @@ def commit_prepared_reports(
 
     The batch's machine authorizations go first: the batch found none of the pairs authorized in this same write
     transaction, so they have no current rows and each becomes a new ordinary, non-primary authorization. Then
-    the revisions are stamped with ``now``, new reports without a typed number get theirs (later revisions of the
-    same report in the batch share it), every revision is appended under ``request_key`` and the allocated numbers
-    are filled into the row results. A batch whose rows are all unchanged writes nothing.
+    the revisions are stamped with ``now``, new reports without a typed number get theirs, every revision is appended
+    under ``request_key`` and the allocated numbers are filled into the row results. A batch whose rows are all
+    unchanged writes nothing.
     """
     if prepared.machine_grants:
         OperatorMachineService(conn).apply_changes(
@@ -40,7 +40,12 @@ def commit_prepared_reports(
         for row in prepared.appended:
             if row["report_ref"] in allocated:
                 row["report_no"] = allocated[row["report_ref"]]
-        repo.append_many(prepared.appended, request_key=request_key, receipt_ref=receipt_ref)
+        repo.append_many(
+            prepared.appended,
+            operation_reports=prepared.operation_reports,
+            request_key=request_key,
+            receipt_ref=receipt_ref,
+        )
         apply_pause_settlement(conn, prepared.pause_settlement, now=now)
         for row in prepared.rows:
             if row["report_ref"] in allocated:

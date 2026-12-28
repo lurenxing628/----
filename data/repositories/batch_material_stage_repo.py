@@ -1,6 +1,9 @@
 """Persist explicit operation binding and dated quantities; no readiness ruling."""
 
+from __future__ import annotations
+
 import json
+from typing import Any, List, Mapping, Sequence, cast
 
 from .base_repo import BaseRepository
 
@@ -25,13 +28,62 @@ class BatchMaterialStageRepository(BaseRepository):
         if operation_id is not None:
             self.bind(requirement_id, operation_id)
 
-    def replace_arrivals(self, requirement_id, arrivals):
-        self.execute("DELETE FROM BatchMaterialArrivals WHERE requirement_id=?", (requirement_id,))
+    def insert_arrivals(self, requirement_id: int, arrivals: Sequence[Mapping[str, Any]]) -> List[int]:
+        created_ids: List[int] = []
         for row in arrivals:
-            self.execute(
-                "INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) VALUES(?,?,?)",
-                (requirement_id, row["arrival_date"], row["quantity"]),
+            qty = row["qty"]
+            cur = self.execute(
+                "INSERT INTO BatchMaterialArrivals("
+                "requirement_id,arrival_date,qty_micro,qty_rem,qty_den,origin_id"
+                ") VALUES(?,?,?,?,?,?)",
+                (requirement_id, row["arrival_date"], qty.micro, qty.rem, qty.den, row["origin_id"]),
             )
+            created_ids.append(cast(int, cur.lastrowid))
+        return created_ids
+
+    def set_arrival_origin(self, arrival_id: int, origin_id: int) -> None:
+        self.execute("UPDATE BatchMaterialArrivals SET origin_id=? WHERE id=?", (origin_id, arrival_id))
+
+    def sync_arrivals(
+        self,
+        requirement_id: int,
+        old_rows: Sequence[Mapping[str, Any]],
+        new_rows: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        old_by_id = {row["id"]: row for row in old_rows}
+        keep_ids = {row["id"] for row in new_rows if row["id"] is not None}
+        remove_ids = [rid for rid in old_by_id if rid not in keep_ids]
+        if remove_ids:
+            self.execute(
+                "DELETE FROM BatchMaterialArrivals WHERE requirement_id=? AND id IN (SELECT value FROM json_each(?))",
+                (requirement_id, json.dumps(remove_ids)),
+            )
+
+        updated = False
+        inserted_rows: List[Mapping[str, Any]] = []
+        for row in new_rows:
+            row_id = row["id"]
+            if row_id is None:
+                inserted_rows.append(row)
+                continue
+            prev = old_by_id[row_id]
+            if (row["arrival_date"], row["qty"], row["origin_id"]) != (
+                prev["arrival_date"],
+                prev["qty"],
+                prev["origin_id"],
+            ):
+                qty = row["qty"]
+                self.execute(
+                    "UPDATE BatchMaterialArrivals SET arrival_date=?, qty_micro=?, qty_rem=?, qty_den=?, origin_id=? "
+                    "WHERE id=? AND requirement_id=?",
+                    (row["arrival_date"], qty.micro, qty.rem, qty.den, row["origin_id"], row_id, requirement_id),
+                )
+                updated = True
+
+        if inserted_rows:
+            self.insert_arrivals(requirement_id, inserted_rows)
+
+        return bool(remove_ids or updated or inserted_rows)
 
     def record_split(self, source, child, original, quantity, day):
         self.execute(

@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_material_file import scope_request
 from core.services.workbench.messages import local_created_at
 from core.shared.key_sets import keys_conform
+from web.public_token_registry import preview_digest
 
 from .api_responses import worded_read_endpoint
-from .request_json import BodyTexts, opaque_ref, read_json_body, rejecter
-from .write_context import preview_write_context, retain_action_preview
+from .request_json import BodyTexts, read_json_body, rejecter
+from .write_context import admit_preview, retain_preview
 
 PREVIEW_SCOPE = "workbench-material-preview-v1"
-EXPORT_SCOPE = "workbench-material-export-v1"
-EXPIRED_MESSAGE = "预检结果已过期，请点「重新预检」。"
+EXPIRED_MESSAGE = "预检结果已失效，请点「重新预检」。"
 
 
 read_endpoint = worded_read_endpoint(
@@ -22,6 +23,7 @@ read_endpoint = worded_read_endpoint(
 
 STALE_REF_MESSAGE = "这次操作的编号已失效，物料没有改动。请关掉弹窗后重新打开。"
 CONFIRM_MISMATCH_MESSAGE = "只能确认刚才预检过的那一批，物料没有改动。请点「重新预检」。"
+ACTION_MISMATCH_MESSAGE = "预检结果不适用于这次操作，物料没有改动。请点「重新预检」。"
 # Duplicate keys share the syntax-error text rather than silently taking the last scope or ref.
 BODY = BodyTexts(
     transport="提交的内容格式不正确，物料没有改动。请刷新页面后重新填写。",
@@ -38,39 +40,71 @@ def json_body(required, optional=()):
 
 
 def scope_input(body):
-    """The viewed list's validated request, its read-binding scope and snapshot token."""
-    request = scope_request(body["scope"], size=body.get("page_size", 20))
-    return request, request.scope(), opaque_ref(body["snapshot_ref"], STALE_REF_MESSAGE)
+    """The viewed list's validated request."""
+    return scope_request(body["scope"])
+
+
+def _preview_target_identity(document):
+    action = document["operation"]
+    if action == "material.bulk_delete":
+        targets = []
+        for row in document["rows"]:
+            expected = row["expected"]
+            identity = expected["identity"] if expected else None
+            targets.append((row["entity_ref"], None if identity is None else identity["revision"]))
+        return ("material_bulk", tuple(sorted(targets)))
+    return ("material_import", document["request"]["actual_source_ref"])
 
 
 def issue_preview(preview):
-    """Retain the frozen preview itself; an import preview already carries its parsed source."""
-    ref, expires_at = retain_action_preview(PREVIEW_SCOPE, preview)
+    """Retain the frozen preview in the bounded PreviewRegistry; an import preview carries its parsed source."""
     document = preview.as_dict()
     action = document["operation"]
-    context = preview_write_context(ref, expires_at, [action])
+    ref = retain_preview(
+        PREVIEW_SCOPE,
+        target_identity=_preview_target_identity(document),
+        normalized_input=preview,
+        preview_output_digest=preview_digest(document),
+    )
     rejected = document["summary"]["rejected"] != 0
-    if rejected:
-        context["capabilities"][action] = False
-        context["blocked_reasons"] = [
+    capabilities = {action: not rejected}
+    blocked_reasons = (
+        [
             {
                 "action": action,
                 "code": "constraint_conflict",
                 "message": "这一批里有不能提交的行，物料没有改动。请修好标红的行后重新预检。",
             }
         ]
+        if rejected
+        else []
+    )
     result = {
         "preview_ref": ref,
-        "expires_at": expires_at,
         "operation": action,
         "summary": document["summary"],
         "rows": [public_row(row) for row in document["rows"]],
+        "notices": document["notices"],
         "can_confirm": not rejected,
-        "write_context": context,
+        "capabilities": capabilities,
+        "blocked_reasons": blocked_reasons,
     }
     if action == "material.import":
         result.update({key: document["request"][key] for key in ("actual_source_ref", "format", "mode")})
     return result
+
+
+def admit_material_preview(ref, action):
+    record = admit_preview(
+        PREVIEW_SCOPE,
+        ref,
+        stale_message=EXPIRED_MESSAGE,
+        mismatch_message=ACTION_MISMATCH_MESSAGE,
+    )
+    preview = record.normalized_input
+    if preview.as_dict()["operation"] != action:
+        raise WorkbenchCommandRejected("stale_write", ACTION_MISMATCH_MESSAGE)
+    return preview
 
 
 # Stored material column -> public field name shown in preview rows.
@@ -97,6 +131,9 @@ def _public_before(expected):
 
 def _public_after(row, before):
     if row["action"] != "delete" and row["input"] is not None:
+        if "after_values" in row:
+            raw = row["after_values"]
+            return {public: raw[key] for key, public in _PUBLIC_FIELD_NAMES.items() if key in raw}
         payload = row["input"]
         after = dict(before or {})
         after.update(payload["fields"])
@@ -111,6 +148,7 @@ def public_row(row):
     before = _public_before(expected)
     after = _public_after(row, before)
     identity = expected["identity"] if expected else None
+    material = expected["material"] if expected else None
     return {
         "row": row["row"],
         "business_code": row["business_code"],
@@ -124,5 +162,5 @@ def public_row(row):
         "notes": row["notes"],
         "requires_confirmation": row["requires_confirmation"],
         "reference_fields": row["reference_fields"],
-        "reference_count": len(expected["requirements"]) if expected else None,
+        "reference_count": None if expected is None else (0 if material is None else material["requirement_count"]),
     }

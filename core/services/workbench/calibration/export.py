@@ -14,7 +14,7 @@ from core.services.common.excel_templates import configure_export_sheet
 from core.services.report.exporters.xlsx import append_write_only_row, close_workbook
 from core.services.workbench.calibration.table import MISSING_LABELS, SOURCE_LABELS, filter_value_label
 from core.services.workbench.facts.bounded_export_stream import save_workbook_stream, spooled_csv_stream
-from core.services.workbench.facts.export_cells import csv_cell, detail_text, local_time_text, messages_text
+from core.services.workbench.facts.export_cells import csv_cell, detail_text, local_time_text
 from core.services.workbench.facts.export_names import export_stamp
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
@@ -139,10 +139,10 @@ def _xlsx_stream(row_iter, headers, metadata_rows):
         close_workbook(workbook, saved=saved)
 
 
-def export_calibration(query_scope, source_constraints, rows, snapshot, format_name):
+def export_calibration(query_scope, rows, as_of: str, format_name):
     """``rows`` are the non-empty filtered ``CalibrationSuggestion`` records admitted by ``export_suggestions``."""
     scope = scope_text(query_scope, rows)
-    as_of_text = local_time_text(snapshot["as_of"])
+    as_of_text = local_time_text(as_of)
     row_iter = (_row_values(row, as_of_text, scope) for row in rows)
     headers = list(HEADERS)
     if format_name == "csv":
@@ -159,10 +159,9 @@ def export_calibration(query_scope, source_constraints, rows, snapshot, format_n
             ("数据来源", "生产库"),
             ("数据截至", as_of_text),
             ("筛选范围", scope),
-            ("来源限制", messages_text([item["message"] for item in source_constraints])),
             ("采用与修改", "请在工时校准页面预检并采用；模板定额以后还可以修改，已有批次和历史计划保留原值。"),
         )
         output = _xlsx_stream(row_iter, headers, metadata_rows)
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    filename = "工时校准明细-" + export_stamp(snapshot["as_of"]) + "." + format_name
+    filename = "工时校准明细-" + export_stamp(as_of) + "." + format_name
     return ReportExport(filename, mime, output, estimated_rows=len(rows))

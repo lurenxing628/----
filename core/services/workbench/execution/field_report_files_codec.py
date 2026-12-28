@@ -192,7 +192,7 @@ def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Dict[str, da
         reject("这一格的文字超过了 Excel 单元格能放的长度。")
     if ILLEGAL_XML_CHARS_RE.search(raw_value) is not None:
         reject("这一格含有 Excel 不支持的隐藏字符，请改掉后重新导入。")
-    return raw_value.strip() if field == "operation_scope" else raw_value
+    return raw_value
 
 
 def _exact_decimal_quantity(decimal: Decimal, *, scale10: int = 0) -> int:
@@ -247,7 +247,7 @@ def _header_error(message, _row, _field):
 
 
 def _column_fields(header_values):
-    """第一行每一列的字段（``match_headers``）：原 14 列都要有，末尾 2 个只读参考列可带可省，列的先后不限。"""
+    """第一行每一列的字段（``match_headers``）：原 12 列都要有，末尾 2 个只读参考列可带可省，列的先后不限。"""
     names: Dict[str, str] = dict(zip(EXPORT_HEADERS, EXPORT_FIELDS))
     return match_headers(header_values, names, dict(zip(FIELDS, HEADERS)), error=_header_error)
 

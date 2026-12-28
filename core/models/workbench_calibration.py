@@ -117,4 +117,4 @@ class CalibrationCandidate:
     batch_code: str
     operation_code: str
     operation_source: str
-    lineage: Optional[CalibrationLineage]
+    lineage: CalibrationLineage

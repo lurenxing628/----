@@ -27,19 +27,20 @@ def normalize_withdraw_input(payload) -> Dict[str, str]:
 
 @dataclass(frozen=True)
 class LocatedWithdrawal:
-    """写锁内过了撤出门的一批：``version`` 是它所在的当前正式版。"""
+    """写锁内过了撤出门的一批：``version`` 是它所在的当前正式版，``batch_revision`` 是当前批次修订号。"""
 
     ref: str
     batch_id: str
     version: int
+    batch_revision: int
 
 
 def locate_withdrawal(scope: BatchFactScope, ref: str) -> LocatedWithdrawal:
-    """在命令写锁内按单批事实过撤出门（层 ②），先于核票；拒绝原因与能力投影同取一张文案表。"""
-    batch = scope.batch(ref)
+    """在命令写锁内按单批事实过撤出门（层 ②），先于双基线核对；拒绝原因与能力投影同取一张文案表。"""
+    identity, batch = scope.batch_with_identity(ref)
     relations = index_relations(scope.load())[batch["batch_id"]]
     require_withdrawable(relations)
-    return LocatedWithdrawal(ref, batch["batch_id"], relations["plan_membership"]["version"])
+    return LocatedWithdrawal(ref, batch["batch_id"], relations["plan_membership"]["version"], identity.revision)
 
 
 class WorkbenchBatchWithdrawService:

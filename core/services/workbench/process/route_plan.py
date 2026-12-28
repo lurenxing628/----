@@ -484,7 +484,6 @@ def route_review(part_ref, plan: RoutePlan) -> Row:
             "has_published_template": bool(active),
         },
         "changes": changes,
-        "write_context": None,
         "affected_groups": project_affected_groups(plan),
     }
 

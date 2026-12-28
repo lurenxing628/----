@@ -30,12 +30,7 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_material import normalize_material_body
-from core.models.workbench_material_file import (
-    COLUMNS,
-    MATERIAL_COLUMNS,
-    MaterialPreview,
-    preview_row,
-)
+from core.models.workbench_material_file import COLUMNS, MATERIAL_COLUMNS, MaterialPreview, preview_row
 from core.models.workbench_resource_action import action_column_field, reject_action_row, reject_duplicate_rows
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_resource_input import admit_decoded_business_code
@@ -53,6 +48,8 @@ from .service import (
     resolve_material_update_changes,
 )
 from .table_facts import MaterialRow
+
+_MATERIAL_CONFIRMATION_SKIP_FIELDS = frozenset({"stock_qty", "remark"})
 
 
 class WorkbenchMaterialFileService:
@@ -117,7 +114,6 @@ class WorkbenchMaterialFileService:
             row["expected"] = {
                 "identity": None,
                 "material": None,
-                "requirements": [],
                 "identity_history": captured["identity_history"].get(code, []),
             }
             try:
@@ -126,7 +122,7 @@ class WorkbenchMaterialFileService:
                 reject_action_row(row, exc.message, field="business_code")
         else:
             identity = WorkbenchEntityIdentity(raw["ref"], "material", code, raw["revision"], True)
-            row["expected"] = full_material_snapshot(captured, identity)
+            row["expected"] = full_material_snapshot(raw, identity)
         try:
             normalized = self._normalize_values(row["action"], code, values, raw)
             if not row["errors"]:
@@ -166,10 +162,10 @@ class WorkbenchMaterialFileService:
     def _classify(row, raw, identity):
         normalized = row["input"]
         if raw is None:
+            created = build_create_material_values(normalized)
             row["result"] = "new"
-            return PreparedMaterialChange(
-                "create", None, row["business_code"], build_create_material_values(normalized)
-            )
+            row["after_values"] = created
+            return PreparedMaterialChange("create", None, row["business_code"], created)
         try:
             diff = resolve_material_update_changes(normalized, raw)
         except WorkbenchCommandRejected as exc:
@@ -178,7 +174,8 @@ class WorkbenchMaterialFileService:
         row["changes"] = {key: {"before": raw[key], "after": value} for key, value in diff.items()}
         row["result"] = "update" if diff else "unchanged"
         _, capabilities, _ = material_action_policy(raw["requirement_count"])
-        row["requires_confirmation"] = bool(diff and not capabilities["material.delete"])
+        affects_readiness = any(key not in _MATERIAL_CONFIRMATION_SKIP_FIELDS for key in diff)
+        row["requires_confirmation"] = bool(affects_readiness and not capabilities["material.delete"])
         if row["requires_confirmation"]:
             row["notes"].append("该物料已被批次用料使用，修改后会影响齐套核算，请核对后确认导入。")
         return PreparedMaterialChange("update", identity, identity.entity_key, diff)

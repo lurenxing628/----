@@ -3,20 +3,9 @@
 from core.models.duration import us_to_days, us_to_hours
 from core.models.process_route_text import export_route_text
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_process_file import file_columns
 from core.services.workbench.facts.table_cells import text_cell
 
 from .file_hours_values import effective_op_type_name
-from .file_writer import encode_export_row
-
-
-def count_process_export_rows(kind, parts, facts, file_format, *, op_type_names):
-    """Preflight the same cell encoding as download, without building a workbook."""
-    columns = file_columns(kind)
-    count = 0
-    for count, row in enumerate(process_export_rows(kind, parts, facts, op_type_names=op_type_names), 1):
-        encode_export_row(columns, row, count + 1, file_format)
-    return count
 
 
 def select_export_parts(scope, selection, refs, request):

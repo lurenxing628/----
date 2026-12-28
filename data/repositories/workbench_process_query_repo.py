@@ -136,6 +136,8 @@ class WorkbenchProcessQueryRepository(BaseRepository):
 
     def batch_counts(self, part_nos: Sequence[str]) -> Dict[str, int]:
         """How many batches use each of ``part_nos``; a part no batch uses has no key."""
+        if not part_nos:
+            return {}
         return {
             row["part_no"]: row["batch_count"]
             for row in self.fetchall(

@@ -1,10 +1,11 @@
 """One read-only history snapshot with SQL pagination and on-demand pair reads."""
 
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+
 from core.models.workbench_decision_history import (
     HISTORY_VERSION,
     MAX_HISTORY_EXPORT_ROWS,
     admit_history_query,
-    history_snapshot_scope,
     reject_history,
 )
 from core.models.workbench_run_effort import hours_or_none
@@ -15,6 +16,7 @@ from core.services.workbench.facts.preparation_projection import (
     public_preparation_delta,
 )
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+from core.services.workbench.facts.source_revisions import read_source_revisions
 from core.services.workbench.history_entries.catalog import read_history_entries_page, read_history_snapshot_context
 from core.shared.pagination import page_dict
 
@@ -26,13 +28,14 @@ from .projection import (
     materialize_comparison_packets,
     materialize_condition_pair,
     materialize_entry,
-    materialize_trend_gate,
     project_entry,
     reason,
     trend_projection,
     window_comparable,
 )
-from .reading import HistoryReader
+from .reading import HistoryReader, TrialHistoryEntryCache
+
+DECISION_HISTORY_SOURCE_KEYS: Tuple[str, ...] = ("run_jobs", "schedule_history", "trial_records")
 
 #: 准备工时指标：读取与比较时都是整数微秒，公开投影（``_HistoryView.project`` 的出口）换一次小时。
 _PREPARATION_KEYS = frozenset(key for key, *_rest in PREPARATION_METRICS)
@@ -79,10 +82,9 @@ class _HistoryView:
     comparison partitions it projects, and the trend. ``materialize`` reads their sources under the read snapshot
     (each projection's read step), ``project`` builds them once the sealed reader serves those sources alone."""
 
-    def __init__(self, query, *, section, export_format, all_rows, anchors, page_rows, selected, reference):
+    def __init__(self, query, *, section, export_format, all_rows, page_rows, selected, reference):
         self.query, self.section, self.all_rows = query, section, all_rows
         self.page_rows, self.selected, self.reference = page_rows, selected, reference
-        self.descriptors = {**anchors, **{row["entry_ref"]: row for row in page_rows}}
         self.has_pair = selected is not None and reference is not None
         self.need_entries = section in (None, "entries")
         self.need_comparison = section in (None, "conditions", "configurations")
@@ -91,7 +93,6 @@ class _HistoryView:
         self.conditions = section is None or section == "conditions" and partition
         self.configurations = section is None or section == "configurations" and partition
         self.range_facts = not all_rows and len(page_rows) > 1
-        self.same_conditions_trend = not all_rows and query["comparison"] == "same_conditions"
 
     def materialize(self, reader) -> None:
         query = self.query
@@ -105,12 +106,9 @@ class _HistoryView:
             materialize_condition_pair(reader, self.reference, self.selected, query)
         if self.configurations:
             materialize_comparison_packets(reader, self.reference, self.selected)
-        if self.same_conditions_trend:
-            for row in self.page_rows:
-                materialize_trend_gate(reader, self.reference, row, query)
 
     def project(self, reader, totals):
-        query, by_metric = self.query, METRIC_DEFINITIONS_BY_KEY
+        query = self.query
         selected_descriptor, reference_descriptor = self.selected, self.reference
         projected, pairs = {}, {}
         start = (query["page"] - 1) * query["size"]
@@ -142,17 +140,7 @@ class _HistoryView:
         trend = (
             {"point_scope": "current_page", "order": "asc", "points": []}
             if self.all_rows
-            else trend_projection(
-                reader,
-                entries,
-                self.descriptors,
-                reference,
-                reference_descriptor,
-                query,
-                by_metric,
-                pairs,
-                range_facts=range_facts,
-            )
+            else trend_projection(entries, range_facts=range_facts)
         )
         # 比较与趋势已按整数微秒判完；从这里起是 HTTP 与导出文件共用的公开投影，准备工时与需求各换一次小时。
         if self.section is None:
@@ -171,7 +159,7 @@ class _HistoryView:
         }
         return {
             "history_version": HISTORY_VERSION,
-            "filters": {key: value for key, value in query.items() if key != "snapshot_ref"},
+            "filters": dict(query),
             "entries": [_entry_hours(row) for row in entries],
             "page": page,
             "totals": totals,
@@ -237,10 +225,19 @@ class _HistoryView:
         }
 
 
-def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snapshot):
+def _read(
+    conn,
+    values,
+    *,
+    all_rows: bool,
+    section=None,
+    export_format=None,
+    entry_cache: Optional[TrialHistoryEntryCache] = None,
+    verify_revisions: Optional[Callable[[Mapping[str, int]], Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, int]]:
     """Read the history sources under one read snapshot (its bounded catalog queries, then each projected part's read
     step), seal the reader and project after the snapshot closes, with no SQLite transaction open."""
-    query, common_window = admit_history_query(values, strict_json=False)
+    query, common_window = admit_history_query(values)
     if set(query["metric_keys"]) - set(METRIC_DEFINITIONS_BY_KEY):
         reject_history("所选指标无效，请从指标列表重新选择。")
     selected_ref = query["selected_entry_ref"]
@@ -248,7 +245,10 @@ def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snap
     anchor_refs = list(dict.fromkeys(ref for ref in (selected_ref, reference_ref) if ref is not None))
     need_entries = section in (None, "entries")
     with candidate_read_snapshot(conn):
-        totals, state, anchors = read_history_snapshot_context(conn, query, anchor_refs)
+        revisions = read_source_revisions(conn, DECISION_HISTORY_SOURCE_KEYS)
+        if verify_revisions is not None:
+            verify_revisions(revisions)
+        totals, anchors = read_history_snapshot_context(conn, query, anchor_refs)
         if all_rows and need_entries and totals["filtered"] > MAX_HISTORY_EXPORT_ROWS:
             reject_history(
                 "筛选出的记录超过 " + str(MAX_HISTORY_EXPORT_ROWS) + " 条，已取消下载。请缩小日期或状态范围后再导出。",
@@ -257,16 +257,7 @@ def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snap
             )
         selected_descriptor = _anchor_descriptor(anchors, selected_ref)
         reference_descriptor = _anchor_descriptor(anchors, reference_ref)
-        reader = HistoryReader(conn, common_window=common_window)
-        anchor_descriptors = (
-            (selected_descriptor,)
-            if selected_descriptor is not None and reference_descriptor is selected_descriptor
-            else tuple(
-                descriptor for descriptor in (selected_descriptor, reference_descriptor) if descriptor is not None
-            )
-        )
-        state["source_anchors"] = [reader.source_state(descriptor) for descriptor in anchor_descriptors]
-        snapshot = bind_snapshot(history_snapshot_scope(query), state)
+        reader = HistoryReader(conn, common_window=common_window, entry_cache=entry_cache)
         page_rows = (
             read_history_entries_page(conn, query, all_rows=all_rows, decoded_by_ref=anchors) if need_entries else []
         )
@@ -275,14 +266,13 @@ def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snap
             section=section,
             export_format=export_format,
             all_rows=all_rows,
-            anchors=anchors,
             page_rows=page_rows,
             selected=selected_descriptor,
             reference=reference_descriptor,
         )
         view.materialize(reader)
         reader.seal()
-    return view.project(reader, totals), snapshot
+    return view.project(reader, totals), revisions
 
 
 _INTERNAL_METRIC_FIELDS = COVERAGE_FIELDS
@@ -333,8 +323,13 @@ def _public_trend_point(point):
     }
 
 
-def read_decision_history(conn, query, *, bind_snapshot):
-    data, snapshot = _read(conn, query, all_rows=False, bind_snapshot=bind_snapshot)
+def read_decision_history(
+    conn,
+    query,
+    *,
+    entry_cache: Optional[TrialHistoryEntryCache] = None,
+) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    data, revisions = _read(conn, query, all_rows=False, entry_cache=entry_cache)
     data = {
         **data,
         "entries": [_public_entry(row) for row in data["entries"]],
@@ -347,8 +342,25 @@ def read_decision_history(conn, query, *, bind_snapshot):
             "points": [_public_trend_point(point) for point in data["trend"]["points"]],
         },
     }
-    return data, snapshot
+    return data, revisions
 
 
-def read_history_all(conn, query, *, section=None, export_format=None, bind_snapshot):
-    return _read(conn, query, all_rows=True, section=section, export_format=export_format, bind_snapshot=bind_snapshot)
+def read_history_all(
+    conn,
+    query,
+    *,
+    section=None,
+    export_format=None,
+    entry_cache: Optional[TrialHistoryEntryCache] = None,
+    verify_revisions: Optional[Callable[[Mapping[str, int]], Any]] = None,
+) -> Dict[str, Any]:
+    data, _revisions = _read(
+        conn,
+        query,
+        all_rows=True,
+        section=section,
+        export_format=export_format,
+        entry_cache=entry_cache,
+        verify_revisions=verify_revisions,
+    )
+    return data

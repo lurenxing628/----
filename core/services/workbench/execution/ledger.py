@@ -84,19 +84,6 @@ class ExecutionLedgerService(ExecutionLedgerReader):
     ):
         super().__init__(conn, current_plan_provider=current_plan_provider)
 
-    @staticmethod
-    def fact_snapshot(facts, operation_ref):
-        reports = facts["reports"].get(operation_ref, {})
-        return {
-            "operation": facts["operations"][operation_ref],
-            "current_task": facts["current_tasks"].get(operation_ref),
-            "plan": facts["plan"],
-            "reports": reports,
-            "voids": {ref: facts["voids"][ref] for ref in reports if ref in facts["voids"]},
-            "latest_pause": facts["latest_pauses"].get(operation_ref),
-            "finish_estimate": facts["finish_estimates"].get(operation_ref),
-        }
-
     def workspace_window(
         self,
         scope: ExecutionLedgerReadScope,

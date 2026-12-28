@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.models.workbench_resource_status import PUBLIC_STATUS_VALUES
 from core.models.workbench_resource_table_query import toolbar_scope
-from core.services.workbench.facts.source_revisions import read_resource_source_revisions
 from core.services.workbench.facts.table_columns import sql_order
 from core.shared.pagination import page_count
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
@@ -59,10 +58,8 @@ def project_resource_summary(facts: ResourceSummaryFacts) -> Dict[str, Any]:
 class ResourceFactScope:
     reader: WorkbenchResourceQueryService
     metrics: WorkbenchResourceMetricsService
-    capture_fingerprint: bool = True
     table_facts_by_scope: Dict[Any, ResourceTableFacts] = field(default_factory=dict)
     table_indexes: Dict[Any, Any] = field(default_factory=dict)
-    revisions: Optional[Dict[str, int]] = None
 
     @property
     def conn(self):
@@ -79,11 +76,6 @@ class ResourceFactScope:
     @property
     def repo(self):
         return self.reader.repo
-
-    def state_fingerprint(self) -> Dict[str, int]:
-        if self.revisions is None:
-            self.revisions = read_resource_source_revisions(self.conn, self.kind)
-        return self.revisions
 
     def summary_facts(self, as_of: datetime) -> ResourceSummaryFacts:
         """读快照里只读汇总要用的计数、指标与日历原始行；日历投影交给读快照外的 ``project_resource_summary``。"""
@@ -109,8 +101,49 @@ class ResourceFactScope:
         entity = project_resource(self.kind, identity, state, availability=availability)
         return ResourceReadRecord(identity, entity, state)
 
+    def choices(self, query: ResourcePageRequest, *, selected_refs: Sequence[str] = ()) -> Dict[str, Any]:
+        """Lightweight option page for form/field selectors: 5 fields per item, plus out-of-page selected_refs."""
+        if query.kind != self.kind:
+            raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
+        order = sql_order(query)
+        assert order is not None
+        items = self.repo.choice_rows(query, order)
+        total = self.repo.toolbar_count(query)
+        selected: List[Dict[str, Any]] = []
+        if selected_refs:
+            by_ref = {item["ref"]: item for item in items}
+            missing = [ref for ref in selected_refs if ref not in by_ref]
+            if missing:
+                for item in self.repo.choice_rows_by_refs(self.kind, missing):
+                    by_ref[item["ref"]] = item
+            selected = [by_ref[ref] for ref in selected_refs if ref in by_ref]
+        return {
+            "items": items,
+            "page": {
+                "number": query.number,
+                "size": query.size,
+                "total": total,
+                "pages": page_count(total, query.size),
+            },
+            "selected": selected,
+        }
+
+    def _indexed_status_counts(self, facts: ResourceTableFacts, keys: Sequence[str]) -> Dict[str, int]:
+        counts: Dict[str, int] = dict.fromkeys(PUBLIC_STATUS_VALUES[self.kind], 0)
+        statuses = facts.metrics.kind_statuses(self.kind)
+        for code in keys:
+            counts[statuses[code]] += 1
+        counts["total"] = len(keys)
+        if self.kind == "machine":
+            groups = facts.raw_lookup("groups", "machine_id")
+            counts["groups"] = len({groups[code]["group_id"] for code in keys if code in groups})
+        elif self.kind == "operator":
+            skills = facts.grouped("skills", "operator_id")
+            counts["skills"] = sum(len(skills[code]) for code in keys)
+        return counts
+
     def page(self, query):
-        """所有涉及的列都有 SQL 键就在 SQL 里分页，否则在格子索引里筛选、排序；计数都走 SQL，工种的能力计数例外。"""
+        """所有涉及的列都有 SQL 键就在 SQL 里分页，否则在格子索引里筛选、排序并直接基于内存事实聚合计数。"""
         if query.kind != self.kind:
             raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
         order = sql_order(query)
@@ -122,16 +155,20 @@ class ResourceFactScope:
             rows = [index.rows[code] for code in keys[offset : offset + query.size]]
         else:
             rows = self.repo.page_rows(query, order)
+        existing_facts = self.table_facts_for(query)
         records = (
             self._op_type_page(rows)
             if self.kind == "op_type"
-            else self._table_page_records(rows, existing_facts=self.table_facts_for(query))
+            else self._table_page_records(rows, existing_facts=existing_facts)
         )
         if self.kind == "op_type":
             codes = keys if keys is not None else self.repo.toolbar_keys(query)
             metrics, total = self.metrics.op_type_metrics(codes), len(codes)
         else:
-            counts = self.repo.status_counts(query, keys)
+            if keys is not None and existing_facts is not None:
+                counts = self._indexed_status_counts(existing_facts, keys)
+            else:
+                counts = self.repo.status_counts(query)
             metrics, total = self.metrics.status_metrics(counts), counts["total"]
         page = {
             "number": query.number,
@@ -229,7 +266,7 @@ class ResourceFactScope:
             return []
         codes = [row["business_code"] for row in rows]
         facts = capture_page_facts(self.conn, self.logger, self.kind, rows, existing_facts)
-        states = resource_table_states(facts, self.kind, codes, revisions=self.state_fingerprint())
+        states = resource_table_states(facts, self.kind, codes)
         result = []
         for code in codes:
             identity = facts.identity(self.kind, code)

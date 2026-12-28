@@ -1,12 +1,11 @@
-"""System maintenance collections with explicit log-window and snapshot semantics."""
+"""System maintenance collections with explicit log-window and stateless backup listing semantics."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from flask import current_app, g, request
 
 from core.infrastructure.transaction import TransactionManager
-from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import QUERY_FIELDS, RESTORE_DISABLED, SystemQuery, filter_records, query_input
 from core.services.workbench import messages
@@ -18,15 +17,9 @@ from core.shared.pagination import page_count
 from web.api_responses import query_success
 from web.runtime_host import restore_host
 
-from .read_context import (
-    ReadBinding,
-    current_snapshot_time,
-    issue_read_facts_text,
-    rebind_bound_facts,
-    resolve_read_snapshot,
-)
 from .request_json import single_value_arguments
-from .system_context import issue_context, journal, query_payload, read_journal, system_endpoint
+from .request_params import current_snapshot_time
+from .system_context import issue_backup_ref, journal, query_payload, read_journal, system_endpoint
 from .system_log_snapshots import resolve_log_snapshot, retain_log_snapshot
 
 
@@ -44,39 +37,26 @@ def file_capabilities(blocked_reason, *, can_restore):
 class AdmittedCollectionRequest:
     query: SystemQuery
     scope: Dict[str, Any]
-    scope_text: str
-    token: Optional[str]
-    binding: Optional[ReadBinding]
     log_window: Optional[Tuple[Any, Any, Dict[str, str]]] = None
 
 
 def admit_collection_request(kind, *, require_snapshot: bool = False) -> AdmittedCollectionRequest:
-    """轻量纯内存准入：先验查询参数、必填 snapshot_ref、票据存活与精确 scope，通过后再扫维护日志或开事务；
-    日志续页在此只解析一次暂存票并直接带出暂存窗口。"""
+    """轻量纯内存准入：先验查询参数、日志窗口号与精确 scope，通过后再扫维护日志或开事务；
+    日志续页与日志导出在此只解析一次暂存窗并直接带出暂存结果，命中后免开数据库事务。"""
+    allowed = QUERY_FIELDS if kind == "logs" else QUERY_FIELDS - {"log_window_ref"}
     arguments = single_value_arguments(
-        QUERY_FIELDS, message="筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+        allowed, message="筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
     )
-    token = arguments.get("snapshot_ref")
-    if (require_snapshot or token is not None) and not token:
+    window_ref = arguments.get("log_window_ref") if kind == "logs" else None
+    if kind == "logs" and (require_snapshot or window_ref is not None) and not window_ref:
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
     query = query_input(arguments, kind)
     scope = {
         "kind": "system." + kind,
         **{key: value for key, value in query.items() if key not in ("page", "page_size")},
     }
-    scope_text = content_text(scope)
-    binding = None
-    log_window = None
-    if token is not None:
-        if kind == "logs":
-            log_window = resolve_log_snapshot(scope, token)
-        else:
-            binding = resolve_read_snapshot(token)
-            if binding.scope != scope_text:
-                raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-    return AdmittedCollectionRequest(
-        query=query, scope=scope, scope_text=scope_text, token=token, binding=binding, log_window=log_window
-    )
+    log_window = resolve_log_snapshot(scope, window_ref) if window_ref is not None else None
+    return AdmittedCollectionRequest(query=query, scope=scope, log_window=log_window)
 
 
 def capture_maintenance_page(
@@ -87,8 +67,8 @@ def capture_maintenance_page(
 ) -> Tuple[MaintenancePageResult, Dict[str, Any]]:
     """Run one complete maintenance scan inside the restore host capture slot (or read_journal without a host).
 
-    Returns only after the capture slot and DB read transaction have both closed, so snapshot verification,
-    page checks, and backup file reads never hold the journal capture slot."""
+    Returns only after the capture slot and DB read transaction have both closed, so page checks and backup file
+    reads never hold the journal capture slot."""
     host = restore_host(current_app)
     backup_dir = current_app.config["BACKUP_DIR"]
     query = admitted.query
@@ -114,68 +94,65 @@ def capture_maintenance_page(
     return result, file_capabilities(blocked_reason, can_restore=False)
 
 
-def collection(*, admitted: AdmittedCollectionRequest):
-    """Logs collection (shared by logs paging and log/diagnostic exports)."""
-    query, scope, binding = admitted.query, admitted.scope, admitted.binding
-    if admitted.log_window is not None:
-        rows, sources, snapshot = admitted.log_window
-        return rows, sources, query, snapshot
-    as_of = binding.as_of if binding is not None else current_snapshot_time()
-    rows, sources = log_records(g.db, current_app.config["LOG_DIR"], current_app.logger)
-    filtered = filter_records(rows, query)
-    snapshot = retain_log_snapshot(scope, filtered, sources, as_of=as_of)
-    return filtered, sources, query, snapshot
-
-
-def _bind_maintenance_snapshot(admitted: AdmittedCollectionRequest, facts: Tuple[str, bytes]) -> Dict[str, str]:
-    if admitted.token is not None and admitted.binding is not None:
-        return rebind_bound_facts(facts, admitted.token, admitted.binding)
-    return issue_read_facts_text(admitted.scope_text, facts, as_of=current_snapshot_time())
-
-
 @system_endpoint
 def system_collection(kind):
     admitted = admit_collection_request(kind)
+    query = admitted.query
+    size = query["page_size"]
     if kind == "backups":
+        as_of = current_snapshot_time()
         page_result, capabilities = capture_maintenance_page(admitted, materialize_page=True)
-        snapshot = _bind_maintenance_snapshot(admitted, page_result.facts)
-        query = admitted.query
-        page, size = query["page"], query["page_size"]
-        if page > page_result.pages:
-            raise WorkbenchCommandRejected("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
         database = page_result.readiness.database_scope
         public = []
         for row in page_result.rows:
             item = {key: value for key, value in row.items() if not key.startswith("_")}
             if row["record_kind"] == "backup_file":
-                reference = issue_context(
-                    "backup", {"filename": row["filename"], "signature": row["_signature"]}, database=database
+                item["backup_ref"] = issue_backup_ref(
+                    {"filename": row["filename"], "signature": row["_signature"]}, database=database
                 )
-                item["backup_ref"] = reference
-                item["write_context"] = {"write_token": issue_context("file", reference, database=database)}
             public.append(item)
         data = {
             "rows": public,
-            "page": {"number": page, "size": size, "total": page_result.total, "pages": page_result.pages},
+            "page": {
+                "number": page_result.number,
+                "size": size,
+                "total": page_result.total,
+                "pages": page_result.pages,
+            },
             "sources": page_result.sources,
             "capabilities": capabilities,
-            "create_context": {"write_token": issue_context("create", {}, database=database)},
         }
-        return query_success(data, snapshot)
+        return query_success(data, as_of)
 
-    with TransactionManager(g.db).transaction():
-        rows, sources, query, snapshot = collection(admitted=admitted)
-    count, size, page = len(rows), query["page_size"], query["page"]
+    page = query["page"]
+    rows: Sequence[Any]
+    window_meta: Optional[Dict[str, str]]
+    as_of = None
+    if admitted.log_window is not None:
+        rows, sources, window_meta = admitted.log_window
+    else:
+        as_of = current_snapshot_time()
+        with TransactionManager(g.db).transaction():
+            raw_rows, sources = log_records(g.db, current_app.config["LOG_DIR"], current_app.logger)
+        rows = filter_records(raw_rows, query)
+        window_meta = None
+
+    count = len(rows)
     pages = page_count(count, size)
     if page > pages:
         raise WorkbenchCommandRejected("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
+    if window_meta is None:
+        assert as_of is not None
+        window_meta = retain_log_snapshot(admitted.scope, rows, sources, as_of=as_of)
+
     page_rows = rows[(page - 1) * size : page * size]
     data = {
         "rows": page_rows,
         "page": {"number": page, "size": size, "total": count, "pages": pages},
         "sources": sources,
+        "log_window_ref": window_meta["log_window_ref"],
     }
-    return query_success(data, snapshot)
+    return query_success(data, window_meta["as_of"])
 
 
 @system_endpoint
@@ -184,12 +161,11 @@ def system_config_read():
         raise WorkbenchCommandRejected("invalid_input", "读取设置不需要筛选条件。请刷新页面后重试。", 400)
     as_of = current_snapshot_time()
     with TransactionManager(g.db).transaction():
-        data, fingerprint = SystemConfigWorkspace(
+        data, config_digest = SystemConfigWorkspace(
             g.db, current_app.logger, current_app.config["BACKUP_KEEP_DAYS"]
         ).snapshot()
     data["stored_values"] = {
         key: truncate_text(value, 256) if value is not None else None for key, value in data["stored_values"].items()
     }
-    database = read_journal(journal().readiness).database_scope
-    data["write_context"] = {"write_token": issue_context("config", fingerprint, database=database)}
+    data["config_digest"] = config_digest
     return query_payload(data, as_of)

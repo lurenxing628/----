@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -26,17 +25,6 @@ from .workflow_state import confirmation_stamp, valid_hours
 
 _PART_STAMPS = ("route_confirmed_at", "source_confirmed_at", "hours_confirmed_at")
 _OPERATION_STAMPS = ("source_confirmed_at", "hours_confirmed_at")
-
-
-@dataclass(frozen=True)
-class SettledPart:
-    """一件零件结算后的确认章，键都是表的列名：``stamps`` 是三枚零件章，可直接交给 ``project_part_workflow``；
-    ``operations`` 按工序 id 给出它每道工序（含已软删）的两枚章，可直接交给 ``project_operation_confirmation``；
-    ``flipped`` 表示这次结算有没有盖上或清掉其中任何一枚。"""
-
-    stamps: Dict[str, Optional[str]]
-    operations: Dict[int, Dict[str, Optional[str]]]
-    flipped: bool
 
 
 def _active_operation_wanted(
@@ -67,15 +55,13 @@ def _settle(
     return settled, settled != current
 
 
-def settle_part_workflows(
-    conn: sqlite3.Connection, part_nos: Collection[str], *, now: datetime
-) -> Dict[str, SettledPart]:
-    """在调用方的写事务里结算 ``part_nos`` 这些零件的确认章，按零件号返回结算结果；不存在的零件号不出现在结果里。
+def settle_part_workflows(conn: sqlite3.Connection, part_nos: Collection[str], *, now: datetime) -> None:
+    """在调用方的写事务里结算 ``part_nos`` 这些零件的确认章。
 
     零件、它们的全部工序（含已软删）与外协段，以及活跃工序与外协段用到的工种、供应商目录各读一次，与零件数无关；
     翻转了的章每张表用一条语句写入，本次盖上的章共用 ``now`` 换算出的同一个时刻（``confirmation_stamp``）。"""
     if not part_nos:
-        return {}
+        return
     query = WorkbenchProcessQueryRepository(conn)
     parts, operations, groups = query.part_closure(list(part_nos))
     active = [op for op in operations if op["status"] == "active"]
@@ -89,14 +75,11 @@ def settle_part_workflows(
     operations_of: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for op in operations:
         operations_of[op["part_no"]].append(op)
-    settled: Dict[str, SettledPart] = {}
     part_writes: Dict[str, Dict[str, Optional[str]]] = {}
     operation_writes: Dict[int, Dict[str, Optional[str]]] = {}
     for part in parts:
         part_no = part["part_no"]
-        operation_stamps: Dict[int, Dict[str, Optional[str]]] = {}
         active_wanted: List[Tuple[bool, bool]] = []
-        operations_flipped = False
         for op in operations_of[part_no]:
             if op["status"] == "active":
                 wanted = _active_operation_wanted(op, source_facts, op_types)
@@ -104,17 +87,13 @@ def settle_part_workflows(
             else:
                 wanted = (False, False)
             stamps, changed = _settle(op, _OPERATION_STAMPS, wanted, stamp)
-            operation_stamps[op["id"]] = stamps
             if changed:
                 operation_writes[op["id"]] = stamps
-                operations_flipped = True
         route_ready = bool(active_wanted)
         source_ready = route_ready and all(source for source, _hours in active_wanted)
         hours_ready = source_ready and all(hours for _source, hours in active_wanted)
         stamps, changed = _settle(part, _PART_STAMPS, (route_ready, source_ready, hours_ready), stamp)
         if changed:
             part_writes[part_no] = stamps
-        settled[part_no] = SettledPart(stamps, operation_stamps, operations_flipped or changed)
     PartRepository(conn).write_confirmations(part_writes)
     PartOperationRepository(conn).write_confirmations(operation_writes)
-    return settled

@@ -14,8 +14,6 @@ SOURCE_MESSAGES = {
     "supplier_missing": "的供应商未填写。",
     "supplier_invalid": "的供应商不存在、已停用或暂不可用，或不能承接该工种。",
     "group_members_invalid": "所属外协组包含非外协工序或超出范围的工序，请先核对成员。",
-    "group_supplier_mismatch": "所属合并外协组的成员与组头供应商不一致，请整段核对供应商。",
-    "group_supplier_invalid": "所属合并外协组的供应商不存在、已停用或暂不可用，或不能承接该工种。",
     "internal_external_binding": "是自制工序，不能保留外协供应商或外协组。",
 }
 
@@ -34,8 +32,6 @@ def external_group_issues(group, members):
     issues = []
     if any(op["source"] != "external" or not group["start_seq"] <= op["seq"] <= group["end_seq"] for op in members):
         issues.append("group_members_invalid")
-    if group["merge_mode"] == "merged" and any(op["supplier_id"] != group["supplier_id"] for op in members):
-        issues.append("group_supplier_mismatch")
     return issues
 
 
@@ -88,11 +84,6 @@ class TemplateSourceFacts:
                 issues.append("supplier_invalid")
             if group is not None:
                 issues.extend(self.group_issues[group["group_id"]])
-                if (
-                    group["merge_mode"] == "merged"
-                    and (group["supplier_id"], op["op_type_id"]) not in self.active_capabilities
-                ):
-                    issues.append("group_supplier_invalid")
         return issues
 
 

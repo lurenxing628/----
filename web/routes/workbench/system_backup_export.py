@@ -10,8 +10,7 @@ from core.infrastructure.safe_files import open_fixed_file_for_read_binary_with_
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.system_reads import backup_file_signature
 
-from .read_context import rebind_bound_facts
-from .system_context import admit_system_token, confirm_system_context, system_endpoint
+from .system_context import admit_backup_ref, confirm_backup_ref, system_endpoint
 from .system_reads import admit_collection_request, capture_maintenance_page
 
 
@@ -53,17 +52,15 @@ def _selected_bytes(selected, matched_row):
 
 @system_endpoint
 def system_backup_export(backup_ref):
-    admitted = admit_collection_request("backups", require_snapshot=True)
-    backup_ticket = admit_system_token("backup", backup_ref)
+    admitted = admit_collection_request("backups")
+    backup_ticket = admit_backup_ref(backup_ref)
     selected_name = backup_ticket.payload["value"]["filename"]
     # Complete the journal scan and release the capture slot BEFORE acquiring backup_file_io_lock
     # so concurrent manual delete (backup_file_io_lock -> write journal gate) cannot deadlock.
     page_result, _capabilities = capture_maintenance_page(
         admitted, selected_filename=selected_name, materialize_page=False
     )
-    selected = confirm_system_context(backup_ticket, database=page_result.readiness.database_scope)
-    assert admitted.token is not None and admitted.binding is not None
-    rebind_bound_facts(page_result.facts, admitted.token, admitted.binding)
+    selected = confirm_backup_ref(backup_ticket, database=page_result.readiness.database_scope)
     data, name = _selected_bytes(selected, page_result.selected_backup)
     response = Response(data, content_type="application/vnd.sqlite3")
     response.headers["Content-Disposition"] = "attachment; filename=aps-backup.db; filename*=UTF-8''" + quote(

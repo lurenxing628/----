@@ -7,11 +7,11 @@ MaterialPageRequest, filter context and never an instruction to expand that
 selection. No writes or reference repair occur.
 
 confirm_delete(preview) -> WorkbenchCommandOutcome. Call inside
-WorkbenchCommandService.execute.mutate after the outer guard validates the
-temporary preview/write context. Set normalized_input={"preview_ref": ref}. The
-original frozen preview must come from that context, not from a browser DTO.
-Confirmation rebuilds every row of the preview's own request before any delete.
-The outer command transaction rolls back the whole batch if a domain operation fails.
+WorkbenchCommandService.execute.mutate after resolving the retained preview from
+PreviewRegistry. The original frozen preview must come from that registry, not
+from a browser DTO. Confirmation rebuilds every row of the preview's own request
+before any delete. The outer command transaction rolls back the whole batch if a
+domain operation fails.
 """
 
 from __future__ import annotations
@@ -32,11 +32,10 @@ from data.repositories.workbench_material_file_repo import WorkbenchMaterialFile
 from .service import PreparedMaterialChange, WorkbenchMaterialService, material_action_policy
 
 
-def full_material_snapshot(captured, identity: WorkbenchEntityIdentity):
+def full_material_snapshot(material, identity: WorkbenchEntityIdentity):
     return {
         "identity": asdict(identity),
-        "material": captured["materials"][identity.entity_key],
-        "requirements": captured["requirements"].get(identity.entity_key, []),
+        "material": material,
     }
 
 
@@ -55,12 +54,12 @@ class WorkbenchMaterialBulkService:
 
     def _prepare_delete(self, request):
         """The preview rows and, beside each, the prepared delete change its confirmation writes."""
-        captured = self.repo.capture_by_refs(request["refs"])
-        by_ref = {row["ref"]: row for row in captured["materials"].values()}
-        planned = [self._delete_row(index, ref, captured, by_ref) for index, ref in enumerate(request["refs"], 1)]
+        materials = self.repo.capture_by_refs(request["refs"])
+        by_ref = {row["ref"]: row for row in materials.values()}
+        planned = [self._delete_row(index, ref, by_ref) for index, ref in enumerate(request["refs"], 1)]
         return MaterialPreview.build("material.bulk_delete", request, [row for row, _change in planned]), planned
 
-    def _delete_row(self, number, ref, captured, by_ref):
+    def _delete_row(self, number, ref, by_ref):
         row = preview_row(number, action="delete", normalized={})
         row["entity_ref"] = ref
         raw = by_ref.get(ref)
@@ -69,8 +68,8 @@ class WorkbenchMaterialBulkService:
             return row, None
         identity = WorkbenchEntityIdentity(raw["ref"], "material", raw["material_id"], raw["revision"], True)
         row["business_code"] = identity.entity_key
-        row["expected"] = full_material_snapshot(captured, identity)
-        _, capabilities, blocked = material_action_policy(row["expected"]["material"]["requirement_count"])
+        row["expected"] = full_material_snapshot(raw, identity)
+        _, capabilities, blocked = material_action_policy(raw["requirement_count"])
         if not capabilities["material.delete"]:
             reject_action_row(row, blocked[0]["message"], field="entity_ref", code=blocked[0]["code"])
             return row, None

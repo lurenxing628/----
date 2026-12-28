@@ -32,7 +32,9 @@ class EncodedHandlingChange:
     reason: Optional[str]
 
 
-def encode_handling_change(item: Mapping[str, Any], after) -> EncodedHandlingChange:
+def encode_handling_change(
+    item: Mapping[str, Any], identity: Mapping[str, Optional[str]], after: Mapping[str, Any]
+) -> EncodedHandlingChange:
     """Encode the change of ``item``'s handling to ``after`` once, in the exact texts ``append`` stores; their logical
     document over ``MAX_BYTES`` UTF-8 bytes rejects (413). Reads nothing."""
     before_text, after_text = canonical_json(item["_handling"]), canonical_json(after)
@@ -40,14 +42,13 @@ def encode_handling_change(item: Mapping[str, Any], after) -> EncodedHandlingCha
     document_size = sum(len(value.encode("utf-8")) for value in (before_text, after_text, source_text))
     if document_size + _DOCUMENT_FRAME_BYTES > MAX_BYTES:
         reject_query_too_large()
-    identity = item["_guard"]["identity"]
     return EncodedHandlingChange(
-        identity["item_ref"],
-        identity["category"],
+        item["item_ref"],
+        item["category"],
         identity["batch_ref"],
         identity["task_ref"],
         identity["outsourcing_ref"],
-        item["_guard"]["revision"],
+        item["handling_revision"],
         before_text,
         after_text,
         source_text,

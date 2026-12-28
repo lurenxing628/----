@@ -38,7 +38,7 @@ from .production_report_validation import excel_supplement_target
 _FILLED_FIELDS = ACTUAL_DATA_FIELDS + ("remark",)
 
 #: 问题清单里报工冲突的定位列：一条冲突关联几道工序就展开几行。
-ISSUE_LOCATORS = ("关联批次", "关联工序", "分件", "正式计划版本", "计划开始", "计划结束", "冲突说明")
+ISSUE_LOCATORS = ("关联批次", "关联工序", "正式计划版本", "计划开始", "计划结束", "冲突说明")
 
 _DELTA_FIELDS = (
     ("completed_quantity", "数量"),
@@ -150,9 +150,7 @@ def _issue_location(conflict) -> Tuple[Any, ...]:
         if plan is None
         else (plan["version"], local_time_text(plan["start"]), local_time_text(plan["end"]))
     )
-    return (
-        (conflict["batch_id"], conflict["operation_label"], conflict["piece_id"]) + arrangement + (conflict["message"],)
-    )
+    return (conflict["batch_id"], conflict["operation_label"]) + arrangement + (conflict["message"],)
 
 
 def report_issues(rows: List[Dict[str, Any]]) -> Tuple[ImportIssue, ...]:
@@ -571,7 +569,7 @@ class FieldReportFileService:
             return encode_reports(rows, summaries=(), metadata=()), len(rows)
         rows = []
         summaries: List[List[Optional[Union[str, int, float]]]] = [
-            ["批次号", "分件编号", "工序", "计划应做", "累计完成", "剩余数量", "工序状态", "资料完整性"]
+            ["批次号", "工序", "计划应做", "累计完成", "剩余数量", "工序状态", "资料完整性"]
         ]
         metadata: List[List[Optional[Union[str, int, float]]]] = [
             ["报工单号", "登记时间", "报工来源", "补齐及更正次数"]
@@ -581,7 +579,6 @@ class FieldReportFileService:
             summaries.append(
                 [
                     task["batch_id"],
-                    task["piece_id"],
                     task["operation_label"],
                     p.target_quantity,
                     p.known_completed_quantity,

@@ -10,10 +10,6 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.services.personnel.operator_qualification import OperatorQualificationService
-from core.services.workbench.facts.source_revisions import (
-    RESOURCE_RELATION_SOURCE_KEYS_BY_RELATION,
-    read_source_revisions,
-)
 from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 from data.repositories.workbench_resource_relation_repo import WorkbenchResourceRelationRepository
@@ -34,17 +30,6 @@ class ResourceRelationRequest:
                 "invalid_input", "关联类型填得不对，列表没有打开。请选择设备、人员或供应商。", 400
             )
         ResourcePageRequest(RELATION_KINDS[self.relation], query=self.query, number=self.number, size=self.size)
-
-    def scope(self, parent_ref):
-        return {
-            "kind": "op_type_relations",
-            "parent_ref": parent_ref,
-            "relation": self.relation,
-            "query": self.query,
-            "size": self.size,
-            "sort": "business_code",
-            "direction": "asc",
-        }
 
 
 class WorkbenchResourceRelationService:
@@ -71,17 +56,10 @@ class WorkbenchResourceRelationService:
         return identity, parent
 
     @contextmanager
-    def read_snapshot(self, kind, ref, query, *, bind_snapshot):
+    def read_snapshot(self, kind, ref, query):
         with TransactionManager(self.conn).transaction():
-            identity, parent = self._parent(kind, ref, query.relation)
-            revisions = read_source_revisions(self.conn, RESOURCE_RELATION_SOURCE_KEYS_BY_RELATION[query.relation])
-            fingerprint = {
-                "parent": {"ref": identity.ref, "entity_key": identity.entity_key, "category": parent["category"]},
-                "revisions": revisions,
-            }
-            snapshot = bind_snapshot(fingerprint)
-            data = self._page(identity, query)
-            yield snapshot, data
+            identity, _parent = self._parent(kind, ref, query.relation)
+            yield self._page(identity, query)
 
     @staticmethod
     def _qualifications(records, skills):
@@ -89,13 +67,17 @@ class WorkbenchResourceRelationService:
         return OperatorQualificationService.project_facts(profiles, skills)
 
     def _page(self, parent, query):
-        start = (query.number - 1) * query.size
+        number = query.number
+        start = (number - 1) * query.size
         page_rows, total = self.repo.page(
             parent.entity_key, query.relation, query.query, offset=start, limit=query.size
         )
         pages = page_count(total, query.size)
-        if query.number > pages:
-            raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
+        if number > pages:
+            number = pages
+            page_rows, total = self.repo.page(
+                parent.entity_key, query.relation, query.query, offset=(number - 1) * query.size, limit=query.size
+            )
         qualifications = {}
         authorizations = {}
         if query.relation == "operators" and page_rows:
@@ -122,7 +104,7 @@ class WorkbenchResourceRelationService:
             "basis": dict(RELATION_BASIS[query.relation]),
             "entities": entities,
             "page": {
-                "number": query.number,
+                "number": number,
                 "size": query.size,
                 "total": total,
                 "pages": pages,

@@ -9,12 +9,12 @@ from core.services.workbench.resource.relations import ResourceRelationRequest, 
 from web.api_responses import query_success
 
 from .api_responses import api_endpoint
-from .read_context import bind_read_snapshot, read_snapshot_time
 from .request_json import single_value_arguments
+from .request_params import current_snapshot_time
 
 
 def _relation_query():
-    allowed = {"relation", "query", "page", "size", "snapshot_ref"}
+    allowed = {"relation", "query", "page", "size"}
     single_value_arguments(
         allowed, message="关联查询的条件有重复或不支持的项，当前列表没有变化。请刷新页面后重新选择。"
     )
@@ -26,32 +26,21 @@ def _relation_query():
                 "invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400
             )
         values[key] = int(text)
-    query = ResourceRelationRequest(
+    return ResourceRelationRequest(
         request.args.get("relation", ""),
         query=request.args.get("query", ""),
         number=values["page"],
         size=values["size"],
     )
-    if query.number > 1 and "snapshot_ref" not in request.args:
-        raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
-    return query
 
 
 @api_endpoint
 def resource_relations(kind, ref):
     query = _relation_query()
-    token = request.args.get("snapshot_ref")
-    as_of, binding = read_snapshot_time(token)
+    as_of = current_snapshot_time()
     reader = WorkbenchResourceRelationService(g.db, current_app.logger)
-    with reader.read_snapshot(
-        kind,
-        ref,
-        query,
-        bind_snapshot=lambda fingerprint: bind_read_snapshot(
-            query.scope(ref), fingerprint, token, as_of=as_of, binding=binding
-        ),
-    ) as (snapshot, data):
-        return query_success(data, snapshot)
+    with reader.read_snapshot(kind, ref, query) as data:
+        return query_success(data, as_of)
 
 
 def register_resource_relation_routes(bp):

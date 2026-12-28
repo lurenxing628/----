@@ -1,16 +1,17 @@
 """Maintain batch material requirements inside the guarded command transaction."""
 
+from __future__ import annotations
+
 from collections import Counter, defaultdict
-from decimal import Decimal
-from typing import Any, Dict, cast
+from typing import Any, Dict, List, cast
 
 from core.errors import ValidationError
 from core.models.enums import ReadyStatus
+from core.models.exact_qty import ExactQty
 from core.models.workbench_batch_material import ARRIVALS_LIMIT_MESSAGE, MAX_MATERIAL_ARRIVALS, material_row_key
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.material.stage_availability import (
     arrival_day,
-    covers_quantity,
     row_review_required,
     stage_target_problem,
 )
@@ -32,12 +33,13 @@ def reduce_material_readiness(rows, material_day):
     ``rows`` 是一批定型后的全部需求：同一物料同一道用料工序只有一条，由物料保存核对，拆批与撤销拆批的输出本来就成立。"""
     flags = []
     for row in rows:
-        required = Decimal(str(row["required_qty"]))
-        available = Decimal(str(row["available_qty"])) + sum(
-            amount for day, amount in row["arrival_entries"] if day <= material_day
-        )
-        row["ready_status"] = ReadyStatus.YES.value if covers_quantity(available, required) else ReadyStatus.NO.value
-        flags.append((row["ready_status"] == ReadyStatus.YES.value, available > 0))
+        required: ExactQty = row["required"]
+        available: ExactQty = row["available"]
+        for day, amount in row["arrival_entries"]:
+            if day <= material_day:
+                available = available + amount
+        row["ready_status"] = ReadyStatus.YES.value if available >= required else ReadyStatus.NO.value
+        flags.append((row["ready_status"] == ReadyStatus.YES.value, not available.is_zero))
     if flags and all(flag[0] for flag in flags):
         return ReadyStatus.YES.value
     return ReadyStatus.PARTIAL.value if any(flag[1] for flag in flags) else ReadyStatus.NO.value
@@ -54,14 +56,26 @@ class WorkbenchBatchMaterialService:
         requirements = [row for row in facts["BatchMaterials"] if row["batch_id"] == batch["batch_id"]]
         requirement_ids = {row["id"] for row in requirements}
         bindings = {row["requirement_id"]: row["operation_id"] for row in facts["BatchMaterialStages"]}
-        arrivals = defaultdict(list)
+        arrivals: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         for row in facts["BatchMaterialArrivals"]:
             if row["requirement_id"] in requirement_ids:
-                arrivals[row["requirement_id"]].append({key: row[key] for key in ("arrival_date", "quantity")})
+                arrivals[row["requirement_id"]].append(
+                    {
+                        "id": row["id"],
+                        "arrival_date": row["arrival_date"],
+                        "qty": ExactQty.from_row(row, "qty_"),
+                        "origin_id": row["origin_id"],
+                    }
+                )
         old: Dict[str, Dict[str, Any]] = {
-            material_row_key(ref, row["id"]): dict(
-                row, operation_id=bindings.get(row["id"]), arrivals=arrivals[row["id"]]
-            )
+            material_row_key(ref, row["id"]): {
+                **row,
+                "required": ExactQty.from_row(row, "required_"),
+                "available": ExactQty.from_row(row, "available_"),
+                "operation_id": bindings.get(row["id"]),
+                "arrivals": arrivals[row["id"]],
+                "arrivals_by_key": {material_row_key(ref, item["id"]): item for item in arrivals[row["id"]]},
+            }
             for row in sorted(requirements, key=lambda row: row["id"])
         }
         if set(payload["removed_keys"]) - set(old):
@@ -81,37 +95,78 @@ class WorkbenchBatchMaterialService:
             if "arrival_entries" not in row:
                 # 存量未覆盖的到料日期在此单次核对（含齐套日之后的）。
                 row["arrival_entries"] = [
-                    (arrival_day(entry["arrival_date"]), Decimal(str(entry["quantity"]))) for entry in row["arrivals"]
+                    (arrival_day(entry["arrival_date"]), entry["qty"]) for entry in row["arrivals"]
                 ]
         return old, final
 
     def _material_row(self, scope: BatchFactScope, index, item, key, old, materials, batch, ops_by_ref):
         if key is not None and key not in old:
             raise WorkbenchCommandRejected("stale_write", "要修改的物料需求已变化，请刷新后重新核对。")
+        prev_row = None if key is None else old[key]
         identity = scope.resolve(item["material_ref"], "material")
-        if key is not None and old[key]["material_id"] != identity.entity_key:
+        if prev_row is not None and prev_row["material_id"] != identity.entity_key:
             raise WorkbenchCommandRejected("constraint_conflict", "已有需求不能直接更换物料，请明确移除后新增。")
-        if key is None and materials[identity.entity_key]["status"] != "active":
+        if prev_row is None and materials[identity.entity_key]["status"] != "active":
             raise WorkbenchCommandRejected("constraint_conflict", "所选物料已停用，请选择启用的物料。")
         if "unit" in item and (item["unit"] or "") != (materials[identity.entity_key]["unit"] or "").strip():
             raise WorkbenchCommandRejected("stale_write", "物料计量单位已变化，请刷新后按最新单位重新核对数量。")
         operation = self._operation_id(item, batch["batch_id"], ops_by_ref)
+        if prev_row is None:
+            required = ExactQty(cast(int, item["required_micro"]))
+            available = ExactQty(cast(int, item["available_micro"]))
+        else:
+            required = prev_row["required"] if item["required_micro"] is None else ExactQty(item["required_micro"])
+            available = prev_row["available"] if item["available_micro"] is None else ExactQty(item["available_micro"])
         has_submitted_arrivals = "arrivals" in item
-        if has_submitted_arrivals and key is not None:
-            if len(item["arrivals"]) > max(MAX_MATERIAL_ARRIVALS, len(old[key]["arrivals"])):
+        if has_submitted_arrivals and prev_row is not None:
+            if len(item["arrivals"]) > max(MAX_MATERIAL_ARRIVALS, len(prev_row["arrivals"])):
                 raise ValidationError(ARRIVALS_LIMIT_MESSAGE, field=f"rows.{index}.arrivals")
-        arrivals = item["arrivals"] if has_submitted_arrivals else (old[key]["arrivals"] if key else [])
-        result = {
-            "id": old[key]["id"] if key else None,
+        if has_submitted_arrivals:
+            old_arrivals_by_key = {} if prev_row is None else prev_row["arrivals_by_key"]
+            arrivals: List[Dict[str, Any]] = []
+            for entry in item["arrivals"]:
+                arr_key = entry["arrival_key"]
+                if arr_key is None:
+                    arrivals.append(
+                        {
+                            "id": None,
+                            "arrival_date": entry["arrival_date"],
+                            "qty": ExactQty(cast(int, entry["qty_micro"])),
+                            "origin_id": None,
+                        }
+                    )
+                    continue
+                old_entry = old_arrivals_by_key.get(arr_key)
+                if old_entry is None:
+                    raise WorkbenchCommandRejected("stale_write", "分批到料记录已变化，请刷新后重新核对。")
+                new_micro = entry["qty_micro"]
+                if new_micro is None:
+                    qty = old_entry["qty"]
+                    origin_id = old_entry["origin_id"]
+                else:
+                    qty = ExactQty(new_micro)
+                    origin_id = old_entry["origin_id"] if qty == old_entry["qty"] else None
+                arrivals.append(
+                    {
+                        "id": old_entry["id"],
+                        "arrival_date": entry["arrival_date"],
+                        "qty": qty,
+                        "origin_id": origin_id,
+                    }
+                )
+        else:
+            arrivals = prev_row["arrivals"] if prev_row is not None else []
+        result: Dict[str, Any] = {
+            "id": prev_row["id"] if prev_row is not None else None,
             "operation_id": operation,
             "arrivals": arrivals,
             "batch_id": batch["batch_id"],
             "material_id": identity.entity_key,
-            "required_qty": item["required_quantity"],
-            "available_qty": item["available_quantity"],
+            "required": required,
+            "available": available,
         }
-        if has_submitted_arrivals or not key:
-            result["arrival_entries"] = [(entry["arrival_date"], Decimal(str(entry["quantity"]))) for entry in arrivals]
+        if has_submitted_arrivals or prev_row is None:
+            result["arrival_entries"] = [(entry["arrival_date"], entry["qty"]) for entry in arrivals]
         return result
 
     @staticmethod
@@ -126,7 +181,6 @@ class WorkbenchBatchMaterialService:
     def apply_normalized(self, scope: BatchFactScope, ref, payload):
         if not self.conn.in_transaction:
             raise RuntimeError("物料需求维护必须由工作台命令事务持有。")
-        scope.include_extra_refs(item["material_ref"] for item in payload["rows"])
         facts = scope.load()
         batch = scope.batch(ref)
         old, final = self._proposed(scope, ref, payload, batch, facts)
@@ -170,29 +224,36 @@ class WorkbenchBatchMaterialService:
         return changed
 
     def _save_row(self, batch, row, previous):
-        fields = {name: row[name] for name in ("required_qty", "available_qty", "ready_status")}
         batch_qty = batch["quantity"]
         if row["id"] is None:
             row["id"] = self.repo.add(
                 batch["batch_id"],
                 row["material_id"],
-                **fields,
+                required_qty=row["required"],
+                available_qty=row["available"],
+                ready_status=row["ready_status"],
                 reviewed_batch_quantity=batch_qty,
                 quantity_review_required=0,
             )
             if row["operation_id"] is not None:
                 self.stages.bind(row["id"], row["operation_id"])
             if row["arrivals"]:
-                self.stages.replace_arrivals(row["id"], row["arrivals"])
+                self.stages.insert_arrivals(row["id"], row["arrivals"])
             return True
         changed = False
         needs_review_write = (
             previous["reviewed_batch_quantity"] != batch_qty or previous["quantity_review_required"] != 0
         )
-        if any(previous[name] != value for name, value in fields.items()):
+        if (
+            previous["required"] != row["required"]
+            or previous["available"] != row["available"]
+            or previous["ready_status"] != row["ready_status"]
+        ):
             self.repo.update_qty(
                 row["id"],
-                **fields,
+                required_qty=row["required"],
+                available_qty=row["available"],
+                ready_status=row["ready_status"],
                 reviewed_batch_quantity=batch_qty,
                 quantity_review_required=0,
             )
@@ -203,9 +264,6 @@ class WorkbenchBatchMaterialService:
         if previous["operation_id"] != row["operation_id"]:
             self.stages.replace_operation(row["id"], row["operation_id"])
             changed = True
-        if row["arrivals"] is not previous["arrivals"] and Counter(
-            (item["arrival_date"], item["quantity"]) for item in previous["arrivals"]
-        ) != Counter((item["arrival_date"], item["quantity"]) for item in row["arrivals"]):
-            self.stages.replace_arrivals(row["id"], row["arrivals"])
-            changed = True
+        if row["arrivals"] is not previous["arrivals"]:
+            changed = self.stages.sync_arrivals(row["id"], previous["arrivals"], row["arrivals"]) or changed
         return changed

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import Optional, cast
 
+from core.models.exact_qty import ExactQty
+
 from .base_repo import BaseRepository
+from .batch_material_stage_repo import BatchMaterialStageRepository
 
 
 class BatchMaterialRepository(BaseRepository):
@@ -12,20 +15,18 @@ class BatchMaterialRepository(BaseRepository):
         """Copy demand and exact use-operation binding, never another batch's arrivals.
 
         operation_map 覆盖源批次全部工序；用料绑定的各写入口只绑本批整批工序，每条需求的使用工序都在其中。
-        复制出的新批物料保持未复核 ``(NULL, 0)``。
+        复制出的新批物料继承源行的核对与待复核状态；到料量从 0 开始，不复制分日到料。
         """
-        from .batch_material_stage_repo import BatchMaterialStageRepository
-
         stages = BatchMaterialStageRepository(self.conn)
         for row in requirements:
             created_id = self.add(
                 target_batch_id,
                 row["material_id"],
-                required_qty=row["required_qty"],
-                available_qty=0,
+                required_qty=ExactQty.from_row(row, "required_"),
+                available_qty=ExactQty.ZERO,
                 ready_status="no",
-                reviewed_batch_quantity=None,
-                quantity_review_required=0,
+                reviewed_batch_quantity=row["reviewed_batch_quantity"],
+                quantity_review_required=row["quantity_review_required"],
             )
             if row["operation_id"] is not None:
                 stages.bind(created_id, operation_map[row["operation_id"]])
@@ -35,8 +36,8 @@ class BatchMaterialRepository(BaseRepository):
         batch_id: str,
         material_id: str,
         *,
-        required_qty: float,
-        available_qty: float,
+        required_qty: ExactQty,
+        available_qty: ExactQty,
         ready_status: str,
         reviewed_batch_quantity: Optional[int],
         quantity_review_required: int,
@@ -46,16 +47,22 @@ class BatchMaterialRepository(BaseRepository):
         cur = self.execute(
             """
             INSERT INTO BatchMaterials (
-                batch_id, material_id, required_qty, available_qty, ready_status,
-                reviewed_batch_quantity, quantity_review_required
+                batch_id, material_id,
+                required_micro, required_rem, required_den,
+                available_micro, available_rem, available_den,
+                ready_status, reviewed_batch_quantity, quantity_review_required
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 batch_id,
                 material_id,
-                required_qty,
-                available_qty,
+                required_qty.micro,
+                required_qty.rem,
+                required_qty.den,
+                available_qty.micro,
+                available_qty.rem,
+                available_qty.den,
                 ready_status,
                 reviewed_batch_quantity,
                 quantity_review_required,
@@ -67,18 +74,23 @@ class BatchMaterialRepository(BaseRepository):
         self,
         bm_id: int,
         *,
-        required_qty: float,
-        available_qty: float,
+        required_qty: ExactQty,
+        available_qty: ExactQty,
         ready_status: str,
         reviewed_batch_quantity: Optional[int],
         quantity_review_required: int,
     ) -> None:
         self.execute(
-            "UPDATE BatchMaterials SET required_qty = ?, available_qty = ?, ready_status = ?, "
+            "UPDATE BatchMaterials SET required_micro = ?, required_rem = ?, required_den = ?, "
+            "available_micro = ?, available_rem = ?, available_den = ?, ready_status = ?, "
             "reviewed_batch_quantity = ?, quantity_review_required = ? WHERE id = ?",
             (
-                required_qty,
-                available_qty,
+                required_qty.micro,
+                required_qty.rem,
+                required_qty.den,
+                available_qty.micro,
+                available_qty.rem,
+                available_qty.den,
                 ready_status,
                 reviewed_batch_quantity,
                 quantity_review_required,

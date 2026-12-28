@@ -79,7 +79,6 @@ class ResourceFileInput:
         """``before`` 是原记录的文件列写法（新编号为 None），``stored`` 是原记录本身（新编号为 None）。"""
         changes = self._changes(values, before, stored, category)
         payload: Dict[str, Any] = {"fields": {}}
-        relationships: Dict[str, Any] = {}
         related = {}
         if action == "create":
             self._new_fields(changes, category, errored_fields)
@@ -87,10 +86,8 @@ class ResourceFileInput:
             if key == "label":
                 payload["label"] = value
             elif key in RELATIONS[self.kind]:
-                target, target_kind, target_category = RELATIONS[self.kind][key]
-                selected, evidence = self._relation(value, key, target_kind, target_category)
-                relationships[target] = selected
-                related[key] = evidence
+                target_kind, target_category = RELATIONS[self.kind][key]
+                related[key] = self._relation(value, key, target_kind, target_category)
             else:
                 payload["fields"][key] = value
         if self.kind == "op_type":
@@ -100,8 +97,6 @@ class ResourceFileInput:
             normalized.update(normalize_resource_fields_and_relations("op_type", action, payload))
         else:
             normalized = self.reader.domain.normalize_import_body(action, payload)
-            if self.kind != "supplier" or relationships:
-                normalized["relationships"] = relationships
         if action == "create":
             normalized["business_code"] = code
         return normalized, related
@@ -157,15 +152,12 @@ class ResourceFileInput:
             changes.setdefault("max_concurrent_machines", 1)
 
     def _relation(self, value, field, kind, target_category):
-        """文件里选的关联编号对应的永久编号，以及签进预检的关联资料（``related_fact``）。"""
-        multiple = field in MULTI_CODES
-        if not multiple and value is None:
-            return None, None
-        if not multiple:
-            fact = self._selected_code(value, kind, field, target_category)
-            return fact["identity"]["ref"], fact
-        evidence = [self._selected_code(code, kind, field, target_category) for code in value]
-        return sorted(item["identity"]["ref"] for item in evidence), evidence
+        """文件里选的关联编号签进预检的关联资料（``related_fact``）。"""
+        if field in MULTI_CODES:
+            return [self._selected_code(code, kind, field, target_category) for code in value]
+        if value is None:
+            return None
+        return self._selected_code(value, kind, field, target_category)
 
     def _selected_code(self, code, kind, field, target_category):
         if not code.strip(PYTHON38_ISSPACE_CHARS):

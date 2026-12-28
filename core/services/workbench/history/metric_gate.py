@@ -64,20 +64,7 @@ def gate_history_metric(
     elif (
         definition["source"] == "archived_resource_calendar"
         and definition["key"].endswith(("utilization_ratio", "balance_cv"))
-        and any(
-            item.get(key) is None
-            for item in (before_metric, after_metric)
-            for key in ("numerator_hours", "denominator_hours")
-        )
-    ):
-        state, reason = (
-            "unavailable",
-            metric_reason("history_resource_ratio_evidence_missing", "缺少已排工时或可排总工时，无法计算占用比例。"),
-        )
-    elif (
-        definition["source"] == "archived_resource_calendar"
-        and definition["key"].endswith(("utilization_ratio", "balance_cv"))
-        and (before_metric["denominator_hours"] != after_metric["denominator_hours"])
+        and (before_metric["denominator_us"] != after_metric["denominator_us"])
     ):
         state, reason = (
             "different_coverage",

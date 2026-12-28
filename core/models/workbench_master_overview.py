@@ -89,9 +89,6 @@ class MasterOverviewScope:
         for value in self.column_filters.values():
             _validate_search_text(value, "列筛选内容最多 1000 字。")
 
-    def scope(self):
-        return {"kind": "master_overview", **self.values()}
-
     def values(self):
         return {
             "view": self.view,

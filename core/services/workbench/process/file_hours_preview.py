@@ -6,7 +6,6 @@ op types: no full reference catalog, supplier or external-group diagnosis is rea
 from collections import defaultdict
 
 from core.errors import ValidationError
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import action_row, reject_action_row
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
 
@@ -19,12 +18,12 @@ from .file_hours_values import (
     public_hours,
     stored_hours,
 )
-from .template_facts import ProcessRawFacts, part_workflows
+from .template_facts import ProcessRawFacts
 
 
 class HoursFilePreview:
     def __init__(self, raw: ProcessRawFacts, target_ref, *, op_type_names):
-        self.workflow, self.target_ref = part_workflows(raw), target_ref
+        self.target_ref = target_ref
         self.op_type_names = op_type_names
         self.parts = {row["part_no"]: row for row in raw.parts}
         self.groups = {row["group_id"]: row for row in raw.groups}
@@ -60,12 +59,10 @@ class HoursFilePreview:
         return None if key is None else self.groups[key]
 
     def _is_source_ready(self, operation):
-        route = self.workflow.parts[operation["part_no"]].workflow["route"]
-        return route["state"] == "confirmed" and self.workflow.confirmation(operation)["source"]["state"] == "confirmed"
-
-    def source_ready(self, operation):
-        if not self._is_source_ready(operation):
-            raise WorkbenchCommandRejected("stage_not_ready", "目标工序的归属尚未齐全，请先补齐归属。", 422)
+        return (
+            self.parts[operation["part_no"]]["route_confirmed_at"] is not None
+            and operation["source_confirmed_at"] is not None
+        )
 
     def row(self, decoded):
         """The preview row of ``decoded``, plus the operation and external group it revises and the operation's
@@ -75,7 +72,6 @@ class HoursFilePreview:
         # 认出的图号、工序号照常交出；解码层已报过认不出的那一格。
         row.update(
             errors=list(decoded["errors"]),
-            route_summary=None,
             business_code=values.get("business_code"),
             sequence=values.get("sequence"),
         )
@@ -93,16 +89,16 @@ class HoursFilePreview:
             )
             assertions(values, row["before"])
             updates = hours_values(values, operation, group)
-            # 归属确认过期只挡真正改工时的行；原样导回的行判不变。
-            if any(updates[key] != stored[key] for key in updates):
-                self.source_ready(operation)
+            # 归属确认过期只挡真正改单道工时的行（合并组周期由 group_values 统一按全组成员核验）；原样导回的行判不变。
+            if any(
+                key != "group_total_days" and updates[key] != stored[key] for key in updates
+            ) and not self._is_source_ready(operation):
+                reject_action_row(row, "目标工序的归属尚未齐全，请先补齐归属。", code="stage_not_ready")
+                return row, operation, group, stored
             row["input"] = {"values": values, "hours": updates}
         except ValidationError as exc:
             # 认工序、核对列与工时取值的每个拒绝点都指明了字段。
             reject_action_row(row, exc.message, field=exc.field)
-        except WorkbenchCommandRejected as exc:
-            # 只剩归属尚未齐全（``source_ready``）一种，整行拒绝。
-            reject_action_row(row, str(exc), code=exc.code)
         return row, operation, group, stored
 
     def group_values(self, located):

@@ -17,7 +17,7 @@ SCOPE_FIELDS = (
     "size",
     "sort",
     "direction",
-    "snapshot_ref",
+    "source_stamp",
     "column_filters",
     "focus",
     "batch_ids",
@@ -35,6 +35,7 @@ def batch_scope(values):
         "direction": "asc",
         "page": 1,
         "size": 20,
+        "source_stamp": None,
         "column_filters": {},
         "focus": None,
         "batch_ids": None,
@@ -94,7 +95,3 @@ def _validate_batch_ids(ids):
         raise WorkbenchCommandRejected("invalid_input", too_many_batches(MAX_WINDOW_BATCHES), 400)
     if not isinstance(ids, list) or any(not isinstance(key, str) or not key for key in ids):
         raise WorkbenchCommandRejected("invalid_input", "批次定位范围不正确。", 400)
-
-
-def snapshot_scope(scope):
-    return {"kind": "batch", **{key: value for key, value in scope.items() if key not in ("page", "snapshot_ref")}}

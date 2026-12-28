@@ -5,11 +5,14 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 
 from core.models.enums import BATCH_PRIORITY_RANKS, BATCH_STATUS_RANKS, READY_STATUS_RANKS
-from core.models.target_quantity import target_quantity
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES
 from core.services.material.stage_availability import MaterialReadiness
-from core.services.workbench.facts.source_revisions import BATCH_SOURCE_KEYS, read_source_revisions
+from core.services.workbench.facts.source_revisions import (
+    BATCH_SOURCE_KEYS,
+    batch_list_source_keys,
+    read_source_revisions,
+)
 from core.shared.pagination import page_count
 
 from .facts import BatchFacts, read_transaction, unsplit_facts
@@ -22,7 +25,7 @@ from .projection import (
     batch_detail_action_policy,
 )
 from .resource_choices import OperationChoiceResources, operation_choices, operator_machine_links
-from .scope import BatchFactScope, facts_fingerprint
+from .scope import BatchFactScope
 from .template_validation import template_status
 
 #: 优先级、齐套、状态按业务先后排，与 SQL 排序（workbench_batch_list_repo）用同一份序号；其余列按原值排。
@@ -105,8 +108,7 @@ def _operation_has_execution_gap(op: Mapping[str, Any], quantity: int) -> bool:
     """台账读模型上的工序缺口，与台账投影的 ``data_gaps`` 逐项对应：有报工但必填项没填齐、累计完工超过目标数量。
     目标数量缺失与来源非法分别由 Batches 数量与 BatchOperations 来源的 CHECK 排除；工序的有效身份由插入触发器维护，
     读模型按身份连接，与详情一样不把身份当缺口。报了一部分、还在加工的工序不是缺口。"""
-    _, target = target_quantity(op["piece_id"], quantity)
-    return (op["rep_cnt"] > 0 and op["records_complete"] != 1) or op["known_qty"] > target
+    return (op["rep_cnt"] > 0 and op["records_complete"] != 1) or op["known_qty"] > quantity
 
 
 class _GapEvaluation(NamedTuple):
@@ -220,16 +222,9 @@ def _evaluate_candidates(
 
 class WorkbenchBatchQueryService:
     def __init__(self, conn, logger=None, *, as_of: datetime):
-        """``as_of`` is the request's read time: its date is the material day, and the route binds snapshots at it."""
+        """``as_of`` is the request's read time: its date is the material day."""
         self.as_of = as_of
         self.facts = BatchFacts(conn, logger, material_day=as_of.date().isoformat())
-
-    def _begin_query_snapshot(self, bind: Callable[[str], Any]) -> Tuple[Dict[str, Any], str, str]:
-        day = self.facts.material_day
-        revisions = read_source_revisions(self.facts.conn, BATCH_SOURCE_KEYS)
-        fingerprint = facts_fingerprint(revisions, day)
-        bind(fingerprint)
-        return revisions, day, fingerprint
 
     def _assemble_page_entities(
         self,
@@ -252,17 +247,23 @@ class WorkbenchBatchQueryService:
             entity = projection.summary(
                 row, readiness=None if readiness_states is None else readiness_states[row["batch_id"]]
             )
-            entity["write_context"] = batch_action_policy(projection.relations[row["batch_id"]])
+            entity.update(batch_action_policy(projection.relations[row["batch_id"]]))
             entities.append(entity)
         return entities
 
-    def read_page(self, query: Mapping[str, Any], *, bind: Callable[[str], Any]) -> Tuple[Dict[str, Any], str]:
+    def read_page(self, query: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, int]]:
+        day = self.facts.material_day
         with read_transaction(self.facts.conn):
-            revisions, day, fingerprint = self._begin_query_snapshot(bind)
+            revisions = read_source_revisions(self.facts.conn, BATCH_SOURCE_KEYS)
             need_readiness = _list_needs_readiness(query)
             if not need_readiness and query["focus"] != "gaps":
                 stage1 = self.facts.listing.query_page_stage1(query)
-                total, completed, page_refs = stage1["total"], stage1["completed"], tuple(stage1["page_refs"])
+                total, completed = stage1["total"], stage1["completed"]
+                pages = page_count(total, query["size"])
+                page_number = min(query["page"], pages)
+                if page_number != query["page"] and total > 0:
+                    stage1 = self.facts.listing.query_page_stage1({**query, "page": page_number})
+                page_refs = tuple(stage1["page_refs"])
                 readiness = readiness_states = gaps = None
             else:
                 rows, readiness, availability, gaps = _evaluate_candidates(
@@ -276,7 +277,9 @@ class WorkbenchBatchQueryService:
                 )
                 total = len(rows)
                 completed = sum(row["derived_status"] == "completed" for row in rows)
-                start = (query["page"] - 1) * query["size"]
+                pages = page_count(total, query["size"])
+                page_number = min(query["page"], pages)
+                start = (page_number - 1) * query["size"]
                 page_candidates = rows[start : start + query["size"]]
                 page_refs = tuple(row["batch_ref"] for row in page_candidates)
                 readiness_states = (
@@ -316,10 +319,10 @@ class WorkbenchBatchQueryService:
             {
                 "entities": entities,
                 "page": {
-                    "number": query["page"],
+                    "number": page_number,
                     "size": query["size"],
                     "total": total,
-                    "pages": page_count(total, query["size"]),
+                    "pages": pages,
                     "sort": [{"field": query["sort"], "direction": query["direction"]}],
                 },
                 "metrics": {
@@ -327,15 +330,16 @@ class WorkbenchBatchQueryService:
                     "total": total,
                     "completed": completed,
                 },
-                "create_context": None,
+                "capabilities": {"batch.create": True},
+                "blocked_reasons": [],
             },
-            fingerprint,
+            revisions,
         )
 
-    def read_facets(self, query: Mapping[str, Any], field: str, *, bind: Callable[[str], Any]) -> Dict[str, Any]:
+    def read_facets(self, query: Mapping[str, Any], field: str) -> Dict[str, Any]:
+        day = self.facts.material_day
         need_readiness = _facet_needs_readiness(query, field)
         with read_transaction(self.facts.conn):
-            _, day, _ = self._begin_query_snapshot(bind)
             if not need_readiness and query["focus"] != "gaps":
                 values = self.facts.listing.query_facet_values_stage1(query, field, max_values=5000)
             else:
@@ -363,68 +367,83 @@ class WorkbenchBatchQueryService:
         values.sort(key=lambda value: (value is None, _business_order(field, value)))
         return {"field": field, "values": values, "count": len(values)}
 
-    def _read_filtered_refs(
+    def _filtered_refs_in_tx(
         self,
         query: Mapping[str, Any],
         *,
         max_rows: int,
         on_limit: Callable[[int], WorkbenchCommandRejected],
-        bind: Callable[[str], Any],
-    ) -> Tuple[List[str], str]:
+    ) -> List[str]:
+        day = self.facts.material_day
         need_readiness = _list_needs_readiness(query)
-        with read_transaction(self.facts.conn):
-            _, day, fingerprint = self._begin_query_snapshot(bind)
-            if not need_readiness and query["focus"] != "gaps":
-                total, refs = self.facts.listing.query_export_refs_stage1(query, max_rows=max_rows)
-                if total > max_rows:
-                    raise on_limit(total)
-                return refs, fingerprint
-            if not _filters_by_readiness(query) and query["focus"] != "gaps":
-                total = self.facts.listing.count_stage1(query)
-                if total > max_rows:
-                    raise on_limit(total)
-                if total == 0:
-                    return [], fingerprint
-            rows = _evaluate_candidates(
-                self.facts,
-                query,
-                material_day=day,
-                need_readiness=need_readiness,
-                need_derived=(query["focus"] == "gaps" or query["sort"] == "status"),
-                ordered=False,
-                retain_stage2=False,
-            ).rows
-            if len(rows) > max_rows:
-                raise on_limit(len(rows))
-        _sort_candidates(rows, query)
-        return [row["batch_ref"] for row in rows], fingerprint
-
-    def read_selection(self, query: Mapping[str, Any], *, bind: Callable[[str], Any]) -> Dict[str, Any]:
-        refs, _ = self._read_filtered_refs(
+        if not need_readiness and query["focus"] != "gaps":
+            total, refs = self.facts.listing.query_export_refs_stage1(query, max_rows=max_rows)
+            if total > max_rows:
+                raise on_limit(total)
+            return refs
+        if not _filters_by_readiness(query) and query["focus"] != "gaps":
+            total = self.facts.listing.count_stage1(query)
+            if total > max_rows:
+                raise on_limit(total)
+            if total == 0:
+                return []
+        rows = _evaluate_candidates(
+            self.facts,
             query,
-            max_rows=MAX_WINDOW_BATCHES,
-            on_limit=lambda _total: _selection_limit_exceeded(),
-            bind=bind,
-        )
-        return {"refs": refs, "count": len(refs)}
+            material_day=day,
+            need_readiness=need_readiness,
+            need_derived=(query["focus"] == "gaps" or query["sort"] == "status"),
+            ordered=False,
+            retain_stage2=False,
+        ).rows
+        if len(rows) > max_rows:
+            raise on_limit(len(rows))
+        _sort_candidates(rows, query)
+        return [row["batch_ref"] for row in rows]
 
-    def read_export_selection(
+    def read_selection(
         self,
         query: Mapping[str, Any],
         *,
-        max_rows: int,
-        bind: Callable[[str], Any],
-    ) -> Tuple[List[str], str]:
-        return self._read_filtered_refs(
-            query,
-            max_rows=max_rows,
-            on_limit=lambda total: _export_limit_exceeded(total, max_rows),
-            bind=bind,
-        )
+        on_revisions: Optional[Callable[[Mapping[str, int]], Any]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, int]]:
+        keys = batch_list_source_keys(query)
+        with read_transaction(self.facts.conn):
+            revisions = read_source_revisions(self.facts.conn, keys)
+            if on_revisions is not None:
+                on_revisions(revisions)
+            refs = self._filtered_refs_in_tx(
+                query,
+                max_rows=MAX_WINDOW_BATCHES,
+                on_limit=lambda _total: _selection_limit_exceeded(),
+            )
+        return {"refs": refs, "count": len(refs)}, revisions
+
+    def export_filtered_entities(self, query: Mapping[str, Any], *, max_rows: int) -> List[Dict[str, Any]]:
+        """同一只读事务内完成筛选、上限校验与导出表读取，出事务后再投影。"""
+        day = self.facts.material_day
+        with read_transaction(self.facts.conn):
+            refs = self._filtered_refs_in_tx(
+                query,
+                max_rows=max_rows,
+                on_limit=lambda total: _export_limit_exceeded(total, max_rows),
+            )
+            if not refs:
+                return []
+            tables = self.facts.listing.export_tables(tuple(refs))
+        facts: Dict[str, Any] = {**tables, "material_day": day}
+        projection = BatchExportProjection(facts)
+        by_id = {row["batch_id"]: row for row in tables["Batches"]}
+        ref_to_id = {
+            row["ref"]: row["entity_key"]
+            for row in tables["WorkbenchEntityRefs"]
+            if row["kind"] == "batch" and row["active"]
+        }
+        return [projection.export_entity(by_id[ref_to_id[ref]]) for ref in refs]
 
     def detail(self, scope: BatchFactScope, ref):
-        """Expand complete operation details for the requested batch, with its ``split_lineage``; its ``write_context``
-        carries the action capabilities and blocked reasons, and the route signs the write token for the allowed ones."""
+        """Expand complete operation details for the requested batch, with its ``split_lineage`` and pure action
+        capabilities/blocked_reasons."""
         facts = scope.load()
         row = scope.batch(ref)
         projection = BatchProjection(facts)
@@ -432,12 +451,14 @@ class WorkbenchBatchQueryService:
         entity["materials"] = projection.materials(row)
         entity["template"] = template_status(facts, projection.inspector.resources.catalogs["op_type"])
         entity["split_lineage"] = projection.split_lineage(row)
-        entity["write_context"] = batch_detail_action_policy(
-            row,
-            projection.relations[row["batch_id"]],
-            entity["template"],
-            facts["split_parent_is_child"],
-            unsplit_facts(facts, facts["split_parent_gates"]),
+        entity.update(
+            batch_detail_action_policy(
+                row,
+                projection.relations[row["batch_id"]],
+                entity["template"],
+                facts["split_parent_is_child"],
+                unsplit_facts(facts, facts["split_parent_gates"]),
+            )
         )
         return entity
 

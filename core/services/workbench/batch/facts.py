@@ -1,7 +1,7 @@
 """Raw, SELECT-only facts used by batch projections and transaction guards."""
 
 from contextlib import contextmanager
-from typing import Any, Callable, Collection, Dict, Iterator, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Collection, Dict, Iterator, Mapping, NamedTuple, Optional, Tuple
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch import split_code_candidates
@@ -20,7 +20,7 @@ from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateL
 
 from .execution import load_execution, project_execution_snapshot
 from .resource_choices import OperationChoiceFacts
-from .scope import BatchFactScope, facts_fingerprint
+from .scope import BatchFactScope
 
 
 @contextmanager
@@ -51,10 +51,6 @@ class BatchFacts:
     def read_revisions(self) -> Dict[str, Any]:
         with read_transaction(self.conn):
             return read_source_revisions(self.conn, BATCH_SOURCE_KEYS)
-
-    def current_fingerprint(self) -> str:
-        """轻量来源修订指纹：只读来源修订，不触碰业务表。"""
-        return facts_fingerprint(self.read_revisions(), self.material_day)
 
     def load_choices(self):
         with read_transaction(self.conn):
@@ -110,17 +106,16 @@ class BatchFacts:
             if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_id
         )
         parent = self.single.split_parent_gate_tables(parent_id, parent_ref)
-        parent_refs = self.plan_refs.operation_refs_by_ids(parent["operation_ids"])
-        projections = project_execution_snapshot(load_execution(self.conn, parent_refs.values()))["projections"]
         gate = {
             "outsourcing_reference_count": parent["outsourcing_receipt_counts"].get(parent_ref, 0),
-            "report_count": sum(len(projections[ref].reports) for ref in parent_refs.values()),
+            "report_count": parent["report_count"],
             "plan_membership": plan_membership(tables["plan_memberships"], parent_id),
         }
         tables["split_parent_gates"] = {parent_id: gate}
         if structure_blocker(gate) is None:
             bound = {op["id"] for op in relations[batch_id]["stage_by_req"].values()}
             if bound:
+                parent_refs = self.plan_refs.operation_refs_by_ids(parent["operation_ids"])
                 tables["unsplit_stage_targets"] = self._stage_targets(bound, operation_refs, parent_refs)
         return operation_refs, execution
 
@@ -167,6 +162,13 @@ class BatchFacts:
                 operation_refs, execution = self._populate_bounded_operation_facts(tables)
             if mode == "single_sync":
                 tables["WorkbenchTemplateLineageOrigins"] = self.lineage.origin_rows(operation_refs.values())
+        elif mode == "single_materials":
+            if scope.target_ref is None:
+                raise ValueError("Mode 'single_materials' requires target_ref")
+            batch_identity, batch_row = scope.batch_with_identity(scope.target_ref)
+            tables = self.single.single_materials_tables(batch_row, batch_identity, extra_refs=scope.extra_refs)
+            operation_refs = self.plan_refs.operation_refs_by_ids([row["id"] for row in tables["BatchOperations"]])
+            execution = None
         elif mode == "single_unsplit":
             if scope.target_ref is None:
                 raise ValueError("Mode 'single_unsplit' requires target_ref")
@@ -203,13 +205,6 @@ class BatchFacts:
                 admit_rows=scope.query_filter["admit_rows"],
             )
             operation_refs, execution = self._populate_bounded_operation_facts(tables)
-        elif mode == "batch_refs":
-            if scope.target_refs is None:
-                raise ValueError("Mode 'batch_refs' requires target_refs")
-            # 只给导出预检解析所选批次身份与签快照票，仅查 WorkbenchEntityRefs，不读 Batches/Parts。
-            tables = self.listing.scoped_batch_refs(scope.target_refs)
-            operation_refs = {}
-            execution = None
         elif mode == "batch_export":
             if scope.target_refs is None:
                 raise ValueError("Mode 'batch_export' requires target_refs")
@@ -220,10 +215,9 @@ class BatchFacts:
         elif mode == "batch_generate":
             if scope.target_refs is None:
                 raise ValueError("Mode 'batch_generate' requires target_refs")
-            # 批量生成工序：所选批次的关联闭包，另读其中还没有工序、零件工艺已齐的批次（将生成一组）的零件现用模板（与
-            # ``template_tables`` 同一读取）；预检按它核对总工时上限（确认由写票指纹守卫），确认按它生成。
-            tables = self.closures.closure_batch_tables(scope.target_refs)
-            with_operations = {row["batch_id"] for row in tables["BatchOperations"]}
+            # 批量生成工序窄读：仅读所选批头、零件、工序存在性与待生成零件现用模板，不拉全关联闭包、物料、外协与执行台账。
+            tables = self.listing.generate_tables(scope.target_refs)
+            with_operations = tables["operation_batch_ids"]
             ready_parts = {part["part_no"] for part in tables["Parts"] if project_part_workflow(part)["ready"]}
             templates = self.entry.template_tables(
                 {
@@ -235,7 +229,8 @@ class BatchFacts:
             tables["PartOperations"] = templates["PartOperations"]
             tables["ExternalGroups"] = templates["ExternalGroups"]
             tables["WorkbenchEntityRefs"] = [*tables["WorkbenchEntityRefs"], *templates["WorkbenchEntityRefs"]]
-            operation_refs, execution = self._populate_bounded_operation_facts(tables)
+            operation_refs = {}
+            execution = None
         elif scope.target_refs is not None:
             tables = self.closures.closure_batch_tables(scope.target_refs, include_batch_codes=(mode == "batch_copy"))
             operation_refs, execution = self._populate_bounded_operation_facts(tables)
@@ -262,18 +257,10 @@ class BatchFacts:
 
     def load_for_scope(self, scope: BatchFactScope) -> Dict[str, Any]:
         with read_transaction(self.conn):
-            reused = (
-                scope.revisions is not None
-                and scope.command
-                and scope.stamp is not None
-                and self.conn.in_transaction
-                and self.conn.total_changes == scope.stamp
-            )
-            revisions = scope.revisions if reused else read_source_revisions(self.conn, BATCH_SOURCE_KEYS)
+            revisions = read_source_revisions(self.conn, BATCH_SOURCE_KEYS)
             raw = {**self._capture_in_transaction(scope), "revisions": revisions}
         facts = self.project_captured(raw, material_day=scope.material_day)
         scope.facts = facts
-        scope.revisions = facts["revisions"]
         if scope.command and self.conn.in_transaction:
             scope.stamp = self.conn.total_changes
         return facts
@@ -282,26 +269,20 @@ class BatchFacts:
     def detached_read_snapshot(
         self,
         *,
-        bind: Optional[Callable[[str], Any]],
-        mode: str = "collection",
+        mode: str,
         target_ref: Optional[str] = None,
         target_refs: Optional[Tuple[str, ...]] = None,
         query_filter: Optional[Mapping[str, Any]] = None,
     ) -> Iterator[BatchFactScope]:
-        """Keep one materialized snapshot while projection runs without a DB lock; when ``bind`` is supplied, it
-        verifies/rebinds the fingerprint before the tables are read, and the scope keeps that same fingerprint.
+        """Keep one materialized snapshot while projection runs without a DB lock.
 
         An existing caller transaction is never committed or released here.
         """
         day = self.material_day
         with read_transaction(self.conn):
             revisions = read_source_revisions(self.conn, BATCH_SOURCE_KEYS)
-            fingerprint = facts_fingerprint(revisions, day)
-            if bind is not None:
-                bind(fingerprint)
             scope = BatchFactScope(
                 self,
-                fingerprint=fingerprint,
                 mode=mode,
                 target_ref=target_ref,
                 target_refs=target_refs,

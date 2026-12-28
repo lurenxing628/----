@@ -193,23 +193,6 @@ def _push(top: _Top, value: Optional[datetime], group: Any) -> _Top:
     return tuple(sorted(((when, key) for key, when in latest.items()), key=lambda entry: entry[0], reverse=True)[:2])
 
 
-def _merge(top: _Top, other: _Top) -> _Top:
-    for when, key in other:
-        top = _push(top, when, key)
-    return top
-
-
-def _inherited(tops: Dict[str, Tuple[_Top, _Top]], predecessors: Sequence[str]) -> Tuple[_Top, _Top]:
-    """已算过的前道各自的两组最晚完工合成这一道的；只有一道前道时直接沿用它的。"""
-    known = [tops[predecessor] for predecessor in predecessors if predecessor in tops]
-    if not known:
-        return (), ()
-    every, changed = known[0]
-    for other_every, other_changed in known[1:]:
-        every, changed = _merge(every, other_every), _merge(changed, other_changed)
-    return every, changed
-
-
 def _later(top: _Top, group: Any, than: Optional[datetime]) -> bool:
     """排除同组后最晚的完工时刻是否晚于 ``than``。"""
     latest = next((when for when, key in top if key != group), None)
@@ -412,14 +395,11 @@ class ReportBatchCheck:
         return timeline.start_at(k) if axis == 0 else timeline.finish_at(k)
 
     def _batch_hit(self, batch_id: str, k: int) -> bool:
-        """单趟按拓扑序前推：任一工序的实际开工早于组外前道的实际完工。"""
-        parents = self.deps.routes[batch_id][0]
-        tops: Dict[str, Tuple[_Top, _Top]] = {}
-        for node, predecessors in parents.items():
-            if node not in self.deps.projected:
-                continue
+        """单趟按有序工序前推：任一工序的实际开工早于组外前道的实际完工。"""
+        every: _Top = ()
+        changed: _Top = ()
+        for node in self.deps.routes[batch_id]:
             group = self.deps.merged.get(node, node)
-            every, changed = _inherited(tops, predecessors)
             start = self._bound(node, k, 0)
             if _later(changed, group, start) or (
                 self.entry_steps.get(node, _NEVER) <= k and _later(every, group, start)
@@ -428,7 +408,7 @@ class ReportBatchCheck:
             finish = self._bound(node, k, 1)
             if self.entry_steps.get(node, _NEVER) <= k:
                 changed = _push(changed, finish, group)
-            tops[node] = _push(every, finish, group), changed
+            every = _push(every, finish, group)
         return False
 
     def _member(self, op: str) -> _Member:

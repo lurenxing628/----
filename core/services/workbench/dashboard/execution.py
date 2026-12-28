@@ -4,7 +4,7 @@ from fractions import Fraction
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from core.models.duration import HOUR_US, us_to_hours
-from core.models.hours import public_hours, sum_hours
+from core.models.hours import Hours, public_hours, sum_hours
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import processing_hours_apply
 from core.services.execution.ledger_reader import project_loaded_operation
@@ -41,7 +41,7 @@ class ActualHoursAssessment(NamedTuple):
 class ActualRiskAssessment(NamedTuple):
     """Immutable actual-execution risk assessment facts decoupled from public observation projection."""
 
-    operation_identity: Tuple[int, str, int, Optional[str], str]
+    operation_identity: Tuple[int, str, int, str]
     target_quantity: Optional[int]
     target_basis: str
     known_completed_quantity: int
@@ -55,11 +55,13 @@ class ActualRiskAssessment(NamedTuple):
     hours: ActualHoursAssessment
     risk_codes: Tuple[str, ...]
     finish_deviation_minutes: Optional[float]
-    report_revisions: Tuple[Tuple[str, str], ...]
+    report_facts: Tuple[
+        Tuple[str, Optional[str], Optional[str], Optional[int], Optional[Hours], Optional[str], Optional[str]], ...
+    ]
     active: Optional[bool]
 
     def evaluation_gap(self, task_ref: str, subject: str) -> Optional[Dict[str, Any]]:
-        if not self.report_revisions:
+        if not self.report_facts:
             return None
         if self.data_quality == "invalid":
             return {
@@ -201,7 +203,6 @@ def evaluate_actual_operation(
             operation["id"],
             operation["op_code"],
             operation["seq"],
-            operation["piece_id"],
             operation["source"],
         ),
         target_quantity=projection.target_quantity,
@@ -217,7 +218,18 @@ def evaluate_actual_operation(
         hours=hours,
         risk_codes=codes,
         finish_deviation_minutes=late,
-        report_revisions=tuple((row.report_ref, row.revision_ref) for row in projection.reports),
+        report_facts=tuple(
+            (
+                row.report_ref,
+                row.actual_start,
+                row.actual_end,
+                row.completed_quantity,
+                row.effective_processing_hours,
+                row.actual_machine_ref,
+                row.actual_operator_ref,
+            )
+            for row in projection.reports
+        ),
         active=active,
     )
 
@@ -243,7 +255,7 @@ def project_actual_assessment(assessment: ActualRiskAssessment, task, raw_task):
         "hours": assessment.hours.to_dict(),
         "finish_deviation_minutes": assessment.finish_deviation_minutes,
         "risk_codes": list(assessment.risk_codes),
-        "report_refs": [ref for ref, _rev in assessment.report_revisions],
+        "report_refs": [fact[0] for fact in assessment.report_facts],
     }
     source_revision = {
         "operation": list(assessment.operation_identity),
@@ -253,7 +265,7 @@ def project_actual_assessment(assessment: ActualRiskAssessment, task, raw_task):
         "target_basis": assessment.target_basis,
         "known_completed_quantity": assessment.known_completed_quantity,
         "unknown_record_count": assessment.unknown_record_count,
-        "report_revisions": [[ref, rev] for ref, rev in assessment.report_revisions],
+        "report_facts": [list(fact) for fact in assessment.report_facts],
     }
     return observation(
         "actual",
@@ -265,7 +277,7 @@ def project_actual_assessment(assessment: ActualRiskAssessment, task, raw_task):
         _message(
             assessment.risk_codes,
             gap,
-            has_reports=bool(assessment.report_revisions),
+            has_reports=bool(assessment.report_facts),
             execution_state=assessment.execution_state,
         ),
         source_revision,

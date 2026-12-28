@@ -14,9 +14,9 @@ from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
 from .process_action_context import PREVIEW_SCOPE, action_preview, admit_preview, confirmed_body
-from .process_file_exports import process_file_export, process_file_export_preview, process_file_template
-from .read_context import current_snapshot_time, unbound_snapshot
+from .process_file_exports import process_file_export, process_file_template
 from .request_json import read_upload_file, read_upload_form
+from .request_params import current_snapshot_time
 from .resource_action_context import import_issues_response, read_endpoint
 
 
@@ -48,7 +48,7 @@ def process_file_preview(kind):
     preview, extra = service.preview_import(kind, content, file_format=fmt, mode=mode, target_ref=target)
     body = preview.as_dict()
     data = action_preview(preview, body["operation"], kind=kind, extra=extra)
-    return query_success(data, unbound_snapshot(as_of), body["notices"])
+    return query_success(data, as_of)
 
 
 @read_endpoint
@@ -64,15 +64,12 @@ def process_file_confirm(kind):
     body = confirmed_body({"preview_ref", "discard_group_refs"})
     payload = body["input"]
     discard_refs = resource_refs(payload["discard_group_refs"], allow_empty=True)
+    preview = admit_preview(payload["preview_ref"], operation)
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
         action=operation,
-        context_ref=payload["preview_ref"],
-        normalized_input=payload,
-        admit_ticket=lambda: admit_preview(payload["preview_ref"], operation, body["write_token"]),
-        guard=lambda ticket: ticket.confirm_live(),
-        mutate=lambda preview: WorkbenchProcessFileService(g.db, current_app.logger).confirm_import(
-            preview, discard_group_refs=discard_refs, now=wall_clock(current_app)()
+        guard=lambda: preview,
+        mutate=lambda current_preview: WorkbenchProcessFileService(g.db, current_app.logger).confirm_import(
+            current_preview, discard_group_refs=discard_refs, now=wall_clock(current_app)()
         ),
     )
     return json_response(result)
@@ -84,8 +81,7 @@ def register_process_file_routes(bp):
         ("preview", process_file_preview, "POST"),
         ("import-errors", process_file_issues, "GET"),
         ("confirm", process_file_confirm, "POST"),
-        ("export-preview", process_file_export_preview, "POST"),
-        ("export", process_file_export, "GET"),
+        ("export", process_file_export, "POST"),
         ("template", process_file_template, "GET"),
     ):
         bp.add_url_rule(root + "/" + path, view_func=view, methods=[method])

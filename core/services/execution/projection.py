@@ -481,8 +481,8 @@ def project_execution(
 ):
     """No writes, synthesized reports, time-derived hours or scheduler invocations.
 
-    ``operation`` is the work ``reports`` are measured against: its ``operation_ref``, ``identity_active``, ``source``,
-    ``piece_id`` and ``batch_quantity``, such as a live operation row or the work a version's task row froze
+    ``operation`` is the work ``reports`` are measured against: its ``operation_ref``, ``identity_active``, ``source``
+    and ``batch_quantity``, such as a live operation row or the work a version's task row froze
     (``ledger_reader.project_archived_operation``)."""
     target, basis, gaps = operation_target(operation)
     totals = report_totals(reports, operation["source"])

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 from core.models.enums import MERGE_MODE_LABELS
+from core.models.resource_capabilities import skills_are_declared
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.services.workbench.facts.table_columns import index_columns
 from core.services.workbench.facts.table_index import ResourceTableIndex
@@ -421,6 +422,11 @@ class ResourceTableRow:
         kind, codes = _RELATION_CODES[column](self.facts, self.code)
         records = self.facts.metrics.kind_records(kind)
         return [records[key]["name"] for key in codes]
+
+    def skills_declared(self) -> bool:
+        profile = self.facts.raw_lookup("operator_profiles", "operator_id").get(self.code)
+        has_skills = bool(self.facts.grouped("skills", "operator_id")[self.code])
+        return skills_are_declared(profile["skills_declared"] if profile else None, has_skills)
 
     def availability(self, metric):
         return self.facts.metrics.availability(self.code)[metric]

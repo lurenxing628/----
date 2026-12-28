@@ -1,4 +1,4 @@
-"""Event identities, factual range markers and service-owned trend connections.
+"""Event identities and factual range markers for history timelines and pair comparisons.
 
 Each projection has its read step beside it (``materialize_*``): the history read runs the read steps of the parts it
 projects under its read snapshot, seals the reader and only then projects."""
@@ -9,19 +9,15 @@ from typing import Optional
 from core.services.workbench.history_entries.conditions import (
     analyze_prepared_history_conditions,
     compare_history_configurations,
-    ensure_history_objective,
     materialize_history_conditions,
-    objective_comparison_state,
 )
 from core.services.workbench.history_entries.packets import (
     EmptyComparisonPacket,
     LightRunPacket,
     RunPacket,
-    TrialPacket,
 )
 from core.shared.local_datetime import LocalWindow
 
-from .metric_gate import gate_history_metric
 from .metrics import materialize_history_metrics, project_history_metrics
 
 _WINDOW_FIELDS = ("mode", "start", "end", "days", "anchor", "time_basis", "boundary", "state", "cohort")
@@ -42,7 +38,6 @@ def chronological_key(entry):
 
 def _navigation(reader, descriptor):
     refs, kind = descriptor["source"], descriptor["source_kind"]
-    packet = reader.metric_packet(descriptor)
     result = []
 
     def add(label, view, context, present):
@@ -58,6 +53,7 @@ def _navigation(reader, descriptor):
         )
 
     if kind in ("run", "candidate_adoption"):
+        packet = reader.metric_packet(descriptor)
         # Runs are permanent; a run reference in a verified catalog entry always opens.
         add("查看原排产", "run", {"run_ref": refs["run_ref"]}, True)
         has_candidate = isinstance(packet, (RunPacket, LightRunPacket)) and packet.candidate_ref is not None
@@ -68,11 +64,12 @@ def _navigation(reader, descriptor):
             refs["run_ref"] and refs["candidate_ref"] and has_candidate,
         )
     elif kind == "trial_adoption":
+        # Trial adoption catalog entries are verified permanent records; avoid triggering archive deserialization.
         add(
             "查看原试调",
             "trial",
             {"scenario_ref": refs["scenario_ref"]},
-            refs["scenario_ref"] and isinstance(packet, TrialPacket),
+            bool(refs["scenario_ref"]),
         )
     if kind != "run":
         # Formal version identity comes from the saved binding, never the current plan.
@@ -85,7 +82,7 @@ def _extract_range_facts(metrics):
         key: {
             field: metrics[key][field]
             for field in (
-                "value",
+                "value_us",
                 "known_subtotal",
                 "state",
                 "known_count",
@@ -108,11 +105,46 @@ def _capacity_query(query):
 
 def materialize_entry(reader, descriptor, query, *, with_range_facts):
     """Read what ``project_entry`` projects ``descriptor`` from (its navigation reads the same packet)."""
-    materialize_history_metrics(reader, descriptor, _capacity_query(query) if with_range_facts else query)
+    effective_query = _capacity_query(query) if with_range_facts else query
+    if descriptor["source_kind"] == "trial_adoption":
+        superset_keys = None if with_range_facts else _capacity_query(query)["metric_keys"]
+        if (
+            reader.lookup_cached_trial_metrics(
+                descriptor["source"]["scenario_ref"],
+                query["resource_window_days"],
+                effective_query["metric_keys"],
+                superset_keys=superset_keys,
+            )
+            is not None
+        ):
+            return
+    materialize_history_metrics(reader, descriptor, effective_query)
 
 
 def project_entry(reader, descriptor, query, *, range_facts):
-    if range_facts is not None:
+    if descriptor["source_kind"] == "trial_adoption":
+        scenario_ref = descriptor["source"]["scenario_ref"]
+        days = query["resource_window_days"]
+        if range_facts is not None:
+            cap_query = _capacity_query(query)
+            raw = reader.lookup_cached_trial_metrics(scenario_ref, days, cap_query["metric_keys"])
+            if raw is None:
+                raw = project_history_metrics(reader, descriptor, cap_query)
+                reader.store_cached_trial_metrics(scenario_ref, days, cap_query["metric_keys"], raw)
+            projected = {**raw, "metrics": {key: raw["metrics"][key] for key in query["metric_keys"]}}
+            range_facts[descriptor["entry_ref"]] = _extract_range_facts(raw["metrics"])
+        else:
+            raw = reader.lookup_cached_trial_metrics(
+                scenario_ref,
+                days,
+                query["metric_keys"],
+                superset_keys=_capacity_query(query)["metric_keys"],
+            )
+            if raw is None:
+                raw = project_history_metrics(reader, descriptor, query)
+                reader.store_cached_trial_metrics(scenario_ref, days, query["metric_keys"], raw)
+            projected = raw
+    elif range_facts is not None:
         raw = project_history_metrics(reader, descriptor, _capacity_query(query))
         projected = {**raw, "metrics": {key: raw["metrics"][key] for key in query["metric_keys"]}}
         range_facts[descriptor["entry_ref"]] = _extract_range_facts(raw["metrics"])
@@ -167,15 +199,20 @@ def range_changed(before, after, capacity_before, capacity_after):
     return capacity_before != capacity_after
 
 
+def _entry_window_bounds(reader, descriptor, resource_window_days: int) -> LocalWindow:
+    if descriptor["source_kind"] == "trial_adoption":
+        cached = reader.cached_trial_window(descriptor["source"]["scenario_ref"])
+        if cached is not None:
+            return cached
+    return reader.window_bounds(reader.metric_packet(descriptor), resource_window_days)
+
+
 def _shared_window(query, *, descriptor, reader) -> Optional[LocalWindow]:
     if reader.common_window is not None:
         return reader.common_window
     if descriptor is None:
         return None
-    return reader.window_bounds(
-        reader.metric_packet(descriptor),
-        query["resource_window_days"],
-    )
+    return _entry_window_bounds(reader, descriptor, query["resource_window_days"])
 
 
 def _comparison_packets(reader, before_descriptor, after_descriptor):
@@ -257,133 +294,26 @@ def condition_pair(
     )
 
 
-def _same_comparison_baseline(before, after):
-    if "comparison_baseline" not in before and "comparison_baseline" not in after:
-        return True
-    if "comparison_baseline" not in before or "comparison_baseline" not in after:
-        return False
-    return before["comparison_baseline"] is not None and before["comparison_baseline"] == after["comparison_baseline"]
-
-
-def _observed_connection(before, after):
-    return (
-        before["value"] is not None
-        and after["value"] is not None
-        and before["state"] in ("complete", "partial", "not_applicable")
-        and after["state"] in ("complete", "partial", "not_applicable")
-        and all(before[key] is not None and before[key] == after[key] for key in ("unit", "metric_version", "scope"))
-        and _same_comparison_baseline(before, after)
-    )
-
-
-def _digest_condition_states(reader, reference_descriptor, after_descriptor, query, window):
-    """A trend point's condition and objective states when the saved digests decide them, else None: two saved
-    window-independent digests that differ decide it; equal ones with the two default-window digests (each entry's own
-    default window's conditions) decide it when both default windows are the one the detail compares (``window``). An
-    entry saves that digest only while its outside facts are its protecting ones whatever the scans consult
-    (``extract_entry_condition_digests``), so with both saved the union the detail reads adds nothing on either side;
-    otherwise that window projects in full."""
-    pair = (reference_descriptor, after_descriptor)
-    statics = [descriptor["static_condition_digest"] for descriptor in pair]
-    windowed = [descriptor["default_7d_calendar_digest"] for descriptor in pair]
-    default_windows = (
-        reader.common_window is None
-        and query["resource_window_days"] == 7
-        and all(reader.window_bounds(reader.metric_packet(descriptor), 7) == window for descriptor in pair)
-    )
-    if None not in statics and (statics[0] != statics[1] or default_windows and None not in windowed):
-        state = "equal" if statics[0] == statics[1] and windowed[0] == windowed[1] else "different"
-        return state, objective_comparison_state(reference_descriptor["objective"], after_descriptor["objective"])
-    return None
-
-
-def materialize_trend_gate(reader, reference_descriptor, after_descriptor, query):
-    """Read what ``_trend_condition_gate`` compares a trend point over when the saved digests leave it open."""
-    if reference_descriptor is None:
-        return
-    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
-    if _digest_condition_states(reader, reference_descriptor, after_descriptor, query, window) is None:
-        _materialize_analyzed_pair(reader, reference_descriptor, after_descriptor, window)
-
-
-def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query, cache):
-    """A trend point's condition state, the detail's for the same window (``_analyzed_condition_pair``) unless the
-    saved digests decide it (``_digest_condition_states``)."""
-    if reference_descriptor is None:
-        return "unknown", "unknown"
-    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
-    decided = _digest_condition_states(reader, reference_descriptor, after_descriptor, query, window)
-    if decided is not None:
-        return decided
-    before_side, after_side, cond_analysis = _analyzed_condition_pair(
-        reader, reference_descriptor, after_descriptor, window, cache
-    )
-    objective_state = objective_comparison_state(
-        ensure_history_objective(before_side["prepared"]),
-        ensure_history_objective(after_side["prepared"]),
-    )
-    return cond_analysis["state"], objective_state
-
-
-def trend_projection(
-    reader, entries, descriptors, reference, reference_descriptor, query, definitions, cache, *, range_facts
-):
-    points, previous, previous_allowed = [], None, {}
+def trend_projection(entries, *, range_facts):
+    points, previous = [], None
     for entry in sorted(entries, key=chronological_key):
-        state, allowed = "not_compared", {}
-        if query["comparison"] == "same_conditions":
-            state, objective_state = _trend_condition_gate(
-                reader,
-                reference_descriptor,
-                descriptors[entry["entry_ref"]],
-                query,
-                cache,
-            )
-            for key in query["metric_keys"]:
-                allowed[key] = (
-                    reference is not None
-                    and gate_history_metric(
-                        definitions[key],
-                        reference["metrics"][key],
-                        entry["metrics"][key],
-                        production_state=state,
-                        objective_state=objective_state,
-                        window_comparable=window_comparable(reference, entry, definitions[key]),
-                    )["state"]
-                    == "comparable"
-                )
-        else:
-            allowed = {key: True for key in query["metric_keys"]}
-        connections = {
-            key: bool(
-                previous is not None
-                and previous["occurred_at"] is not None
-                and entry["occurred_at"] is not None
-                and previous_allowed.get(key)
-                and allowed[key]
-                and _observed_connection(previous["metrics"][key], entry["metrics"][key])
-            )
-            for key in query["metric_keys"]
-        }
         points.append(
             {
-                key: entry[key]
-                for key in ("entry_ref", "occurred_at", "time_basis", "label", "state", "metrics", "scope")
+                **{
+                    key: entry[key]
+                    for key in ("entry_ref", "occurred_at", "time_basis", "label", "state", "metrics", "scope")
+                },
+                "resource_window": entry["reading_context"]["resource_window"],
+                "range_changed": previous is not None
+                and range_changed(
+                    previous,
+                    entry,
+                    range_facts[previous["entry_ref"]],
+                    range_facts[entry["entry_ref"]],
+                ),
             }
         )
-        points[-1].update(
-            resource_window=entry["reading_context"]["resource_window"],
-            range_changed=previous is not None
-            and range_changed(
-                previous,
-                entry,
-                range_facts[previous["entry_ref"]],
-                range_facts[entry["entry_ref"]],
-            ),
-            condition_state=state,
-            connections=connections,
-        )
-        previous, previous_allowed = entry, allowed
+        previous = entry
     return {"point_scope": "current_page", "order": "asc", "points": points}
 
 

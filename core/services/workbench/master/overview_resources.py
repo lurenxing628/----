@@ -8,9 +8,8 @@ from core.models.duration import us_to_days
 from core.models.enums import MERGE_MODE_LABELS, OP_TYPE_CATEGORY_LABELS, RESOURCE_STATUS_LABELS
 from core.models.resource_capabilities import machine_type_index, skills_are_declared, supports_source
 from core.models.workbench_resource_status import SPECIAL_INACTIVE_REASONS, reasoned_resource_state, table_status_label
-from core.shared.strict_parse import is_stored_number
 
-from .overview_graph import KINDS, text
+from .overview_graph import KINDS
 
 if TYPE_CHECKING:
     from .overview_graph import MasterOverviewGraph
@@ -102,15 +101,10 @@ def _material(graph: MasterOverviewGraph, entity, row):
         if not isinstance(row[name], str) or not row[name].strip():
             graph.issue(entity, "material." + name, label + "未填写", "这条物料的" + label + "未填写，请补充。")
     value = row["stock_qty"]
-    valid = is_stored_number(value)
+    valid = value is not None
     graph.field(entity, "库存数量", value, valid=valid)
     if not valid:
-        evidence = (
-            "库存数量还没有填写，请填写有效数量，可填 0。"
-            if value is None or value == ""
-            else "库存数量填的是「" + text(value) + "」，请填写有效数量，可填 0。"
-        )
-        graph.issue(entity, "material.stock", "库存数量待核对", evidence)
+        graph.issue(entity, "material.stock", "库存数量待核对", "库存数量还没有填写，请填写有效数量，可填 0。")
 
 
 def resource_links(graph: MasterOverviewGraph):

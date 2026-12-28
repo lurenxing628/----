@@ -1,54 +1,15 @@
 """Snapshot-local route dependencies and final execution facts for one report command.
 
 Routes and external contexts are batch-preloaded inside the ledger read snapshot via ``preload_batches``,
-``read_routes``, or ``prepare`` before building route graphs."""
+``read_routes``, or ``prepare`` before building routes."""
 
 from collections import defaultdict
 
 from core.models.external_context import require_context
-from core.models.workbench_execution_input import MAX_OPERATIONS, reject
-from core.models.workbench_piece_adoption import PieceAdoptionBlocked
+from core.models.workbench_execution_input import MAX_OPERATIONS
 from core.services.execution.ledger_reader import project_loaded_fact_map
-from core.services.workbench.facts.piece_scope import batch_piece_work
 from data.repositories.batch_external_context_repo import BatchExternalContextRepository
 from data.repositories.workbench_report_validation_repo import WorkbenchReportValidationRepository
-
-
-def _predecessors(rows):
-    """``rows`` 是按 ``(seq, id)`` 排好的整批工序行。"""
-    mixed = any(row["piece_id"] is None for row in rows) and any(row["piece_id"] is not None for row in rows)
-    if mixed:
-        first = rows[0]
-        try:
-            works = batch_piece_work(first["batch_id"], rows, first["batch_quantity"])
-        except PieceAdoptionBlocked:
-            reject("共同工序和分件工序的关系不完整，请先核对工艺，未修改报工。", "execution_dependencies_unproven", 409)
-        return {work.op_id: work.predecessor_op_ids for work in works}
-    # Legacy piece-only routes can be heterogeneous; each piece keeps its own chain, already in sequence order.
-    chains, result = defaultdict(list), {}
-    for row in rows:
-        chains[row["piece_id"]].append(row)
-    for chain in chains.values():
-        previous = ()
-        for row in chain:
-            result[row["id"]] = previous
-            previous = (row["id"],)
-    return result
-
-
-def _reachable(graph, ref):
-    return sorted(_reachable_from(graph, graph[ref]))
-
-
-def _reachable_from(graph, pending):
-    """Walk a set of starting edges once, without retaining per-root closures."""
-    result, pending = set(), list(pending)
-    while pending:
-        current = pending.pop()
-        if current not in result:
-            result.add(current)
-            pending.extend(graph[current])
-    return result
 
 
 class ReportDependencies:
@@ -59,6 +20,7 @@ class ReportDependencies:
         self.repo = WorkbenchReportValidationRepository(ledger_scope.conn)
         self._route_rows = {}
         self.routes = {}
+        self._route_positions = {}
         self.projected = projected
         self.merged = {}
         self.sequences = {}
@@ -96,23 +58,18 @@ class ReportDependencies:
         refs = sorted({row["operation_ref"] for rows in routes for row in rows} - loaded)
         reader = self.ledger_scope.reader
         for start in range(0, len(refs), MAX_OPERATIONS):
-            reader.load(self.ledger_scope, refs[start : start + MAX_OPERATIONS])
+            reader.load(self.ledger_scope, refs[start : start + MAX_OPERATIONS], include_history=False)
 
     def _route(self, batch_id):
         if batch_id in self.routes:
             return self.routes[batch_id]
         rows, contexts = self._route_rows[batch_id]
-        refs = {row["id"]: row["operation_ref"] for row in rows}
-        # 按 (seq, id) 行序建图：前序工序的顺序号更小，键序即拓扑序，报工核对可单趟正向遍历。
-        predecessors = _predecessors(rows)
-        parents = {refs[row["id"]]: [refs[prior] for prior in predecessors[row["id"]]] for row in rows}
-        children = {ref: [] for ref in parents}
-        for ref, values in parents.items():
-            for prior in values:
-                children[prior].append(ref)
+        # rows 已按 (seq, id) 排好序：直接形成整批线性工艺路线，报工核对可单趟正向滚动。
+        route = tuple(row["operation_ref"] for row in rows)
         self._merged_contexts(rows, contexts)
-        self.routes[batch_id] = parents, children
-        return parents, children
+        self.routes[batch_id] = route
+        self._route_positions[batch_id] = {ref: idx for idx, ref in enumerate(route)}
+        return route
 
     def _merged_contexts(self, rows, contexts):
         external = {row["id"]: row for row in rows if row["source"] == "external"}
@@ -121,20 +78,23 @@ class ReportDependencies:
                 continue
             op = external[context["operation_id"]]
             require_context(context, operation_id=op["id"], part_no=op["part_no"], sequence=op["seq"])
-            self.merged[op["operation_ref"]] = (op["batch_id"], op["piece_id"], context["group_ref"])
+            self.merged[op["operation_ref"]] = (op["batch_id"], context["group_ref"])
             self.sequences[op["operation_ref"]] = op["seq"]
             self.cycles[self.merged[op["operation_ref"]]].append(op["operation_ref"])
 
     def relatives(self, operation, *, predecessors=False):
         """Cycle members are peers; retain transitive dependencies outside the cycle."""
-        parents, children = self._route(operation["batch_id"])
-        ref = operation["operation_ref"]
-        scope = operation["batch_id"], ref
+        batch_id, ref = operation["batch_id"], operation["operation_ref"]
+        route = self._route(batch_id)
+        scope = batch_id, ref
         if self._relative_scope != scope:
             self._relative_scope, self._relative_rows = scope, {}
         if predecessors not in self._relative_rows:
-            reachable = _reachable(parents if predecessors else children, ref)
-            self._relative_rows[predecessors] = [other for other in reachable if not self.same_merged_cycle(ref, other)]
+            idx = self._route_positions[batch_id][ref]
+            reachable = route[:idx] if predecessors else route[idx + 1 :]
+            self._relative_rows[predecessors] = [
+                other for other in sorted(reachable) if not self.same_merged_cycle(ref, other)
+            ]
         return self._relative_rows[predecessors]
 
     def prepare(self, operations):
@@ -143,12 +103,26 @@ class ReportDependencies:
             batches[operation["batch_id"]].add(operation["operation_ref"])
         self.preload_batches(batches)
         refs, cycles = set(), set()
+        single_batch = len(batches) == 1
         for batch_id, roots in batches.items():
-            parents, children = self._route(batch_id)
-            if not roots.issubset(parents):
-                reject("原工序不在当前工艺中，未修改报工。", "execution_dependencies_unproven", 409)
-            for graph in (parents, children):
-                refs.update(_reachable_from(graph, (other for ref in roots for other in graph[ref])))
+            route = self._route(batch_id)
+            if single_batch and len(roots) == 1:
+                root = next(iter(roots))
+                idx = self._route_positions[batch_id][root]
+                pred_reach = route[:idx]
+                succ_reach = route[idx + 1 :]
+                refs.update(pred_reach)
+                refs.update(succ_reach)
+                self._relative_scope = (batch_id, root)
+                self._relative_rows = {
+                    True: [other for other in sorted(pred_reach) if not self.same_merged_cycle(root, other)],
+                    False: [other for other in sorted(succ_reach) if not self.same_merged_cycle(root, other)],
+                }
+            elif len(roots) == 1:
+                root = next(iter(roots))
+                refs.update(other for other in route if other != root)
+            else:
+                refs.update(route)
             cycles.update(self.merged[ref] for ref in roots if ref in self.merged)
         for cycle in cycles:
             refs.update(self.cycles[cycle])
@@ -160,7 +134,7 @@ class ReportDependencies:
         for start in range(0, len(missing), MAX_OPERATIONS):
             # Preview/command already owns the snapshot; dependency reads do not issue edit tokens.
             reader = self.ledger_scope.reader
-            loaded = reader.load(self.ledger_scope, missing[start : start + MAX_OPERATIONS])
+            loaded = reader.load(self.ledger_scope, missing[start : start + MAX_OPERATIONS], include_history=False)
             self.projected.update(project_loaded_fact_map(loaded).by_ref)
 
     def projections(self, refs):
@@ -171,7 +145,7 @@ class ReportDependencies:
         return first in self.merged and self.merged[first] == self.merged.get(second)
 
     def cycle_peers(self, operation):
-        """同一合并外协周期（同批次、同组、同分件）的其他成员，按工序顺序。"""
+        """同一合并外协周期（同批次、同组）的其他成员，按工序顺序。"""
         self._route(operation["batch_id"])
         ref = operation["operation_ref"]
         if ref not in self.merged:

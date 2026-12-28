@@ -15,7 +15,7 @@ core/models/enums.py，报工状态与资料完整性见 core/services/workbench
 # ============================================================
 
 #: 需求数量依据、执行数量依据。WorkbenchTerms.effort_quantity_bases（契约钉住）。
-EFFORT_QUANTITY_BASIS_LABELS = {"piece": "分件工序数量", "batch": "批次目标数量", "unknown": "数量待确认"}
+EFFORT_QUANTITY_BASIS_LABELS = {"batch": "批次目标数量", "unknown": "数量待确认"}
 #: 准备状态。WorkbenchTerms.setup_states（契约钉住）。
 SETUP_STATE_LABELS = {
     "pending": "尚需准备",

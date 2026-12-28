@@ -11,26 +11,11 @@ from data.repositories.external_group_repo import ExternalGroupRepository
 from data.repositories.part_operation_repo import PartOperationRepository
 
 
-def effective_member_supplier(op, group):
-    """成员离段前实际生效的供应商：merged 段认段头权威供应商，其余认本序供应商。"""
-    return group["supplier_id"] if group["merge_mode"] == "merged" else op["supplier_id"]
-
-
-def _detach_fields(op, group):
-    """成员离开 ``group`` 时写的字段：清空所属段；解绑前的有效供应商与本序不同才一并写入。"""
-    supplier_id = effective_member_supplier(op, group)
-    return (
-        {"ext_group_id": None}
-        if op["supplier_id"] == supplier_id
-        else {"ext_group_id": None, "supplier_id": supplier_id}
-    )
-
-
-def detach_group_members(conn, operations, *, groups_by_id):
-    """先解绑离段或转段成员，保留其解绑前的有效供应商。"""
+def detach_group_members(conn, operations):
+    """先解绑离段或转段成员。"""
     op_repo = PartOperationRepository(conn)
     for op in operations:
-        op_repo.update_fields_by_id(op["id"], _detach_fields(op, groups_by_id[op["ext_group_id"]]))
+        op_repo.update_fields_by_id(op["id"], {"ext_group_id": None})
 
 
 def update_merged_group_header(conn, group_id, changes, *, supplier_id, active_members):
@@ -79,18 +64,13 @@ def require_discarded(refs, groups):
 
 
 def discard_groups(conn, part_no, groups, operations):
-    """Dissolve ``groups``: detach every member among ``operations`` (preserving its effective supplier), then delete
-    the groups."""
+    """Dissolve ``groups``: detach every member among ``operations``, then delete the groups."""
     if not groups:
         return
-    groups_by_id = {group["group_id"]: group for group in groups}
-    detach_group_members(
-        conn,
-        (op for op in operations if op["ext_group_id"] in groups_by_id),
-        groups_by_id=groups_by_id,
-    )
+    group_ids = {group["group_id"] for group in groups}
+    detach_group_members(conn, (op for op in operations if op["ext_group_id"] in group_ids))
     group_repo = ExternalGroupRepository(conn)
-    for group_id in groups_by_id:
+    for group_id in group_ids:
         group_repo.delete_for_part(part_no, group_id)
 
 

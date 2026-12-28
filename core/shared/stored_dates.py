@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
-from decimal import Decimal
-from typing import Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from core.errors import ValidationError
+
+if TYPE_CHECKING:
+    from core.models.exact_qty import ExactQty
 
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _OPTIONAL_ISO_DATETIME_RE = re.compile(
@@ -79,12 +81,12 @@ def stored_date(value: object) -> Optional[str]:
 
 
 def accumulate_arrival_day(
-    current: Optional[Decimal], raw_date: object, quantity: object, day: str
-) -> Optional[Decimal]:
+    current: Optional[ExactQty], raw_date: object, qty: ExactQty, day: str
+) -> Optional[ExactQty]:
     """Accumulate one arrival row's ``<= day`` quantity onto ``current``; an invalid date poisons the total to ``None``."""
     if current is None or stored_day(raw_date) is None:
         return None
-    return current + Decimal(str(quantity)) if cast(str, raw_date) <= day else current
+    return current + qty if cast(str, raw_date) <= day else current
 
 
 def stored_local_iso_datetime(

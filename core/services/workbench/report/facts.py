@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import AbstractSet, Dict, Mapping, Optional
 
-from core.models.content import content_text
 from core.models.resource_identity import resource_display_label
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ProductionReport
@@ -120,14 +119,13 @@ class WorkbenchReportFacts:
         plan_context: PlanReadContext,
         scope,
         *,
-        bind_snapshot,
         include_choices: bool,
         revisions: Dict[str, int],
         include_history: bool = False,
         check_records_export_limit: bool = False,
         operation_ref=None,
     ):
-        """读事务内：续绑快照、核对范围、读对照工序的计划基准行、有界装载原始报工，并读出它们用到的资源身份。
+        """读事务内：核对范围、读对照工序的计划基准行、有界装载原始报工，并读出它们用到的资源身份。
 
         分析范围是当前正式计划 V 的对照工序（见 ``WorkbenchReportFactsRepository``）：计划起止、计划资源和完工偏差
         都按每道工序在 V 及以前最新一次计划安排，重排沿用实际和批次整批结案退出都不抹掉原计划基准。
@@ -138,16 +136,7 @@ class WorkbenchReportFacts:
         version = resolution.version
         ledger_reader = ExecutionLedgerService(self.conn, current_plan_provider=None)
         with ledger_reader.read_snapshot(plan_catalog=plan_context.catalog) as ledger_scope:
-            # 正式计划、批次工序与报工台账各表的写入均由触发器推进 REPORT_SOURCE_KEYS 中的来源修订：指纹只绑计划编号与来源修订。
-            fingerprint = content_text(
-                {
-                    "plan_ref": scope.plan_ref,
-                    "revisions": revisions,
-                }
-            )
-            # 续绑核对在前：旧票换了计划版本或改了范围一律先报数据已更新；再核对选的是不是当前正式计划，
-            # 再拦手填超过 62 天的完工日、核对筛选记录，都在读明细之前。
-            bind_snapshot(scope.scope(), fingerprint)
+            # 核对当前正式计划、手填 62 天上限与筛选记录均在读明细之前。
             require_current_official(plan)
             if scope.finish_days is not None:
                 ensure_report_date_range_within_limit(*scope.finish_days)
@@ -267,7 +256,6 @@ class WorkbenchReportFacts:
             "resources": resources,
             "choice_resources": choice_resources,
             "export_row_count": export_row_count,
-            "fingerprint": fingerprint,
             "revisions": dict(revisions),
         }
 
@@ -309,6 +297,5 @@ def project_report_facts(read):
         "resource_directory": directory,
         "choices": choices,
         "export_row_count": read["export_row_count"],
-        "fingerprint": read["fingerprint"],
         "revisions": MappingProxyType(read["revisions"]),
     }
