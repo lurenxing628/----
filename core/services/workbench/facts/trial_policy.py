@@ -203,23 +203,16 @@ def admit_draft_header(raw):
 
 
 def load_draft_admission_head(repo, draft_ref):
-    """Fixed narrow point-read of one draft's head row with only its admission decoded (no ``validation_json``)."""
+    """Fixed narrow point-read of one draft's head row with its admission decoded."""
     return admit_draft_header(repo.draft_admission_header(draft_ref))
 
 
-def load_draft_head(raw):
-    """Decode one already-fetched full draft head row (scalar columns + ``admission_json`` + ``validation_json``)."""
-    head = admit_draft_header(raw)
-    head["validation"] = load_object(head.pop("validation_json"))
-    return head
-
-
 def load_draft(repo, header, *, names: bool):
-    """(head, rows, source) of one draft whose full head row was already fetched, its source dispatched as
-    ``load_draft_source`` does: a candidate base's run archive is read before the draft's rows, what an official base's
-    version published once they are admitted (``_official_source``; ``names`` when the reading names the original
-    side)."""
-    head = load_draft_head(header)
+    """(head, rows, source) of one draft whose head row (with ``admission_json``) was already fetched, its source
+    dispatched as ``load_draft_source`` does: a candidate base's run archive is read before the draft's rows, what an
+    official base's version published once they are admitted (``_official_source``; ``names`` when the reading names
+    the original side)."""
+    head = admit_draft_header(header)
     document = head["admission"]["source"]
     if document["identity"]["kind"] == "candidate":
         # 候选运行记录自身的损坏与超限先于草稿行由读取方如实报出，不改说成草稿损坏。
@@ -247,7 +240,7 @@ def _admitted_draft_rows(repo, head) -> List[Dict[str, Any]]:
 
 def read_refresh_draft_spec(repo, header: Mapping[str, Any]) -> RefreshDraftSpec:
     """Point-read what refreshing the admitted draft ``header`` names keeps of its admission, then its net edits; a
-    candidate-rooted draft is rejected before any row is read (no ``validation_json``, whole admission or source), and
+    candidate-rooted draft is rejected before any row is read (no whole admission or source), and
     a draft holding no net edit (``_holds_no_net_edit``) reads no row at all."""
     stored = repo.draft_refresh_scalars(header["draft_ref"])
     if stored is None:

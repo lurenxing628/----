@@ -31,7 +31,6 @@ def external_group(judge, op, part_no):
         sequence=op["seq"],
         supplier_id=op["supplier_id"],
         batch_id=op["batch_id"],
-        piece_id=op["piece_id"],
     )
     if context is None:
         reject("trial_base_incomplete", problem)

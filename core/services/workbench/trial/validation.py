@@ -7,7 +7,6 @@ from datetime import datetime
 from functools import cached_property, partial
 from types import MappingProxyType
 from typing import (
-    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -46,7 +45,6 @@ from .effort import SlotWorkCache, WorkRejection, original_duration
 from .evaluate import Adjustment, EditedRow, EditPlan, OriginalInterval, SlotWork, slot_work
 from .execution_anchors import ExecutionAnchors, PausedRemainder, resolve_execution_anchors
 from .materials import adoption_input, parse_trial_batch_ready_dates, trial_readiness_end
-from .piece_scope import TrialPieceWork, evaluate_trial_piece_scope
 from .protection import (
     TrialProtection,
     hold_window_override,
@@ -57,6 +55,7 @@ from .protection import (
     settle_row_identities,
 )
 from .topology import (
+    GroupKey,
     UnarrangedStartedNode,
     draft_predecessor_topology,
     source_group_keys,
@@ -64,9 +63,6 @@ from .topology import (
     unarranged_started_successors,
 )
 from .work_scope import TrialLiveWork
-
-if TYPE_CHECKING:
-    from core.models.workbench_piece_adoption import PieceAdoptionScope
 
 
 @dataclass(frozen=True)
@@ -80,7 +76,6 @@ class TrialEvaluation:
     active_rows: Tuple[Dict[str, Any], ...]
     active_refs: FrozenSet[str]
     effective_refs: FrozenSet[str]
-    piece_work: Optional[TrialPieceWork]
     live_work: TrialLiveWork
     run_input: AdmittedRunInput
     held: RetainedArrangements
@@ -98,12 +93,6 @@ class TrialEvaluation:
         """The public validation of ``issues``, built once: a draft write stores the document its response shows. A
         reader that rewrites it copies it first."""
         return validation(list(self.issues))
-
-    @cached_property
-    def piece_scope(self) -> Optional[PieceAdoptionScope]:
-        """The split scope of the selection the adoption writes (``SelectedScope.piece_scope``), built on its read: only
-        the adoption reads it; without a split batch there is none."""
-        return None if self.piece_work is None else self.piece_work.scope()
 
 
 _EMPTY_EDITED: Mapping[str, EditedRow] = MappingProxyType({})
@@ -154,7 +143,7 @@ class TrialValidator:
         self._frozen: Optional[Tuple[Any, ...]] = None
         self._protection_by_row_ref: Dict[str, Optional[Dict[str, Any]]] = {}
         # 本次核对唯一的工时准备：准入、估时、任务投影与需求账本都经它读取，每行每个计件量只准备一次。
-        self.prepared_slot_work = SlotWorkCache()
+        self.prepared_slot_work = SlotWorkCache(self.origin.source_execution)
 
     def evaluate(self, *, edited: Mapping[str, EditedRow] = _EMPTY_EDITED) -> TrialEvaluation:
         """Check the trial's rows against this transaction's live context (optionally with replayed edits)."""
@@ -285,14 +274,6 @@ class TrialValidator:
         base_issues.extend(unarranged_issues.values())
         inactive_unarranged = {ref for ref, found in unarranged_issues.items() if found["code"] == IDENTITY_CHANGED}
         effective_refs = self.origin.effective_refs(active_refs, inactive_unarranged)
-        # 资源与约束核对照常读整批结案的实绩行；分件完整性与前后关系只核仍有有效参与成员的参与批次，整批结案的批次不再排。
-        piece_work, piece_issues = evaluate_trial_piece_scope(
-            (row for row in active_rows if row["operation_ref"] in self.origin.participating_refs),
-            effective_refs,
-            self.live,
-            settings,
-            readiness_for,
-        )
         base_issues.extend(self.resolved.problems)
         predecessor_topology = draft_predecessor_topology(
             self.origin,
@@ -314,7 +295,6 @@ class TrialValidator:
             row_protections=row_protections,
             topology=predecessor_topology,
             base_issues=base_issues,
-            piece_issues=piece_issues,
         )
         unarranged_materials = check_unarranged_deferred_materials(
             self,
@@ -330,7 +310,6 @@ class TrialValidator:
             active_rows=active_rows,
             active_refs=active_refs,
             effective_refs=effective_refs,
-            piece_work=piece_work,
             live_work=self.live_work,
             run_input=hold.run_input,
             held=kept_held,
@@ -398,12 +377,10 @@ class TrialValidator:
 
     @cached_property
     def source_predecessors(self) -> Mapping[int, Sequence[str]]:
-        return (
-            source_predecessors(self.origin)[0] if self._predecessors_by_op_id is None else self._predecessors_by_op_id
-        )
+        return source_predecessors(self.origin) if self._predecessors_by_op_id is None else self._predecessors_by_op_id
 
     @cached_property
-    def source_group_keys(self) -> Mapping[str, Optional[Tuple[Any, Any, Any]]]:
+    def source_group_keys(self) -> Mapping[str, Optional[GroupKey]]:
         return source_group_keys(self.origin, self.rows)
 
     @cached_property

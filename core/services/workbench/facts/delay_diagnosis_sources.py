@@ -18,7 +18,6 @@ from core.infrastructure.wire_codec import (
     DELAY_MISSING_EFFORT,
     DELAY_MISSING_EXECUTION,
     DELAY_MISSING_RELEASE,
-    DELAY_MISSING_TOPOLOGY,
     DELAY_ROLE_ACTUAL,
     DELAY_ROLE_CONTINUATION,
     DELAY_ROLE_EXTERNAL,
@@ -35,7 +34,6 @@ from core.infrastructure.wire_codec import (
 from core.models.batch import RUSH_BATCH_PRIORITIES
 from core.models.calendar_periods import PeriodFactsCache
 from core.models.enums import RetentionReason, ScheduleBasisKind, SourceType
-from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.models.workbench_preflight import admit_run_window
 from core.models.workbench_run_effort import OperationEffort
 from core.shared.local_datetime import datetime_to_us, us_to_datetime
@@ -59,7 +57,6 @@ from .delay_diagnosis import (
     DelaySourceMember,
 )
 from .delivery_projection import DeliveryProjection, DeliveryRequest, DeliveryTask
-from .gantt_graph import frozen_process_relations
 from .history_documents import FrozenSegment
 from .plan_closeout import is_valid_completed_execution
 from .project_frame import ProjectFrame
@@ -105,9 +102,8 @@ def _day_start_us(day: date) -> int:
     return datetime_to_us(datetime.combine(day, time.min))
 
 
-def _op_label(seq: Any, process_label: Optional[str], piece_id: Optional[str] = None) -> str:
-    base = f"第{seq}序 {process_label or '工序'}"
-    return f"{base}（件 {piece_id}）" if piece_id else base
+def _op_label(seq: Any, process_label: Optional[str]) -> str:
+    return f"第{seq}序 {process_label or '工序'}"
 
 
 def _pause_release_us(paused_at_iso: Optional[str], last_seg_end_us: Optional[int]) -> Optional[int]:
@@ -181,26 +177,12 @@ def _node_role_from_run(
 def _merged_external_group_key_from_effort(
     source: str,
     effort: Optional[Mapping[str, Any]],
-    piece_id: Optional[str],
 ) -> Optional[str]:
     if source != SourceType.EXTERNAL.value or effort is None:
         return None
     if effort.get("external_merge_mode") == "merged" and effort.get("external_group_id"):
-        return f"{effort['external_group_id']}:{piece_id}"
+        return effort["external_group_id"]
     return None
-
-
-def run_process_relations(facts: Any) -> Tuple[Dict[str, List[str]], int]:
-    """Process predecessor refs for all archived operations of ``facts``."""
-    try:
-        relations = frozen_process_relations(
-            facts.tables["BatchOperations"],
-            facts.tables["Batches"],
-            facts.operation_refs,
-        )
-        return relations, 0
-    except PieceAdoptionBlocked:
-        return {}, DELAY_MISSING_TOPOLOGY
 
 
 def _expand_task_segments(
@@ -292,7 +274,7 @@ def _run_source_members(
             is_actual_op=op_ref in actual_op_refs,
         )
         segs_by_op[op_ref] = (specs, last_actual_end)
-        label = _op_label(task["sequence"], task.get("process_label"), task.get("piece_id"))
+        label = _op_label(task["sequence"], task.get("process_label"))
         for spec in specs:
             if spec.end_us <= spec.start_us:
                 continue
@@ -330,7 +312,7 @@ def _unarranged_actual_source_members(
         if not segments:
             continue
         op = facts.operation(op_ref)
-        label = _op_label(op["seq"], op["op_type_name"], op["piece_id"])
+        label = _op_label(op["seq"], op["op_type_name"])
         for start_dt, end_dt, machine, operator in segments:
             members.append(
                 DelaySourceMember(
@@ -403,7 +385,7 @@ def closed_out_actual_candidates(
         for task in tasks:
             op_ref = task.operation_ref
             op = facts.operation(op_ref)
-            label = _op_label(op["seq"], op["op_type_name"], op["piece_id"])
+            label = _op_label(op["seq"], op["op_type_name"])
             items.append(
                 (
                     task.finish_us,
@@ -431,12 +413,11 @@ def register_run_candidate_delay(
     closed_out_actuals_by_batch: Mapping[str, Sequence[Tuple[int, Mapping[str, Any]]]],
     occupied_by_op: Mapping[str, Sequence[Tuple[datetime, datetime, Dict[str, str], Dict[str, str]]]],
     efforts_by_op: Mapping[str, Mapping[str, Any]],
-    relations_cache: Tuple[Dict[str, List[str]], int],
+    relations: Mapping[str, Sequence[str]],
     key_by_ref: Mapping[Tuple[str, str], str],
     defer_reason_by_op_id: Mapping[int, str],
 ) -> None:
     """Register one run candidate's source & all its batches into ``diag_request``."""
-    relations, topo_missing = relations_cache
     covered_op_refs = {task["operation_ref"] for task in tasks}
     extra_members = _unarranged_actual_source_members(facts, occupied_by_op, covered_op_refs, key_by_ref=key_by_ref)
     members, segs_by_op = _run_source_members(
@@ -464,7 +445,7 @@ def register_run_candidate_delay(
         batch_tasks = tasks_by_batch.get(batch_ref, [])
         in_batch_ops = {task["operation_ref"] for task in batch_tasks}
         nodes: List[DelayNodeSpec] = []
-        missing_mask = topo_missing
+        missing_mask = 0
         for task in batch_tasks:
             op_ref = task["operation_ref"]
             row_ref = task["row_ref"]
@@ -486,7 +467,7 @@ def register_run_candidate_delay(
             first_start_us = None
             if execution is not None and execution.get("first_actual_start"):
                 first_start_us = datetime_to_us(datetime.fromisoformat(execution["first_actual_start"]))
-            pred_refs = tuple(relations.get(op_ref, ()))
+            pred_refs = tuple(relations[op_ref])
             gates = _run_node_gates(
                 ready_us=ready_us,
                 disp_row=disp_row,
@@ -498,7 +479,7 @@ def register_run_candidate_delay(
             )
             ext_ctx = facts.external_contexts.get(op["id"]) if op["source"] == SourceType.EXTERNAL.value else None
             group_key = (
-                f"{ext_ctx['group_ref']}:{op['piece_id']}"
+                ext_ctx["group_ref"]
                 if ext_ctx is not None and ext_ctx.get("merge_mode") == "merged" and ext_ctx.get("group_ref")
                 else None
             )
@@ -509,7 +490,7 @@ def register_run_candidate_delay(
             nodes.append(
                 DelayNodeSpec(
                     operation_ref=op_ref,
-                    label=_op_label(task["sequence"], task.get("process_label"), task.get("piece_id")),
+                    label=_op_label(task["sequence"], task.get("process_label")),
                     start_us=datetime_to_us(start_dt),
                     end_us=datetime_to_us(end_dt),
                     machine_key=key_by_ref.get(("machine", m_ref)) if m_ref else None,
@@ -552,7 +533,7 @@ def register_run_candidate_delay(
             if op_ref in in_batch_ops or op_ref in closed_out_refs:
                 continue
             op = facts.operation(op_ref)
-            label = _op_label(op["seq"], op["op_type_name"], op["piece_id"])
+            label = _op_label(op["seq"], op["op_type_name"])
             if op_ref in deferred_refs:
                 disp_row = disposition[op_ref]
                 deferred_ops.append(
@@ -665,7 +646,7 @@ def register_run_official_delay(
             nodes.append(
                 DelayNodeSpec(
                     operation_ref=op_ref,
-                    label=_op_label(task["sequence"], task.get("process_label"), task.get("piece_id")),
+                    label=_op_label(task["sequence"], task.get("process_label")),
                     start_us=datetime_to_us(start_dt),
                     end_us=datetime_to_us(end_dt),
                     machine_key=key_by_ref.get(("machine", m_ref)) if m_ref else None,
@@ -674,7 +655,7 @@ def register_run_official_delay(
                     urgent=urgent,
                     predecessor_op_refs=tuple(relations[op_ref]),
                     gates=(),
-                    group_key=_merged_external_group_key_from_effort(task["source"], eff, task.get("piece_id")),
+                    group_key=_merged_external_group_key_from_effort(task["source"], eff),
                     work_us=work_us,
                     first_start_us=first_start_us,
                     segments=segs,
@@ -692,7 +673,7 @@ def register_run_official_delay(
         deferred_ops = [
             {
                 "operation_ref": op_ref,
-                "label": _op_label(row["seq"], row["op_type_name"], row["piece_id"]),
+                "label": _op_label(row["seq"], row["op_type_name"]),
                 "reason": row["reason"],
                 "material_ready_date": None,
             }
@@ -853,7 +834,7 @@ def build_official_plan_diagnosis_frame(
                     )
                 )
         segs_by_op[op_ref] = tuple(specs)
-        label = _op_label(row["seq"], row["op_type_name"], row["piece_id"])
+        label = _op_label(row["seq"], row["op_type_name"])
         for spec in specs:
             if spec.end_us <= spec.start_us:
                 continue
@@ -876,7 +857,7 @@ def build_official_plan_diagnosis_frame(
         deferred_by_batch[drow["batch_ref"]].append(
             {
                 "operation_ref": drow["operation_ref"],
-                "label": _op_label(drow["seq"], drow["op_type_name"], drow["piece_id"]),
+                "label": _op_label(drow["seq"], drow["op_type_name"]),
                 "reason": drow["reason"],
                 "material_ready_date": None,
             }
@@ -920,7 +901,7 @@ def build_official_plan_diagnosis_frame(
             nodes.append(
                 DelayNodeSpec(
                     operation_ref=op_ref,
-                    label=_op_label(row["seq"], row["op_type_name"], row["piece_id"]),
+                    label=_op_label(row["seq"], row["op_type_name"]),
                     start_us=row["start_us"],
                     end_us=row["end_us"],
                     machine_key=row_m_ref,
@@ -929,7 +910,7 @@ def build_official_plan_diagnosis_frame(
                     urgent=urgent,
                     predecessor_op_refs=tuple(relations[op_ref]),
                     gates=(),
-                    group_key=_merged_external_group_key_from_effort(row["source"], eff, row["piece_id"]),
+                    group_key=_merged_external_group_key_from_effort(row["source"], eff),
                     work_us=work_us,
                     first_start_us=first_start_us,
                     segments=segs,
@@ -999,10 +980,10 @@ def _trial_live_calendar_encoder(live: Mapping[str, Any], *, needs_downtimes: bo
 def _trial_live_op_labels(live: Mapping[str, Any], origin: Any) -> Dict[str, str]:
     labels: Dict[str, str] = {}
     for op_ref, op in live["execution_operations"].items():
-        labels[op_ref] = _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id"))
+        labels[op_ref] = _op_label(op["seq"], op.get("op_type_name"))
     for op_ref, member in origin.unarranged.items():
         op = member["operation"]
-        labels.setdefault(op_ref, _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id")))
+        labels.setdefault(op_ref, _op_label(op["seq"], op.get("op_type_name")))
     return labels
 
 
@@ -1020,7 +1001,7 @@ def _trial_missing_ops(
     missing_refs = batch_member_refs - arranged_ops - (batch_member_refs & closed_out_refs)
     for op_ref in sorted(missing_refs):
         op = op_by_ref[op_ref]
-        label = _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id"))
+        label = _op_label(op["seq"], op.get("op_type_name"))
         if op_ref in deferred_refs:
             reason, ready_date = deferred_reason_and_date.get(op_ref, (None, None))
             deferred_ops.append(
@@ -1151,7 +1132,7 @@ def attach_trial_delay_diagnosis(
             arr = settled.arrangement if is_after else original["arrangement"]
             is_new = is_after and ("operation_effort" in arr)
             is_external = op["source"] != SourceType.INTERNAL.value
-            label = _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id"))
+            label = _op_label(op["seq"], op.get("op_type_name"))
             seg_specs: List[DelayNodeSegmentSpec] = []
             last_history_end_us: Optional[int] = None
             for seg_idx, (s_dt, e_dt, m_ref, o_ref) in enumerate(side.history_segments):
@@ -1251,9 +1232,7 @@ def attach_trial_delay_diagnosis(
             role = _trial_role(side.role, is_external=is_external, is_paused=is_paused)
             ext_group = original.get("external_group")
             group_key = (
-                f"{ext_group['group_ref']}:{op['piece_id']}"
-                if ext_group is not None and ext_group.get("merge_mode") == "merged"
-                else None
+                ext_group["group_ref"] if ext_group is not None and ext_group.get("merge_mode") == "merged" else None
             )
             work_us: Optional[int] = None
             if role in _PROVEN_WORK_ROLES and not is_external:
@@ -1342,7 +1321,7 @@ def attach_trial_delay_diagnosis(
                 if entry.operation_ref in covered_ops:
                     continue
                 op = entry.operation
-                label = _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id"))
+                label = _op_label(op["seq"], op.get("op_type_name"))
                 for s_dt, e_dt, m_ref, o_ref in entry.segments:
                     s_us, e_us = datetime_to_us(s_dt), datetime_to_us(e_dt)
                     if e_us <= s_us:
@@ -1419,7 +1398,7 @@ def attach_trial_delay_diagnosis(
                     op = op_by_ref[t_op_ref]
                     meta = _actual_meta(
                         t_op_ref,
-                        _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id")),
+                        _op_label(op["seq"], op.get("op_type_name")),
                         report_ref=_exit_report_ref(side_exec.get(t_op_ref)),
                     )
                 actual_candidates.append((dlv_task.finish_us, meta))

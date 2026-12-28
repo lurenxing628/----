@@ -14,7 +14,6 @@ from core.models.workbench_run_candidate import (
     RunCandidateReadScope,
     reject,
 )
-from core.services.workbench.facts.candidate_read_source import candidate_snapshot_identity
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
@@ -31,18 +30,18 @@ from core.services.workbench.run.candidates import (
 from web.api_responses import (
     encode_json_bytes,
     encode_object_with_preencoded_field,
-    query_success_issued_bytes,
-    query_success_issued_chunks,
+    query_success_bytes,
+    query_success_chunks,
 )
 from web.read_cache import CachedValue, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
-from .read_context import DeferredReadSnapshot, snapshot_binder
 from .request_json import single_value_arguments
+from .request_params import current_snapshot_time, parse_as_of
 from .run_decision import register_run_decision_routes
 
-WORKSPACE_ARGS = ("range_start", "range_end", "batch_ref", "sort", "order", "snapshot_ref")
+WORKSPACE_ARGS = ("range_start", "range_end", "batch_ref", "sort", "order")
 ARGUMENTS_REJECTED = "候选方案的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
 
 
@@ -70,17 +69,12 @@ def _scope(candidate_ref, scope_type=RunCandidateReadScope):
     )
 
 
-def candidate_response(token, run_read):
-    """候选读取一族（列表、工作区、身份、分析、采用历史、基准对照）共用一次解票的延迟快照。续读在读事务里查到永久对象后
-    即核票：列表在运行头后、工作区与基准对照在归属标量后直接做完整 ``bind``（范围全由请求给定），身份、分析与采用历史
-    先按已知范围早拒（``DeferredReadSnapshot.require_scope``）再核事实；首读过了 413 上限才签票。"""
-    snap = DeferredReadSnapshot(token)
-    data, snapshot = run_read(snap)
-    return query_success_issued_bytes(
+def candidate_response(run_read):
+    as_of = current_snapshot_time()
+    data = run_read()
+    return query_success_bytes(
         encode_json_bytes(data),
-        snapshot=snapshot,
-        as_of_text=snap.as_of_text,
-        issue_snapshot=snap.issue,
+        as_of,
         byte_limit=MAX_RESPONSE_BYTES,
         too_large_code="candidate_capacity_exceeded",
         too_large_message="这次要读的候选方案数据太多，请缩小筛选范围后点「刷新」。",
@@ -89,7 +83,7 @@ def candidate_response(token, run_read):
 
 @api_endpoint
 def run_candidate_list(run_ref):
-    single_value_arguments(("status", "sort", "order", "page", "size", "snapshot_ref"), message=ARGUMENTS_REJECTED)
+    single_value_arguments(("status", "sort", "order", "page", "size"), message=ARGUMENTS_REJECTED)
     scope = RunCandidateCatalogScope(
         run_ref,
         request.args.get("status", "all"),
@@ -98,23 +92,16 @@ def run_candidate_list(run_ref):
         _integer("page", "1"),
         _integer("size", "20"),
     )
-    return candidate_response(
-        request.args.get("snapshot_ref"),
-        lambda snap: WorkbenchRunCandidateQueryService(g.db).catalog(scope, bind_snapshot=snap.bind),
-    )
+    return candidate_response(lambda: WorkbenchRunCandidateQueryService(g.db).catalog(scope))
 
 
 @api_endpoint
 def run_candidate_workspace(candidate_ref):
     single_value_arguments(WORKSPACE_ARGS, message=ARGUMENTS_REJECTED)
+    as_of = current_snapshot_time()
     scope = _scope(candidate_ref)
-    token = request.args.get("snapshot_ref")
-    snap = DeferredReadSnapshot(token)
     store = CandidateStore(g.db)
     run_ref = store.candidate_run(candidate_ref)
-    identity = candidate_snapshot_identity(run_ref, candidate_ref)
-    # 永久候选归属不可变：一次完成续读范围与身份核验（409 先于 404），首读仅挂起待出口过字节上限后签票。
-    snap.bind(scope.scope(), identity)
 
     cache = get_read_cache(current_app)
     base_key = ("candidate_workspace_base", run_ref, candidate_ref)
@@ -123,10 +110,7 @@ def run_candidate_workspace(candidate_ref):
         if scope.batch_ref is not None and not store.has_admitted_batch(run_ref, scope.batch_ref):
             reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
 
-        def _load_base(
-            _ctx: Any,
-            _publish_binding: Any,
-        ) -> Tuple[CandidateWorkspaceSource, Dict[str, Any]]:
+        def _load_base(_ctx: Any) -> Tuple[CandidateWorkspaceSource, Dict[str, Any]]:
             return WorkbenchRunCandidateQueryService(g.db).load_workspace_source(candidate_ref)
 
         def _project_base(
@@ -160,11 +144,9 @@ def run_candidate_workspace(candidate_ref):
     base = cached.base
     data_without_graph = project_candidate_workspace_from_base(base, scope)
     chunks = encode_object_with_preencoded_field(data_without_graph, "gantt_graph", cached.gantt_graph_bytes)
-    return query_success_issued_chunks(
+    return query_success_chunks(
         chunks,
-        snapshot=snap.rebound,
-        as_of_text=snap.as_of_text,
-        issue_snapshot=snap.issue,
+        as_of,
         byte_limit=MAX_RESPONSE_BYTES,
         too_large_code="candidate_capacity_exceeded",
         too_large_message="这次要读的候选方案数据太多，请缩小筛选范围后点「刷新」。",
@@ -175,38 +157,30 @@ def run_candidate_workspace(candidate_ref):
 def run_candidate_baseline(candidate_ref):
     single_value_arguments(WORKSPACE_ARGS, message=ARGUMENTS_REJECTED)
     scope = _scope(candidate_ref, RunCandidateBaselineScope)
-    token = request.args.get("snapshot_ref")
-    return candidate_response(
-        token,
-        lambda snap: WorkbenchRunCandidateBaselineQueryService(g.db).baseline(
-            scope, bind_snapshot=snap.bind, continuation=token is not None
-        ),
-    )
+    return candidate_response(lambda: WorkbenchRunCandidateBaselineQueryService(g.db).baseline(scope))
 
 
 @api_endpoint
 def run_candidate_identity(candidate_ref):
-    single_value_arguments(("snapshot_ref",), message=ARGUMENTS_REJECTED)
-    token = request.args.get("snapshot_ref")
-    return candidate_response(
-        token,
-        lambda snap: WorkbenchRunCandidateQueryService(g.db).identity(
-            candidate_ref, bind_snapshot=snap.bind, require_scope=snap.require_scope, continuation=token is not None
-        ),
-    )
+    single_value_arguments((), message=ARGUMENTS_REJECTED)
+    return candidate_response(lambda: WorkbenchRunCandidateQueryService(g.db).identity(candidate_ref))
 
 
 @api_endpoint
 def run_candidate_export(candidate_ref):
-    single_value_arguments(WORKSPACE_ARGS + ("format",), message=ARGUMENTS_REJECTED)
-    fmt, token = request.args.get("format"), request.args.get("snapshot_ref")
-    if fmt not in ("csv", "xlsx") or not token:
-        reject("invalid_input", "没有选好导出格式，或数据已更新，没有开始下载。请点「刷新」后重新点「导出」。", 400)
-    scope = _scope(candidate_ref)
-    data, snapshot = WorkbenchRunCandidateQueryService(g.db).export_workspace(
-        scope, bind_snapshot=snapshot_binder(token)
+    single_value_arguments(WORKSPACE_ARGS + ("format", "as_of"), message=ARGUMENTS_REJECTED)
+    fmt = request.args.get("format")
+    if fmt not in ("csv", "xlsx"):
+        reject("invalid_input", "没有选好导出格式，没有开始下载。请重新点「导出」。", 400)
+    raw_as_of = request.args.get("as_of")
+    _, as_of_text = (
+        parse_as_of(raw_as_of)
+        if raw_as_of is not None
+        else (None, current_snapshot_time().isoformat(timespec="seconds"))
     )
-    download = write_run_candidate_export(data, snapshot, fmt)
+    scope = _scope(candidate_ref)
+    data = WorkbenchRunCandidateQueryService(g.db).export_workspace(scope)
+    download = write_run_candidate_export(data, as_of_text, fmt)
     try:
         response = send_file(
             download.stream,
@@ -218,7 +192,7 @@ def run_candidate_export(candidate_ref):
         response.headers["X-Workbench-Row-Count"] = str(download.row_count)
         response.headers["X-Workbench-Task-Count"] = str(data["task_count"])
         response.headers["X-Workbench-Candidate-Ref"] = candidate_ref
-        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        response.headers["X-Workbench-As-Of"] = as_of_text
         return response
     except BaseException:
         with suppress(OSError):
@@ -227,11 +201,8 @@ def run_candidate_export(candidate_ref):
 
 
 def _analysis_response(candidate_ref, reader):
-    single_value_arguments(("snapshot_ref",), message=ARGUMENTS_REJECTED)
-    return candidate_response(
-        request.args.get("snapshot_ref"),
-        lambda snap: reader(g.db, candidate_ref, bind_snapshot=snap.bind, require_scope=snap.require_scope),
-    )
+    single_value_arguments((), message=ARGUMENTS_REJECTED)
+    return candidate_response(lambda: reader(g.db, candidate_ref))
 
 
 @api_endpoint

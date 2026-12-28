@@ -53,8 +53,7 @@ _FROZEN_MESSAGES = {
 
 
 def _operation_label(op: Mapping[str, Any]) -> str:
-    suffix = f"（分件 {op['piece_id']}）" if op["piece_id"] else ""
-    return f"{op['batch_id']} · {op['seq']} {op['op_type_name']}{suffix}"
+    return f"{op['batch_id']} · {op['seq']} {op['op_type_name']}"
 
 
 def saved_scenario_execution(saved: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -189,7 +188,6 @@ def preparation_projection(
         (
             context["operation"]["batch_id"],
             records[ref]["external_group_id"],
-            context["operation"]["piece_id"],
             context["operation"]["seq"],
         )
         for ref, context in contexts.items()
@@ -225,7 +223,6 @@ def preparation_projection(
                 group_labels,
                 batch_id=op["batch_id"],
                 group_ref=None if runtime is None else runtime["external_group_id"],
-                piece_id=op["piece_id"],
             )
             value = _side_effort(
                 name,
@@ -246,7 +243,6 @@ def preparation_projection(
                 {
                     "operation_ref": ref,
                     "batch_ref": context["batch_ref"],
-                    "piece_id": op["piece_id"],
                     "sequence": op["seq"],
                     "batch_id": context["batch"]["batch_id"],
                     "process_label": op["op_type_name"],

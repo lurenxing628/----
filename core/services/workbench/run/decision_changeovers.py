@@ -126,31 +126,59 @@ class DecisionChangeovers:
             "type_label": task["process_type_label"],
         }
 
-    def _raw_events(self, key, side, *, machine_ref=None):
+    def _raw_events(self, key, side, *, machine_ref=None, sort_key: str = "next_start"):
         comp = self.source.computation_key(key)
-        events = self.events(comp)
-        if machine_ref is not None:
-            events = [value for value in events if value["machine_ref"] == machine_ref]
-        if not events:
+        scan = self.scan(comp)
+        raw_events = scan.raw_events()
+        if not raw_events:
             return []
-        # Ordering reads only the event and its next row's saved labels; the predecessor is read for the rows shown.
-        occupancy = self.source.side_occupancy(comp)
         result = []
-        for value in events:
-            current = occupancy.row(value["next_operation_ref"])
-            result.append(
-                {
-                    "event_ref": changeover_event_ref(side, value),
-                    "event_side": side,
-                    "machine_ref": value["machine_ref"],
-                    "machine_label": value["machine_label"],
-                    "next_start": value["next_start"],
-                    "next_batch_id": current["batch_label"],
-                    "_value": value,
-                    "_next": current,
-                    "_key": comp,
-                }
-            )
+        if sort_key == "next_start":
+            for event in raw_events:
+                m_ref = scan.event_machine_ref(event)
+                if machine_ref is not None and m_ref != machine_ref:
+                    continue
+                result.append(
+                    {
+                        sort_key: scan.event_next_start_us(event),
+                        "event_side": side,
+                        "_tie_key": (side, m_ref or "", event.sequence, event.previous_idx, event.current_idx),
+                        "_event": event,
+                        "_scan": scan,
+                        "_key": comp,
+                    }
+                )
+        elif sort_key == "machine_label":
+            for event in raw_events:
+                m_ref = scan.event_machine_ref(event)
+                if machine_ref is not None and m_ref != machine_ref:
+                    continue
+                result.append(
+                    {
+                        sort_key: scan.event_machine_label(event),
+                        "event_side": side,
+                        "_tie_key": (side, m_ref or "", event.sequence, event.previous_idx, event.current_idx),
+                        "_event": event,
+                        "_scan": scan,
+                        "_key": comp,
+                    }
+                )
+        else:
+            occupancy = self.source.side_occupancy(comp)
+            for event in raw_events:
+                m_ref = scan.event_machine_ref(event)
+                if machine_ref is not None and m_ref != machine_ref:
+                    continue
+                result.append(
+                    {
+                        sort_key: occupancy.row(scan.event_next_operation_ref(event))["batch_label"],
+                        "event_side": side,
+                        "_tie_key": (side, m_ref or "", event.sequence, event.previous_idx, event.current_idx),
+                        "_event": event,
+                        "_scan": scan,
+                        "_key": comp,
+                    }
+                )
         return result
 
     def _raw_overlaps(self, key, side, *, machine_ref):
@@ -190,16 +218,17 @@ class DecisionChangeovers:
 
     def _materialize_event(self, raw_event, *, window_bounds, include_drill: bool):
         source = self.source
-        value = raw_event["_value"]
+        comp = raw_event["_key"]
         side = raw_event["event_side"]
-        current = raw_event["_next"]
+        value = raw_event["_scan"].materialize_event(raw_event["_event"])
+        current = source.side_occupancy(comp).row(value["next_operation_ref"])
         # A predecessor no row holds is archived historical work (closed-out or unscheduled paused/WIP): show the
         # labels the run saved with it and leave its Gantt drill unset.
         unarranged = value["previous_row_ref"] is None
-        previous = self._endpoint_task(raw_event["_key"], value["previous_operation_ref"], value["previous_row_ref"])
+        previous = self._endpoint_task(comp, value["previous_operation_ref"], value["previous_row_ref"])
         row = {
             **value,
-            "event_ref": raw_event["event_ref"],
+            "event_ref": changeover_event_ref(side, value),
             "event_side": side,
             "predecessor_outside_window": local_time(value["previous_start"]) < window_bounds[0],
             "data_gaps": []
@@ -261,12 +290,13 @@ class DecisionChangeovers:
 
     def _sorted_events(self, filters):
         machine_ref = filters["machine_ref"]
+        sort_key = filters["sort"]
         raw_rows = [
             row
             for key, side in self._filtered_sides(filters)
-            for row in self._raw_events(key, side, machine_ref=machine_ref)
+            for row in self._raw_events(key, side, machine_ref=machine_ref, sort_key=sort_key)
         ]
-        return _sort_changeover_rows(raw_rows, filters, tie_key=lambda item: item["event_ref"])
+        return _sort_changeover_rows(raw_rows, filters, tie_key=lambda item: item["_tie_key"])
 
     def _materialized(self, rows, *, include_drill: bool):
         window_bounds = self.source.window_bounds

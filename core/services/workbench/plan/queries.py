@@ -167,7 +167,7 @@ class OfficialGanttGraphInputs:
     def project(self) -> Dict[str, Any]:
         relations = read_stored_json(self.raw_relations, dict)
         critical_edges = read_stored_json(self.raw_critical_edges, list)
-        frozen_by_op = group_frozen_segments(self.frozen_rows)
+        frozen_by_op = group_frozen_segments(self.frozen_rows) if self.include_reservations else {}
         return project_official_gantt_graph(
             self.rows,
             relations=relations,
@@ -200,9 +200,13 @@ def read_official_gantt_graph_inputs(
     )
     raw_relations = archive.get_version_relations_json(version)
     frozen_rows = (
-        archive.list_frozen_segments(version)
-        if scoped_batch_ids is None
-        else archive.list_frozen_segments(version, operation_refs=[row["operation_ref"] for row in rows])
+        []
+        if not include_reservations
+        else (
+            archive.list_frozen_segments(version)
+            if scoped_batch_ids is None
+            else archive.list_frozen_segments(version, operation_refs=[row["operation_ref"] for row in rows])
+        )
     )
     return OfficialGanttGraphInputs(
         rows=rows,

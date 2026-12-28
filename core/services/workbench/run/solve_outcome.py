@@ -4,8 +4,10 @@
 拖期等 Hi·2^64 + Lo 的宽整数还原成整数微秒，线上枚举按本模块的码表（线上枚举 ↔ 宿主码的唯一一份）换成宿主码；下游只读
 这些类型，不再碰线上下标、Hi/Lo 与线上枚举。各卡子表按卡头计数顺序连续切开（协议由 Go 侧与 wiregen 保证，这里不复核）。
 
-卡的形态：有效卡带安排（``SolvePlan``：首次发现序号、来源、评分范围与 6 项比较标量、7 项内部资源事实、底盘保留、急单与结果行）；
-被拒卡没有安排（协议上它零底盘、零急单、零结果行、零资源事实），只带失败、预隔离与发布拒绝三类诊断。类型定义在
+卡的形态：有效卡指向去重后的安排（``SolvePlan``：首次发现序号、来源、6 项比较标量、7 项内部资源事实、
+共享评分范围下标、底盘保留、结果行、失败与预隔离诊断），复用卡直接共享源 ``SolvePlan``；急单未达标批次归属各自
+``SolveCard``。被拒卡没有安排（协议上它零底盘、零急单、零结果行、零资源事实），只带失败、预隔离与发布拒绝三类诊断；
+协议流中失败与预隔离先按全部 ``SolvePlans`` 顺序铺满，再按全部 ``SolveCardRejections`` 顺序铺满。类型定义在
 ``solve_outcome_types``。
 """
 
@@ -13,7 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from itertools import islice
-from typing import Optional, Sequence, Tuple
+from typing import Iterator, Optional, Sequence, Tuple
 
 from core.infrastructure import wire_codec
 from core.infrastructure.solve_host import SOLVE_STAGE_CODES
@@ -69,7 +71,7 @@ _CUT_STATUSES = {
     wire_codec.SOLVE_CUT_RELAXED_FEASIBLE: "relaxed_feasible",
     wire_codec.SOLVE_CUT_LATEST_FEASIBLE: "latest_feasible",
 }
-#: 评分覆盖的范围（卡的完成度与过程评分范围同一口径）。
+#: 评分覆盖的范围。
 _OBJECTIVE_SCOPES = {
     wire_codec.SOLVE_COMPLETE: ObjectiveScope.ALL.value,
     wire_codec.SOLVE_PARTIAL_KNOWN: ObjectiveScope.COMPLETED.value,
@@ -154,20 +156,20 @@ def _optional_at(present: bool, us: int) -> Optional[datetime]:
     return us_to_datetime(us) if present else None
 
 
-def _origin(card: wire_codec.SolveCardRow) -> SolveOrigin:
+def _origin(plan: wire_codec.SolvePlanRow) -> SolveOrigin:
     """派工规则令牌是规则名；ATC 的 k = AtcKNum / AtcKDen 不是默认的 2 时写成 ``atc:k=<k>``。"""
     rule = None
-    if card.dispatch_mode == wire_codec.SOLVE_DISPATCH_SGS:
-        rule = _RULES[card.dispatch_rule]
+    if plan.dispatch_mode == wire_codec.SOLVE_DISPATCH_SGS:
+        rule = _RULES[plan.dispatch_rule]
         if rule == "atc":
-            assert card.atc_k_num > 0 and card.atc_k_den > 0, (card.atc_k_num, card.atc_k_den)
-            if card.atc_k_num != 2 * card.atc_k_den:
-                rule = f"atc:k={card.atc_k_num / card.atc_k_den!r}"
+            assert plan.atc_k_num > 0 and plan.atc_k_den > 0, (plan.atc_k_num, plan.atc_k_den)
+            if plan.atc_k_num != 2 * plan.atc_k_den:
+                rule = f"atc:k={plan.atc_k_num / plan.atc_k_den!r}"
     return SolveOrigin(
-        _OBJECTIVES[card.origin_objective],
-        SOLVE_STAGE_CODES[card.origin_stage],
-        _STRATEGIES[card.sort_strategy],
-        _DISPATCH_MODES[card.dispatch_mode],
+        _OBJECTIVES[plan.origin_objective],
+        SOLVE_STAGE_CODES[plan.origin_stage],
+        _STRATEGIES[plan.sort_strategy],
+        _DISPATCH_MODES[plan.dispatch_mode],
         rule,
     )
 
@@ -205,80 +207,114 @@ def _fill_issue(row: wire_codec.SolveFillIssueRow, directory: SolveDirectory) ->
     return SolveHeldConflict(op_id, _HELD_CONFLICT_CODES[code], None, None, None)
 
 
-def _cards(response: wire_codec.SolveResponse, directory: SolveDirectory) -> Tuple[SolveCard, ...]:
+def _decode_failures(
+    failures: Iterator[wire_codec.SolveFailureRow], count: int, op_ids: Sequence[int]
+) -> Tuple[SolveFailure, ...]:
+    return tuple(
+        SolveFailure(
+            op_ids[row.op_idx],
+            _FAILURE_CODES[row.code],
+            _optional_at(row.has_estimated_end, row.estimated_end_us),
+            op_ids[row.source_op_idx] if row.has_source_op else None,
+        )
+        for row in islice(failures, count)
+    )
+
+
+def _decode_pre_exclusions(
+    pre_rows: Iterator[wire_codec.SolveCardPreExclusionRow], count: int, op_ids: Sequence[int]
+) -> Tuple[SolvePreExclusion, ...]:
+    return tuple(
+        SolvePreExclusion(
+            op_ids[row.op_idx],
+            _PRE_EXCLUSION_CODES[row.code],
+            _optional_at(row.has_estimated_end, row.estimated_end_us),
+            _optional_at(row.has_deadline, row.deadline_us),
+            op_ids[row.root_op_idx] if row.has_root_op else None,
+        )
+        for row in islice(pre_rows, count)
+    )
+
+
+def _plans(
+    response: wire_codec.SolveResponse,
+    directory: SolveDirectory,
+    failures: Iterator[wire_codec.SolveFailureRow],
+    pre_rows: Iterator[wire_codec.SolveCardPreExclusionRow],
+) -> Tuple[SolvePlan, ...]:
     op_ids, machines, operators = directory.op_ids, directory.machines, directory.operators
-    fills, rushes = iter(response.solve_card_fills), iter(response.solve_card_rush_batches)
-    results, failures = iter(response.solve_results), iter(response.solve_failures)
-    pre_rows, rejections = iter(response.solve_card_pre_exclusions), iter(response.solve_card_rejections)
+    fills, results = iter(response.solve_card_fills), iter(response.solve_results)
+    return tuple(
+        SolvePlan(
+            row.first_found_seq,
+            _origin(row),
+            SolveMetrics(
+                row.failed_ops,
+                row.overdue_count,
+                _wide(row.total_tardiness_hi, row.total_tardiness_lo),
+                _wide(row.weighted_tardiness_hi, row.weighted_tardiness_lo),
+                row.makespan_us,
+                row.changeover_count,
+            ),
+            SolveResourceFacts(
+                row.makespan_internal_us,
+                row.machine_used_count,
+                row.operator_used_count,
+                row.operator_used_capacity_total,
+                row.machine_busy_us_total,
+                row.operator_busy_us_total,
+                row.operator_effective_busy_us_total,
+            ),
+            row.scope_idx,
+            tuple(directory.fill_op_ids[item.fill_idx] for item in islice(fills, row.fill_count)),
+            tuple(
+                SolveResult(
+                    op_ids[item.op_idx],
+                    machines[item.machine_idx] if item.has_machine else None,
+                    operators[item.operator_idx] if item.has_operator else None,
+                    us_to_datetime(item.start_us),
+                    us_to_datetime(item.end_us),
+                )
+                for item in islice(results, row.result_count)
+            ),
+            _decode_failures(failures, row.failure_count, op_ids),
+            _decode_pre_exclusions(pre_rows, row.pre_excluded_count, op_ids),
+        )
+        for row in response.solve_plans
+    )
+
+
+def _cards(response: wire_codec.SolveResponse, directory: SolveDirectory) -> Tuple[SolveCard, ...]:
+    op_ids = directory.op_ids
+    failures, pre_rows = iter(response.solve_failures), iter(response.solve_card_pre_exclusions)
+    plans = _plans(response, directory, failures, pre_rows)
+    rushes, rejections = iter(response.solve_card_rush_batches), iter(response.solve_card_rejections)
     cards = []
     for card in response.solve_cards:
-        plan = None
-        if card.pub_status == wire_codec.SOLVE_PUB_VALID:
-            plan = SolvePlan(
-                card.first_found_seq,
-                _origin(card),
-                SolveMetrics(
-                    _OBJECTIVE_SCOPES[card.completion_kind],
-                    card.failed_ops,
-                    card.overdue_count,
-                    _wide(card.total_tardiness_hi, card.total_tardiness_lo),
-                    _wide(card.weighted_tardiness_hi, card.weighted_tardiness_lo),
-                    card.makespan_us,
-                    card.changeover_count,
-                ),
-                SolveResourceFacts(
-                    card.makespan_internal_us,
-                    card.machine_used_count,
-                    card.operator_used_count,
-                    card.operator_used_capacity_total,
-                    card.machine_busy_us_total,
-                    card.operator_busy_us_total,
-                    card.operator_effective_busy_us_total,
-                ),
-                tuple(directory.fill_op_ids[row.fill_idx] for row in islice(fills, card.fill_count)),
-                tuple(
-                    SolveRushBatch(directory.batch_ids[row.batch_idx], row.unknown)
-                    for row in islice(rushes, card.rush_count)
-                ),
-                tuple(
-                    SolveResult(
-                        op_ids[row.op_idx],
-                        machines[row.machine_idx] if row.has_machine else None,
-                        operators[row.operator_idx] if row.has_operator else None,
-                        us_to_datetime(row.start_us),
-                        us_to_datetime(row.end_us),
-                    )
-                    for row in islice(results, card.result_count)
-                ),
-            )
-        card_failures = tuple(
-            SolveFailure(
-                op_ids[row.op_idx],
-                _FAILURE_CODES[row.code],
-                _optional_at(row.has_estimated_end, row.estimated_end_us),
-                op_ids[row.source_op_idx] if row.has_source_op else None,
-            )
-            for row in islice(failures, card.failure_count)
+        card_rushes = tuple(
+            SolveRushBatch(directory.batch_ids[row.batch_idx], row.unknown) for row in islice(rushes, card.rush_count)
         )
-        card_pre = tuple(
-            SolvePreExclusion(
-                op_ids[row.op_idx],
-                _PRE_EXCLUSION_CODES[row.code],
-                _optional_at(row.has_estimated_end, row.estimated_end_us),
-                _optional_at(row.has_deadline, row.deadline_us),
-                op_ids[row.root_op_idx] if row.has_root_op else None,
-            )
-            for row in islice(pre_rows, card.pre_excluded_count)
-        )
+        if card.has_plan:
+            plan: Optional[SolvePlan] = plans[card.plan_idx]
+            card_failures, card_pre, rejection = plan.failures, plan.pre_exclusions, None
+        elif card.has_rejection:
+            plan = None
+            rej_row = next(rejections)
+            rejection = _rejection(rej_row, op_ids)
+            card_failures = _decode_failures(failures, rej_row.failure_count, op_ids)
+            card_pre = _decode_pre_exclusions(pre_rows, rej_row.pre_excluded_count, op_ids)
+        else:
+            plan, card_failures, card_pre, rejection = None, (), (), None
         cards.append(
             SolveCard(
                 _CARD_ROLES[card.role],
                 _CARD_ROLES[card.reused_from] if card.has_reused_from else None,
                 _CUT_STATUSES[card.cut_status],
                 plan,
+                card_rushes,
                 card_failures,
                 card_pre,
-                _rejection(next(rejections), op_ids) if card.has_rejection else None,
+                rejection,
             )
         )
     return tuple(cards)

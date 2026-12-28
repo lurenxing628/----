@@ -1,6 +1,6 @@
 """Project one candidate's saved requirement onto its workspace operations."""
 
-from typing import Mapping, Optional, Tuple
+from typing import Mapping, Tuple
 
 from .operation_effort_evidence import archived_standard_effort, saved_operation_efforts
 from .preparation_projection import (
@@ -13,7 +13,7 @@ from .preparation_projection import (
 def candidate_operation_effort_projection(
     source,
     *,
-    external_group_labels: Mapping[Tuple[str, str, Optional[str]], str],
+    external_group_labels: Mapping[Tuple[str, str], str],
 ):
     facts = source.facts
     runtime = saved_operation_efforts(
@@ -50,7 +50,6 @@ def candidate_operation_effort_projection(
                 external_group_labels,
                 batch_id=operation["batch_id"],
                 group_ref=None if saved is None else saved["external_group_id"],
-                piece_id=operation["piece_id"],
             ),
         )
     return result

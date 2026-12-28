@@ -121,7 +121,7 @@ def _filter_description(section, filters, names):
     )
 
 
-def scope_rows(data, snapshot):
+def scope_rows(data, as_of: str):
     scope, baseline, section, filters = (
         data["scope"],
         data["baseline"],
@@ -130,7 +130,7 @@ def scope_rows(data, snapshot):
     )
     identities = data["export_identities"]
     entries = [
-        ("读取时间", local_time_text(snapshot["as_of"])),
+        ("读取时间", local_time_text(as_of)),
         ("比较模式", COMPARISON_MODE_LABELS[scope["comparison_mode"]]),
         ("对比基准", baseline["label"]),
         ("对比基准状态", _BASELINE_STATE[baseline["state"]]),
@@ -179,7 +179,7 @@ def scope_rows(data, snapshot):
         ("准备差值方向", "候选减对比基准，中性展示实际需求与安排覆盖变化"),
         (
             "推荐方案比较范围",
-            "各候选与当前对比基准比较（对比基准行与推荐方案比较）；交期差值只比较双方工序都已排齐的批次",
+            "各候选与当前对比基准比较（含自比；正式对比基准行比较列留空）；交期差值只比较双方工序都已排齐的批次",
         ),
         ("推荐工序安排范围", "本次所选批次的工序安排及未安排工序，包含所选时间范围之外及明细其他页的工序"),
         (

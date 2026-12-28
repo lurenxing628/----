@@ -60,6 +60,34 @@ def _resource_change(before, after, kind) -> bool:
     return resource_identity(before, kind) != resource_identity(after, kind)
 
 
+def compare_operation_arrangements(
+    before: Optional[Dict[str, Any]],
+    after: Optional[Dict[str, Any]],
+    *,
+    before_interval: Any,
+    after_interval: Any,
+) -> Tuple[bool, bool]:
+    """Compare one active operation's before/after arrangements: returns ``(changed, machine_changed)``.
+
+    Matches the write-side ``RunOperationChanges`` and SQL ``_OP_CMP_CTE`` rule exactly using exact interval values
+    and permanent resource identities (``resource_identity``), with no float-hour rounding or intermediate DTOs.
+    """
+    if before is None:
+        return after is not None, False
+    if after is None:
+        return True, False
+    machine_changed = _resource_change(before, after, "machine")
+    changed = (
+        before["source"] != after["source"]
+        or machine_changed
+        or _resource_change(before, after, "operator")
+        or _resource_change(before, after, "supplier")
+        or before_interval[0] != after_interval[0]
+        or before_interval[1] != after_interval[1]
+    )
+    return changed, machine_changed
+
+
 def _comparison_state(candidate, baseline, selected, candidate_status):
     reasons = []
     if candidate is None:

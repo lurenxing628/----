@@ -158,9 +158,9 @@ def _released_closure(
     released_op_ids: FrozenSet[int],
     origin,
     predecessors: Mapping[int, Sequence[str]],
-    group_keys: Mapping[str, Optional[Tuple[Any, Any, Any]]],
+    group_keys: Mapping[str, Optional[Tuple[Any, Any]]],
 ) -> Set[str]:
-    """以 ``released_op_ids`` 为起点，沿批内后继及同 ``(batch_id, group_ref, piece_id)`` 非空合并外协组兄弟
+    """以 ``released_op_ids`` 为起点，沿批内后继及同 ``(batch_id, group_ref)`` 非空合并外协组兄弟
     双向 + 下游拓扑传播（允许穿过非冻结中间节点），返回所有应一并释放的工序永久编号集合。"""
     refs_by_op_id = origin.refs_by_op_id
     successors: Dict[str, List[str]] = {}
@@ -168,7 +168,7 @@ def _released_closure(
         succ_ref = refs_by_op_id[succ_op_id]
         for pred_ref in pred_refs:
             successors.setdefault(pred_ref, []).append(succ_ref)
-    group_members: Dict[Tuple[Any, Any, Any], List[str]] = {}
+    group_members: Dict[Tuple[Any, Any], List[str]] = {}
     for op_ref, group_key in group_keys.items():
         if group_key is not None:
             group_members.setdefault(group_key, []).append(op_ref)
@@ -197,7 +197,7 @@ def kept_hold_arrangements(
     intervals,
     *,
     get_predecessors: Callable[[], Mapping[int, Sequence[str]]],
-    group_keys: Mapping[str, Optional[Tuple[Any, Any, Any]]],
+    group_keys: Mapping[str, Optional[Tuple[Any, Any]]],
 ) -> Tuple[RetainedArrangements, FrozenSet[int]]:
     """返回 ``(kept_held, matched_op_ids)``，将行级黄灯提示与归档/采用冻结集合分离：
 
@@ -286,7 +286,7 @@ _EXITED: Dict[str, Tuple[str, str]] = {
 
 def trial_operation_label(batch_id: str, op: Mapping[str, Any]) -> str:
     """Neutral display label of one trial operation ``op`` (``batch_operation_label``)."""
-    return batch_operation_label(batch_id, op["piece_id"], op["seq"], op["op_type_name"])
+    return batch_operation_label(batch_id, op["seq"], op["op_type_name"])
 
 
 def member_left_issue(code, task_ref):
@@ -320,6 +320,7 @@ class TrialProtection:
         self.live_work = live_work
         self.dispositions = dispositions
         self.execution = live["execution"]
+        self.source_execution = live["origin"].source_execution
         self.left_reasons = left_reasons
 
     def check(self, row):
@@ -337,7 +338,7 @@ class TrialProtection:
         """An unarranged work member (participating or closed out at creation; exited members stay out of the check):
         permanent identity is always checked so deletion/replacement blocks and leaves ``effective_refs``; live
         execution protection applies only to participating members so untouched closed-out ones are not flagged. The
-        issue names its batch and permanent operation ref, so each split piece stays distinct."""
+        issue names its batch and permanent operation ref, so each operation stays distinct."""
         if member["exit_reason"] is not None:
             return None
         op = member["operation"]
@@ -405,7 +406,7 @@ class TrialProtection:
         if orig_is_completed and not (
             op_ref in self.live_work.standing_completions
             if orig_anchor is not None
-            else same_completion(original["execution"], self.execution[op_ref])
+            else same_completion(self.source_execution[op_ref], self.execution[op_ref])
         ):
             return issue(
                 "scenario_execution_anchor_outdated",
@@ -436,7 +437,7 @@ class TrialProtection:
             return issue("execution_protected", "合并外协组已有实际记录，整组周期不能单独调整。", ref)
         if fact is not None and fact.disposition_kind == "paused":
             return None
-        if original["execution"]["execution_state"] != "unreported":
+        if self.source_execution[op_ref]["execution_state"] != "unreported":
             return issue(
                 "scenario_execution_anchor_outdated",
                 "这道工序原来的报工记录已撤销或变更，不能继续调整或采用，请重新排产。",

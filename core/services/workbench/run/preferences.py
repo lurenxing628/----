@@ -1,13 +1,13 @@
 """Remember the scheduling scope and rules (never a run's search depth) without admitting or executing a run."""
 
+import hashlib
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.infrastructure.operation_logging import OperationLogger
-from core.models.workbench_command import WorkbenchCommandOutcome
+from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_preflight import (
     SCHEDULING_PREFERENCES_ACTION,
     SCHEDULING_PREFERENCES_KEY,
-    SCHEDULING_PREFERENCES_SUBJECT,
     admit_scheduling_preferences,
 )
 from core.services.workbench.commands import WorkbenchCommandService
@@ -18,6 +18,12 @@ from core.services.workbench.facts.scheduling_preferences import (
 )
 from core.shared.strict_json import canonical_json
 from data.repositories.system_config_repo import SystemConfigRepository
+
+_PREFERENCES_STALE = "本页数据已过期，排产范围还没有保存。请刷新页面后重新选择。"
+
+
+def _config_digest(state: Dict[str, Any]) -> str:
+    return hashlib.sha256(canonical_json(state).encode("utf-8")).hexdigest()
 
 
 class SchedulingPreferencesService:
@@ -34,17 +40,25 @@ class SchedulingPreferencesService:
         raw_input = decode_stored_preferences(stored)
         return raw_input, state, active_chassis_batch_refs(self.conn)
 
-    def snapshot(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def snapshot(self) -> Tuple[Dict[str, Any], str]:
         raw_input, state, chassis_batch_refs = self._snapshot_parts()
         public_input = None if raw_input is None else without_batches(raw_input, chassis_batch_refs)
-        return {"input": public_input, "chassis_batch_refs": chassis_batch_refs}, state
+        return {"input": public_input, "chassis_batch_refs": chassis_batch_refs}, _config_digest(state)
 
-    def save(self, value, *, request_key, admit_context):
-        normalized = admit_scheduling_preferences(value)
+    def save(self, value):
+        if type(value) is not dict or "expected_config_digest" not in value:
+            raise WorkbenchCommandRejected("invalid_input", "排产范围的保存内容不完整或有多余项。", 400)
+        expected_digest = value["expected_config_digest"]
+        if type(expected_digest) is not str or len(expected_digest) != 64:
+            raise WorkbenchCommandRejected("stale_write", _PREFERENCES_STALE)
+        normalized = admit_scheduling_preferences(
+            {key: item for key, item in value.items() if key != "expected_config_digest"}
+        )
 
-        def guard(ticket):
+        def guard():
             raw_input, state, chassis_batch_refs = self._snapshot_parts()
-            ticket.confirm(state)
+            if _config_digest(state) != expected_digest:
+                raise WorkbenchCommandRejected("stale_write", _PREFERENCES_STALE)
             return raw_input, chassis_batch_refs
 
         def mutate(before):
@@ -64,11 +78,7 @@ class SchedulingPreferencesService:
             return WorkbenchCommandOutcome("committed", {"input": target, "audit_persisted": True})
 
         return WorkbenchCommandService(self.conn, self.logger).execute(
-            request_key=request_key,
             action=SCHEDULING_PREFERENCES_ACTION,
-            context_ref=SCHEDULING_PREFERENCES_SUBJECT,
-            normalized_input=normalized,
-            admit_ticket=lambda: admit_context(SCHEDULING_PREFERENCES_SUBJECT, SCHEDULING_PREFERENCES_ACTION),
             guard=guard,
             mutate=mutate,
         )

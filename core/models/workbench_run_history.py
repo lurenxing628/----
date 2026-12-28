@@ -64,15 +64,3 @@ class RunHistoryScope:
                     raise ValueError("Reversed dates")
             except (ValueError, TypeError):
                 reject("invalid_input", "提交起止日期要一起填，请按 2026-09-13 这样填写，起日不能晚于止日。")
-
-    def scope(self):
-        return {
-            "source": "production",
-            "kind": "scheduling-run-history",
-            "state": self.state,
-            "accepted_from": self.accepted_from,
-            "accepted_to": self.accepted_to,
-            "sort": self.sort,
-            "order": self.order,
-            "size": self.size,
-        }

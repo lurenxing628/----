@@ -22,14 +22,6 @@ class RunHistoryStore:
         self.conn = conn
         self.repo = WorkbenchRunHistoryQueryRepository(conn)
 
-    def read_state(self):
-        run_count = self.repo.count_jobs()
-        return {
-            "read_contract_version": 1,
-            "run_count": run_count,
-            "active_runs": self.repo.active_jobs(),
-        }
-
     def read_page(self, scope, *, run_count: int):
         total = run_count if scope.state == "all" and scope.accepted_from is None else self.repo.count_jobs(scope)
         rows, byte_count = [], 0
@@ -42,6 +34,6 @@ class RunHistoryStore:
                     byte_count += size
             _bounded(byte_count, MAX_DIRECTORY_BYTES)
             admission = read_model_json(head, "scope_json")
-            header = read_model_json(head, "header_json") if head["header_json"] is not None else None
+            header = read_model_json(head, "header_json")
             rows.append(public_run_head(head, admission, header))
         return rows, total

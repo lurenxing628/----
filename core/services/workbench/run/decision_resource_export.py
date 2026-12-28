@@ -136,7 +136,6 @@ COVERAGE_OPERATION_HEADERS = (
     "批次号",
     "工序号",
     "工序名称",
-    "分件编号",
 )
 _COVERAGE_KINDS = (
     ("missing_formal_operation_refs", "缺失正式"),
@@ -275,7 +274,6 @@ def coverage_operation_rows(source, coverage, labels_by_ref):
                     labels["batch_label"],
                     labels["sequence"],
                     labels["process_label"],
-                    labels["piece_id"],
                 ]
 
 

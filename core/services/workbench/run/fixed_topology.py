@@ -1,4 +1,4 @@
-"""这次已受理的真实工艺关系与其上的固定端点：处置行连成的普通链或分件图（``RetentionTopology``），以及硬底固定工序沿它
+"""这次已受理的真实工艺关系与其上的固定端点：处置行连成的工艺前序链（``RetentionTopology``），以及硬底固定工序沿它
 求出的时窗与最早固定后道（``RetentionFixedBounds``）。保留种子复核、排产检查的固定时窗、候选整链复核与采用、试调的
 先后对核对共用这一份。"""
 
@@ -146,10 +146,10 @@ def _other_group_time(pair: _TopTwo, group: Any) -> Optional[datetime]:
 
 @dataclass(frozen=True)
 class RetentionTopology:
-    """这次已受理的真实工艺关系：处置行 ``predecessor_refs`` 连成的普通链或分件图（同件前序、共同工序汇合与再分流）。
+    """这次已受理的真实工艺关系：处置行 ``predecessor_refs`` 连成的批内工艺前序链。
 
     ``order`` 是前道总排在后道之前的拓扑顺序；``group_by_op_id`` 只收有合并外协组的工序，``ops_by_group`` 是各组成员
-    （组身份含批次、外协组与分件）。固定时窗、底盘保留的释放传播与链路复核共用这一份。"""
+    （组身份含批次与外协组）。固定时窗、底盘保留的释放传播与链路复核共用这一份。"""
 
     order: Tuple[int, ...]
     predecessor_ids_by_op_id: Mapping[int, Tuple[int, ...]]
@@ -172,15 +172,14 @@ def build_retention_topology(
     for op_id, preds in predecessors.items():
         for pred in preds:
             successors[pred].append(op_id)
-    group_by_op = {op_id: group for op_id, group in groups.items() if group is not None}
     members: Dict[Any, Set[int]] = defaultdict(set)
-    for op_id, group in group_by_op.items():
+    for op_id, group in groups.items():
         members[group].add(op_id)
     return RetentionTopology(
         order=tuple(predecessors),
         predecessor_ids_by_op_id=predecessors,
         successor_ids_by_op_id={op_id: tuple(items) for op_id, items in successors.items()},
-        group_by_op_id=group_by_op,
+        group_by_op_id=groups,
         ops_by_group={group: frozenset(ids) for group, ids in members.items()},
     )
 

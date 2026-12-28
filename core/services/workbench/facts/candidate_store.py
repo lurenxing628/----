@@ -4,14 +4,13 @@ from contextlib import contextmanager
 from typing import Any, Dict, Mapping, Optional
 
 from core.models.content import read_stored_json
-from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_UNFINISHED_STATE_VALUES, RunState
+from core.models.enums import RUN_RESULT_STATE_VALUES, RunState
 from core.models.workbench_load_limits import MAX_RUN_RECORD_TASKS
 from core.models.workbench_run_candidate import (
     MAX_ARTIFACT_BYTES,
     MAX_CANDIDATES,
     MAX_COLLECTION_BYTES,
     MAX_FACT_BYTES,
-    local_time,
     reference,
     reject,
 )
@@ -37,20 +36,23 @@ from .run_input_readonly import candidate_read_snapshot
 
 _CANDIDATE_IDENTITY_STATUSES = frozenset(("completed", "partial"))
 
-_CAPTURE_BYTE_FIELDS = ("normalized_input_bytes", "execution_bytes", "revisions_bytes", "conditions_archive_bytes")
+_CAPTURE_BYTE_FIELDS = ("normalized_input_bytes", "execution_bytes", "conditions_archive_bytes")
 
 
 def decode_capture_row(run_ref: str, row: Mapping[str, Any]) -> Dict[str, Any]:
-    """One read boundary for a job row's four immutable archive documents (``JOB_CAPTURE_COLUMNS``): check each stored
+    """One read boundary for a job row's three immutable archive documents (``JOB_CAPTURE_COLUMNS``): check each stored
     byte count against its budget, then decode."""
     for byte_key in _CAPTURE_BYTE_FIELDS:
         bounded_size(row[byte_key], MAX_FACT_BYTES)
+    facts = read_stored_json(row["conditions_archive_json"], dict)
+    if "revisions" not in facts:
+        corrupt()
     return {
         "run_ref": run_ref,
         "input": admitted_run_input(read_stored_json(row["normalized_input_json"], dict)),
         "execution": read_stored_json(row["execution_json"], list),
-        "revisions": read_stored_json(row["revisions_json"], dict),
-        "facts": read_stored_json(row["conditions_archive_json"], dict),
+        "revisions": facts["revisions"],
+        "facts": facts,
     }
 
 
@@ -76,9 +78,8 @@ def _candidate_record(row):
 def _receipt_record(state, raw) -> RunReceipt:
     """The one read boundary of a stored receipt: the form its run state allows, with exactly that form's keys.
 
-    ``WorkbenchRunReceipts`` keeps the state of a finished run; one that saved candidate results is complete or
-    partial, and one that failed or was interrupted saved none (``result_preparation``, ``worker``,
-    ``worker_recovery``). The body records the same state.
+    ``WorkbenchRunReceipts`` keeps the state of a finished persisted run (complete or partial).
+    The body records the same state.
     """
     body = read_stored_json(raw, dict)
     if state in RUN_RESULT_STATE_VALUES:
@@ -154,12 +155,6 @@ class CandidateStore:
         row = self.repo.job_head(run_ref)
         if row is None:
             reject("entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404)
-        try:
-            local_time(row[2])
-            if row[3] is not None:
-                local_time(row[3])
-        except (TypeError, ValueError):
-            corrupt()
         parsed = {
             "run_ref": row[0],
             "state": row[1],
@@ -170,16 +165,13 @@ class CandidateStore:
         return parsed
 
     def receipt(self, run) -> Optional[RunReceipt]:
-        """The run's receipt, or None while it is queued or running."""
+        """The run's persisted receipt."""
         run_ref = run["run_ref"]
         if run_ref in self._receipt_by_run:
             return self._receipt_by_run[run_ref]
         row = self.repo.receipt_state_and_result(run_ref)
         if row is None:
-            if run["state"] not in RUN_UNFINISHED_STATE_VALUES:
-                corrupt()
-            self._receipt_by_run[run_ref] = None
-            return None
+            corrupt()
         bounded_size(row[2], MAX_ARTIFACT_BYTES)
         if row[0] != run["state"]:
             corrupt()
@@ -271,8 +263,17 @@ class CandidateStore:
         raw, size = row
         bounded_size(size, MAX_FACT_BYTES)
         parsed = read_stored_json(raw, list)
-        self._dispositions_by_run[run_ref] = parsed
-        return parsed
+        execution_by_ref = self.generation_facts(self.capture(run_ref)).execution
+        hydrated = []
+        for item in parsed:
+            if type(item) is not dict:
+                corrupt()
+            op_ref = item.get("operation_ref")
+            if type(op_ref) is not str or op_ref not in execution_by_ref:
+                corrupt()
+            hydrated.append({**item, "execution": execution_by_ref[op_ref]})
+        self._dispositions_by_run[run_ref] = hydrated
+        return hydrated
 
     def generation_facts(self, capture):
         """The admitted generation facts of a capture this store read (``capture``)."""

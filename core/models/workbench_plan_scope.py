@@ -92,9 +92,6 @@ class PlanCatalogScope:
         if type(self.size) is not int or not 1 <= self.size <= 50:
             invalid_scope("计划列表每页只能是 1 至 50 条。")
 
-    def scope(self):
-        return {"source": "production", "kind": "plan_catalog", "collection": self.collection, "size": self.size}
-
 
 @dataclass(frozen=True)
 class PlanReadScope:

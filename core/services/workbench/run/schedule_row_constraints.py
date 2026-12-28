@@ -106,7 +106,7 @@ class PredecessorNode:
     start: datetime
     finish: datetime
     cycle_token: Any
-    merged_group_key: Optional[Tuple[Any, Any, Any]]
+    merged_group_key: Optional[Tuple[Any, Any]]
 
 
 @dataclass(frozen=True)
@@ -115,11 +115,11 @@ class PredecessorViolation:
     op_id: int
 
 
-def merged_external_group_key(original: Mapping[str, Any]) -> Optional[Tuple[Any, Any, Any]]:
-    """The ``(batch_id, group_ref, piece_id)`` key of a merged external group, or None."""
+def merged_external_group_key(original: Mapping[str, Any]) -> Optional[Tuple[Any, Any]]:
+    """The ``(batch_id, group_ref)`` key of a merged external group, or None."""
     group = original["external_group"]
     if group and group["merge_mode"] == "merged":
-        return (original["batch"]["batch_id"], group["group_ref"], original["operation"]["piece_id"])
+        return (original["batch"]["batch_id"], group["group_ref"])
     return None
 
 
@@ -140,12 +140,11 @@ def iter_predecessor_violations(nodes: Sequence[PredecessorNode]) -> Iterator[Pr
                 yield PredecessorViolation("precedence_violation", node.op_id)
 
 
-def batch_operation_label(batch_id: str, piece_id: Optional[str], seq: int, op_type_name: str) -> str:
-    """Neutral display label of one operation of batch ``batch_id``, naming its piece when ``piece_id`` is set."""
-    piece = f"（分件 {piece_id}）" if piece_id is not None else " "
-    return f"{batch_id}{piece}第{seq}道（{op_type_name}）"
+def batch_operation_label(batch_id: str, seq: int, op_type_name: str) -> str:
+    """Neutral display label of one operation of batch ``batch_id``."""
+    return f"{batch_id} 第{seq}道（{op_type_name}）"
 
 
-def successor_operation_label(batch_id: str, piece_id: Optional[str], seq: int, op_type_name: str) -> str:
+def successor_operation_label(batch_id: str, seq: int, op_type_name: str) -> str:
     """``batch_operation_label`` of a successor operation."""
-    return "后道工序 " + batch_operation_label(batch_id, piece_id, seq, op_type_name)
+    return "后道工序 " + batch_operation_label(batch_id, seq, op_type_name)

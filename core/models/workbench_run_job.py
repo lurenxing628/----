@@ -5,19 +5,16 @@ from typing import Any, FrozenSet, Mapping, Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import AdmittedRunInput
-from core.shared.refs import is_ref, new_ref
-
-PROCESS_EXECUTOR_REF = new_ref()
+from core.shared.refs import is_ref
 
 
 @dataclass(frozen=True)
 class AdmittedPreflightInput:
-    """纯内存一次性准入的排产检查续读令牌：携带已解析的绑定内容与注册表绝对到期时间戳。"""
+    """纯内存一次性准入的排产检查续读令牌：携带已解析的绑定内容。"""
 
     input_ref: str
     run_input: AdmittedRunInput
     fingerprint: str
-    expires_at: float
     disposition_semantics: Mapping[str, Any]
     #: 检查时阻断项的身份签名：(阻断代码, 工序永久编号, 批次永久编号)，后两项按阻断项可缺。
     blocker_codes: FrozenSet[Tuple[str, Optional[str], Optional[str]]]

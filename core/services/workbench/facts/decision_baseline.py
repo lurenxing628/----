@@ -16,14 +16,11 @@ def _official_source(admission, version):
     candidate_ref = None
     run_ref = None
     scenario_ref = None
-    draft_ref = None
     if source_kind == AdoptionSourceKind.CANDIDATE_ADOPTION.value:
         candidate_ref = reference(history["source_ref"], stored=True)
         run_ref = reference(history["run_ref"], stored=True)
     else:
         scenario_ref = reference(history["source_ref"], stored=True)
-        if history["draft_ref"] is not None:
-            draft_ref = reference(history["draft_ref"], stored=True)
     return {
         "version": version,
         "plan_ref": admission.baseline["plan_ref"],
@@ -31,7 +28,6 @@ def _official_source(admission, version):
         "source_candidate_ref": candidate_ref,
         "source_run_ref": run_ref,
         "source_scenario_ref": scenario_ref,
-        "source_draft_ref": draft_ref,
         "history_record": history,
     }
 
@@ -118,7 +114,6 @@ def read_decision_baseline(capture, facts, disposition):
             "tasks": [],
             "task_intervals": {},
             "segments_by_row": {},
-            "source_states": [],
             "deferred_operation_refs": [],
             "operation_efforts": {},
             "operation_standards": {},
@@ -138,7 +133,6 @@ def read_decision_baseline(capture, facts, disposition):
                 "effort": effort,
                 "evidence_source": effort_source,
                 "batch_id": row["batch_id"],
-                "piece_id": row["piece_id"],
             }
         standards_by_ref[ref] = _operation_standard(row, effort_source, remaining_quantity=row["remaining_quantity"])
         tasks.append(_task(admission, row, source["plan_ref"]))
@@ -151,21 +145,11 @@ def read_decision_baseline(capture, facts, disposition):
             "source_run_ref": source["source_run_ref"],
         }
     )
-    source_state = {
-        "plan_ref": source["plan_ref"],
-        "version": version,
-        "source_kind": "workbench_" + source["source_kind"],
-        "source_candidate_ref": source["source_candidate_ref"],
-        "source_run_ref": source["source_run_ref"],
-        "source_scenario_ref": source["source_scenario_ref"],
-        "source_draft_ref": source["source_draft_ref"],
-    }
     return {
         "identity": identity,
         "tasks": tasks,
         "task_intervals": admission.segment_intervals,
         "segments_by_row": admission.segments_by_row,
-        "source_states": [source_state],
         "deferred_operation_refs": sorted(deferred),
         "operation_efforts": effort_by_ref,
         "operation_standards": standards_by_ref,

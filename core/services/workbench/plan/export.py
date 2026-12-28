@@ -27,7 +27,6 @@ from core.services.workbench.facts.process_file_xml import preserve_carriage_ret
 
 HEADERS = (
     "批次编号",
-    "分件编号",
     "工序号",
     "工序名称",
     "设备编号",
@@ -89,12 +88,12 @@ def _batch_suffix(item, plan_meta):
         item["delivery_deadline_exclusive"],
         item["delay_hours"],
         item["delay_days"],
-        batch_arrangement(item, True)[0],
+        batch_arrangement(item, True),
         *plan_meta,
     ]
 
 
-def export_rows(data, snapshot, *, include_diagnosis: bool = False):
+def export_rows(data, as_of: str, *, include_diagnosis: bool = False):
     plan = data["plan"]
     resources = {item["ref"]: item for item in data["resources"]}
     delivery_items = data["projections"]["delivery_risks"]["items"]
@@ -103,7 +102,7 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
         str(plan["version"]),
         plan["display_name"],
         boolean_text(plan["is_current_official"]),
-        local_time_text(snapshot["as_of"]),
+        local_time_text(as_of),
         local_time_text(data["time_scope"]["range_start"]),
         local_time_text(data["time_scope"]["range_end"]),
     ]
@@ -120,7 +119,6 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
     for task in data["tasks"]:
         prefix = [
             task["batch_id"],
-            task["piece_id"],
             task["sequence"],
             task["process_label"],
         ]
@@ -154,7 +152,7 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
                 seen_batches.add(batch_id)
                 yield [
                     batch_id,
-                    *([None] * 11),
+                    *([None] * (len(HEADERS) - 1 - 14)),
                     *_batch_suffix(item, plan_meta),
                     *delay_diagnosis_cells(item["delay_diagnosis"]),
                 ]
@@ -164,8 +162,8 @@ _EXPORT_ERROR_CODE = "query_too_large"
 _EXPORT_ERROR_MESSAGE = f"导出文件超过 {MAX_WINDOW_RESPONSE_BYTES // (1024 * 1024)} MB，请缩小范围后重新导出。"
 
 
-def write_plan_export(data, snapshot, fmt):
-    stream, count = _csv(data, snapshot) if fmt == "csv" else _xlsx(data, snapshot)
+def write_plan_export(data, as_of: str, fmt):
+    stream, count = _csv(data, as_of) if fmt == "csv" else _xlsx(data, as_of)
     mime = (
         "text/csv; charset=utf-8"
         if fmt == "csv"
@@ -174,9 +172,9 @@ def write_plan_export(data, snapshot, fmt):
     return SpooledFileDownload("计划范围导出." + fmt, mime, stream, count)
 
 
-def _csv(data, snapshot):
+def _csv(data, as_of: str):
     headers = export_headers(data, include_diagnosis=True)
-    rows = ([csv_cell(value) for value in row] for row in export_rows(data, snapshot, include_diagnosis=True))
+    rows = ([csv_cell(value) for value in row] for row in export_rows(data, as_of, include_diagnosis=True))
     return spooled_csv_stream_with_count(
         headers,
         rows,
@@ -186,7 +184,7 @@ def _csv(data, snapshot):
     )
 
 
-def _xlsx(data, snapshot):
+def _xlsx(data, as_of: str):
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Font
@@ -205,7 +203,7 @@ def _xlsx(data, snapshot):
             cell.font = bold
         ws.append(headers)
         count = 0
-        for row in export_rows(data, snapshot, include_diagnosis=False):
+        for row in export_rows(data, as_of, include_diagnosis=False):
             ws.append(
                 [
                     mark_xlsx_text_cell(WriteOnlyCell(ws, value=cell_value), cell_value)

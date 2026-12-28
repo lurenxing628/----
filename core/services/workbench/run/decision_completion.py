@@ -2,13 +2,13 @@
 
 from functools import partial
 
+from core.models.content import read_stored_json
 from core.services.workbench.facts.common_completed_delivery import (
     common_completed_delivery_from_summaries,
     common_completed_delivery_with_comparability,
     empty_common_completed_delivery,
 )
 from core.services.workbench.facts.completion_scope import attach_remaining_operations, completion_groups
-from core.services.workbench.facts.decision_preparation import preparation_work_items
 from core.services.workbench.facts.preparation_projection import public_preparation_metrics
 
 
@@ -44,17 +44,52 @@ class DecisionCompletion:
         return self._scopes[cache_key]
 
     def work_items(self, key, *, batch_refs):
-        """``key``'s unarranged preparation rows joined to their labels and dispositions (``preparation_work_items``),
-        read for the one details scope that expands them."""
+        """``key``'s unarranged remaining preparation rows joined to their saved catalog labels and dispositions,
+        narrow-queried from ``WorkbenchRunSideOperations`` + ``WorkbenchRunOperationCatalog`` without loading
+        ``SavedRun`` or rebuilding all operations on the side."""
         source = self.source
-        available = source.arrangement_available(key)
-        return preparation_work_items(
-            source.facts,
-            source.preparation.rows(key),
-            source.disposition,
-            available=available,
-            batch_refs=batch_refs,
+        if not source.arrangement_available(key):
+            return []
+        side_key = source.side_key(key)
+        single_batch = next(iter(batch_refs)) if len(batch_refs) == 1 else None
+        rows = source.repo.preparation_operation_rows(
+            source.run["run_ref"],
+            side_key,
+            side_key,
+            filters={
+                "work_scope": "remaining",
+                "batch_ref": single_batch,
+                "allocation_state": "all",
+                "machine_ref": None,
+                "sort": "sequence",
+                "order": "asc",
+            },
         )
+        result = []
+        for row in rows:
+            cat = read_stored_json(row["label_json"], dict)
+            if cat["batch_ref"] not in batch_refs:
+                continue
+            prep = read_stored_json(row["a_prep_json"], dict)
+            group_ref = prep["external_group_id"]
+            if group_ref is not None:
+                prep["external_group_label"] = source.external_group_labels[cat["batch_label"], group_ref]
+            result.append(
+                {
+                    "operation_ref": cat["operation_ref"],
+                    "batch_ref": cat["batch_ref"],
+                    "batch_label": cat["batch_label"],
+                    "part_label": cat["part_label"],
+                    "sequence": cat["sequence"],
+                    "process_label": cat["process_label"],
+                    "quantity": cat["quantity"],
+                    "data_gaps": cat["data_gaps"],
+                    **prep,
+                    "arranged": False,
+                    "disposition": cat["disposition"],
+                }
+            )
+        return result
 
     def groups(self, candidates):
         rows = [

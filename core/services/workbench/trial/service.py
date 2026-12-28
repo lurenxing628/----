@@ -6,12 +6,12 @@ Every read projects what its read transaction read after that transaction ends; 
 late read at that stamp finds the database moved reads and computes once more (``run_with_stamp_retry``)."""
 
 import getpass
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
-from typing import Any, Callable, Dict, List, NamedTuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from core.models.workbench_action_values import StagedWriteSnapshot
-from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_trial import (
     CHANGE,
     CREATE,
@@ -20,11 +20,7 @@ from core.models.workbench_trial import (
     SAVE,
     change_input,
     create_input,
-    discard_input,
-    draft_head_snapshot,
-    draft_write_snapshot,
     reference,
-    refresh_input,
     reject,
     save_input,
 )
@@ -39,6 +35,7 @@ from core.services.workbench.facts.trial_policy import (
     stored_admission,
 )
 from core.services.workbench.facts.trial_scenario_archive import bind_verified_scenario
+from core.shared.key_sets import keys_conform
 from core.shared.refs import new_ref
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 from data.repositories.workbench_trial_repo import (
@@ -77,27 +74,46 @@ from .scenario_build import (
 from .scenario_view import LoadedScenario
 from .validation import TrialValidator
 
+_PREVIEW_STALE = "本页数据已过期，本次操作未生效。请刷新页面后重试。"
 
-def _create_head(latest):
-    """建稿写票的轻量头：签票时的最新正式计划。确认时先比它，正式计划换了版本就不再重建底稿。"""
-    return {"baseline_ref": latest["plan_ref"], "baseline_version": latest["version"]}
+
+def _noop_confirm(_prepared: Any) -> None:
+    return None
+
+
+def _admit_optional_draft_name(raw: Any) -> str:
+    if type(raw) is not str or "\x00" in raw:
+        reject("invalid_input", "试调草稿名称请填 1 至 120 个字或留空。", 400)
+    trimmed = raw.strip()
+    if len(trimmed) > 120:
+        reject("invalid_input", "试调草稿名称最多 120 个字。", 400)
+    return trimmed
+
+
+def _admit_positive_int(raw: Any) -> int:
+    if type(raw) is not int or raw < 1:
+        reject("invalid_input", SHAPE_REJECTED, 400)
+    return raw
+
+
+def _extract_draft_edit_baselines(value: Any) -> Tuple[int, Optional[int], Dict[str, Any]]:
+    if type(value) is not dict or "expected_draft_revision" not in value or "expected_plan_version" not in value:
+        reject("invalid_input", SHAPE_REJECTED, 400)
+    expected_draft_revision = _admit_positive_int(value["expected_draft_revision"])
+    raw_plan_version = value["expected_plan_version"]
+    expected_plan_version: Optional[int] = None if raw_plan_version is None else _admit_positive_int(raw_plan_version)
+    rest = {key: val for key, val in value.items() if key not in ("expected_draft_revision", "expected_plan_version")}
+    return expected_draft_revision, expected_plan_version, rest
 
 
 def _change_receipt(head, revision, cascaded_successor_count):
-    """改稿的回执：草稿、改后修订号、状态与同步顺延的后道数。首发响应、存下的回执与同一操作编号的重放都是这几项标量，
-    完整视图由写后读草稿取得。"""
+    """改稿的回执：草稿、改后修订号、状态与同步顺延的后道数。完整视图由写后读草稿取得。"""
     return {
         "draft_ref": head["draft_ref"],
         "revision": revision,
         "status": head["status"],
         "cascaded_successor_count": cascaded_successor_count,
     }
-
-
-def _confirm_live(ticket):
-    """Under the write lock a draft write only re-checks its ticket is live: the facts it prepared from are the ones
-    its read transaction read while the domain revision stamp is unchanged."""
-    ticket.confirm_live()
 
 
 def _archive_targets(base: LoadedBase) -> ArchiveTargets:
@@ -132,39 +148,43 @@ class LoadedDraft(NamedTuple):
 
 
 class WorkbenchTrialService:
-    def __init__(self, conn, *, context_factory, context_admitter, clock: Callable[[], datetime], actor_provider=None):
+    def __init__(
+        self,
+        conn,
+        *,
+        preview_retainer=None,
+        preview_admitter=None,
+        clock: Callable[[], datetime],
+        actor_provider=None,
+    ):
         self.conn = conn
         self.commands = WorkbenchCommandService(conn)
         self.repo = WorkbenchTrialRepository(conn)
         self.active_scope = WorkbenchActiveScopeRepository(conn)
-        self.context_factory, self.context_admitter = context_factory, context_admitter
+        self.preview_retainer, self.preview_admitter = preview_retainer, preview_admitter
         self.clock, self.actor_provider = clock, actor_provider or getpass.getuser
 
-    def _execute(self, action, ref, intent, token, key, *, prefetch, mutate):
-        """One draft write: ``prefetch(ticket)`` returns ``(prepared, write stamp)`` with no transaction open and
+    def _execute(self, action, *, prefetch, mutate):
+        """One draft write: ``prefetch()`` returns ``(prepared, write stamp)`` with no transaction open and
         ``mutate(prepared)`` only writes under the write lock."""
         return self.commands.execute_prefetched(
-            request_key=key,
             action=action,
-            context_ref=ref,
-            normalized_input=intent,
-            admit_ticket=lambda: self.context_admitter(token, ref, action),
             prefetch=prefetch,
-            confirm_in_lock=_confirm_live,
+            confirm_in_lock=_noop_confirm,
             mutate=mutate,
         )
 
-    def _new_draft(self, draft: PreparedDraft, targets: ArchiveTargets, ticket):
-        """Confirm the ticket's full snapshot against the rebuilt base, check it and encode what a new draft stores: its
-        admission in stored form with its run archive, its rows, the validation of its one check, its creation time
-        and name. Returns it with the write stamp of the read transaction it was read in."""
-        ticket.confirm_snapshot(draft.write_snapshot())
-        validation = draft.evaluate().validation
+    def _new_draft(self, draft: PreparedDraft, targets: ArchiveTargets, *, expected_digest: Optional[str]):
+        """Verify the deterministic preview digest (when bound to a preview), then encode what a new draft stores: its
+        admission in stored form with its run archive, its rows, its creation time and name. Returns it with the write
+        stamp of the read transaction it was read in."""
+        evaluation = draft.evaluate()
+        if expected_digest is not None and draft.preview_digest(evaluation) != expected_digest:
+            raise WorkbenchCommandRejected("stale_write", _PREVIEW_STALE)
         live = draft.live
         encoded = encode_draft(
             stored_admission(draft.admission, live["capture"].scoped_archive(targets)),
             draft.rows,
-            validation,
             name=draft.name,
             created_at=live["evaluated_at"].isoformat(timespec="seconds"),
         )
@@ -187,10 +207,16 @@ class WorkbenchTrialService:
             return latest, draft, draft.evaluate()
 
         latest, draft, evaluation = run_with_stamp_retry(check_once)
-        context = self.context_factory(
-            next(iter(intent["base"].values())),
-            [CREATE],
-            StagedWriteSnapshot(head_snapshot=_create_head(latest), full_snapshot=draft.write_snapshot()),
+        base_kind, base_ref = next(iter(intent["base"].items()))
+        preview_ref = (
+            self.preview_retainer(
+                CREATE,
+                target_identity=("trial_create", base_kind, base_ref, latest["plan_ref"], latest["version"]),
+                normalized_input={"base": intent["base"], "scope": intent["scope"]},
+                preview_output_digest=draft.preview_digest(evaluation),
+            )
+            if self.preview_retainer is not None
+            else None
         )
         return {
             "base": intent["base"],
@@ -200,30 +226,45 @@ class WorkbenchTrialService:
             "task_count": len(draft.rows),
             "validation": evaluation.validation,
             "issue_subjects": issue_subjects(evaluation.validation["issues"], draft.rows, origin=draft.live["origin"]),
-            "write_context": context,
+            "preview_ref": preview_ref,
+            "capabilities": {CREATE: True},
+            "blocked_reasons": [],
         }
 
-    def create(self, value, write_token, request_key):
-        intent = create_input(value)
-        base_ref = next(iter(intent["base"].values()))
+    def create(self, value, request_key):
+        expected_baseline: Optional[Tuple[Any, Any]] = None
+        expected_digest: Optional[str] = None
+        if self.preview_admitter is not None:
+            if not keys_conform(value, ("preview_ref",), ("name",)):
+                reject("invalid_input", SHAPE_REJECTED, 400)
+            record = self.preview_admitter(CREATE, value["preview_ref"], stale_message=_PREVIEW_STALE)
+            if (
+                type(record.target_identity) is not tuple
+                or len(record.target_identity) != 5
+                or record.target_identity[0] != "trial_create"
+            ):
+                raise WorkbenchCommandRejected("stale_write", _PREVIEW_STALE)
+            expected_baseline = (record.target_identity[3], record.target_identity[4])
+            expected_digest = record.preview_output_digest
+            merged = {**record.normalized_input, **({"name": value["name"]} if "name" in value else {})}
+            intent = create_input(merged)
+        else:
+            intent = create_input(value)
 
-        def prefetch(ticket):
+        def prefetch():
             with candidate_read_snapshot(self.conn):
-                # 预检之后正式计划换了版本，旧票在重建底稿之前就过时。
+                # 预检之后正式计划换了版本，旧预检在重建底稿之前就过时。
                 latest = self.active_scope.latest_official_head()
-                ticket.confirm_head(_create_head(latest))
+                if expected_baseline is not None and (latest["plan_ref"], latest["version"]) != expected_baseline:
+                    raise WorkbenchCommandRejected("stale_write", _PREVIEW_STALE)
                 with open_new_draft_facts(self.conn) as facts:
                     base = load_create_base(facts, intent, latest=latest, evaluated_at=self.clock())
                     targets = _archive_targets(base)
                     materialize_trial_checks(facts.capture, base.rows)
-            return self._new_draft(prepare_draft(base), targets, ticket)
+            return self._new_draft(prepare_draft(base), targets, expected_digest=expected_digest)
 
         return self._execute(
             CREATE,
-            base_ref,
-            intent,
-            write_token,
-            request_key,
             prefetch=prefetch,
             mutate=partial(self._write_new_draft, request_key),
         )
@@ -242,15 +283,15 @@ class WorkbenchTrialService:
 
         header, latest, draft, evaluation = run_with_stamp_retry(check_once)
         baseline = draft.admission["baseline"]
-        context = self.context_factory(
-            draft_ref,
-            [REFRESH],
-            StagedWriteSnapshot(
-                head_snapshot=draft_write_snapshot(
-                    header, baseline_ref=latest["plan_ref"], baseline_version=latest["version"]
-                ),
-                full_snapshot=draft.write_snapshot(),
-            ),
+        preview_ref = (
+            self.preview_retainer(
+                REFRESH,
+                target_identity=("trial_draft", draft_ref, header["revision"], latest["plan_ref"], latest["version"]),
+                normalized_input={"draft_ref": draft_ref, "revision": header["revision"], "status": header["status"]},
+                preview_output_digest=draft.preview_digest(evaluation),
+            )
+            if self.preview_retainer is not None
+            else None
         )
         return {
             "draft_ref": draft_ref,
@@ -262,31 +303,54 @@ class WorkbenchTrialService:
             "task_count": len(draft.rows),
             "validation": evaluation.validation,
             "issue_subjects": issue_subjects(evaluation.validation["issues"], draft.rows, origin=draft.live["origin"]),
-            "write_context": context,
+            "preview_ref": preview_ref,
+            "capabilities": {REFRESH: True},
+            "blocked_reasons": [],
         }
 
-    def refresh(self, draft_ref, value, write_token, request_key):
+    def refresh(self, draft_ref, value, request_key):
         reference(draft_ref)
-        intent = refresh_input(value)
+        expected_revision: Optional[int] = None
+        expected_status: Optional[str] = None
+        expected_baseline: Optional[Tuple[Any, Any]] = None
+        expected_digest: Optional[str] = None
+        if self.preview_admitter is not None:
+            if not keys_conform(value, ("preview_ref",), ("name",)):
+                reject("invalid_input", SHAPE_REJECTED, 400)
+            record = self.preview_admitter(REFRESH, value["preview_ref"], stale_message=_PREVIEW_STALE)
+            if (
+                type(record.target_identity) is not tuple
+                or len(record.target_identity) != 5
+                or record.target_identity[:2] != ("trial_draft", draft_ref)
+            ):
+                raise WorkbenchCommandRejected("stale_write", _PREVIEW_STALE)
+            expected_revision = record.target_identity[2]
+            expected_status = record.normalized_input["status"]
+            expected_baseline = (record.target_identity[3], record.target_identity[4])
+            expected_digest = record.preview_output_digest
+        elif not keys_conform(value, (), ("name",)):
+            reject("invalid_input", SHAPE_REJECTED, 400)
+        custom_name = _admit_optional_draft_name(value["name"]) if "name" in value else None
 
-        def prefetch(ticket):
+        def prefetch():
             with candidate_read_snapshot(self.conn):
                 header, latest = admit_refresh_scalars(self.repo, self.active_scope, draft_ref)
-                ticket.confirm_head(
-                    draft_write_snapshot(header, baseline_ref=latest["plan_ref"], baseline_version=latest["version"])
-                )
+                if expected_revision is not None and (
+                    header["revision"] != expected_revision
+                    or header["status"] != expected_status
+                    or (latest["plan_ref"], latest["version"]) != expected_baseline
+                ):
+                    raise WorkbenchCommandRejected("stale_write", _PREVIEW_STALE)
                 with open_new_draft_facts(self.conn) as facts:
                     base = load_refresh_base(facts, self.repo, header, latest, evaluated_at=self.clock())
                     targets = _archive_targets(base)
                     materialize_trial_checks(facts.capture, base.rows)
-            return self._new_draft(prepare_draft(base), targets, ticket)
+            if custom_name is not None:
+                base = replace(base, name=custom_name)
+            return self._new_draft(prepare_draft(base), targets, expected_digest=expected_digest)
 
         return self._execute(
             REFRESH,
-            draft_ref,
-            intent,
-            write_token,
-            request_key,
             prefetch=prefetch,
             mutate=partial(self._write_new_draft, request_key),
         )
@@ -333,7 +397,6 @@ class WorkbenchTrialService:
             rows,
             TrialValidator(head["admission"], rows, live).evaluate(),
             live,
-            self.context_factory,
             resource_codes=resource_codes,
         )
         result["change_history"] = public_change_history(change_rows)
@@ -358,20 +421,30 @@ class WorkbenchTrialService:
             resource_codes,
         )
 
-    def _edit(self, action, ref, intent, token, key, prepare, mutate, *, names: bool = False):
-        """A write to an editing draft: its scalar head is checked against the ticket before the draft's archives or the
-        execution ledger are read, then ``prepare(head, rows, live)`` computes the write with no transaction open."""
+    def _edit(
+        self,
+        action,
+        ref,
+        *,
+        expected_draft_revision: int,
+        expected_plan_version: Optional[int],
+        prepare,
+        mutate,
+        names: bool = False,
+    ):
+        """A write to an editing draft: its scalar head and current official version are checked before the draft's
+        archives or the execution ledger are read, then ``prepare(head, rows, live)`` computes the write with no
+        transaction open."""
         reference(ref)
 
-        def prefetch(ticket):
+        def prefetch():
             with candidate_read_snapshot(self.conn):
                 header = self.require_draft_header(ref)
                 if header["status"] != "editing":
                     raise WorkbenchCommandRejected("stale_write", messages.STALE)
                 latest = self.active_scope.latest_official_head()
-                ticket.confirm_snapshot(
-                    draft_write_snapshot(header, baseline_ref=latest["plan_ref"], baseline_version=latest["version"])
-                )
+                if header["revision"] != expected_draft_revision or latest["version"] != expected_plan_version:
+                    raise WorkbenchCommandRejected("stale_write", messages.STALE)
                 head, rows, read = load_live_draft(
                     self.conn,
                     self.repo,
@@ -385,10 +458,11 @@ class WorkbenchTrialService:
             live = project_live(read)
             return prepare(head, rows, live), live["preflight_facts"].stamp
 
-        return self._execute(action, ref, intent, token, key, prefetch=prefetch, mutate=mutate)
+        return self._execute(action, prefetch=prefetch, mutate=mutate)
 
-    def change(self, draft_ref, value, write_token, request_key):
-        intent = change_input(value)
+    def change(self, draft_ref, value, request_key):
+        expected_draft_revision, expected_plan_version, body = _extract_draft_edit_baselines(value)
+        intent = change_input(body)
 
         def prepare(head, rows, live):
             validator = TrialValidator(head["admission"], rows, live)
@@ -407,10 +481,18 @@ class WorkbenchTrialService:
             # 改动行首行是被拖行，其后都是同步顺延的后道。
             return WorkbenchCommandOutcome("committed", _change_receipt(head, revision, len(change.rows) - 1))
 
-        return self._edit(CHANGE, draft_ref, intent.to_command_input(), write_token, request_key, prepare, mutate)
+        return self._edit(
+            CHANGE,
+            draft_ref,
+            expected_draft_revision=expected_draft_revision,
+            expected_plan_version=expected_plan_version,
+            prepare=prepare,
+            mutate=mutate,
+        )
 
-    def save(self, draft_ref, value, write_token, request_key):
-        intent = save_input(value)
+    def save(self, draft_ref, value, request_key):
+        expected_draft_revision, expected_plan_version, body = _extract_draft_edit_baselines(value)
+        intent = save_input(body)
 
         def prepare(head, rows, live):
             # 保存只建方案归档（与保存并采用同一组原语），不建完整页面投影；完整视图由写后读方案取得。
@@ -436,18 +518,26 @@ class WorkbenchTrialService:
                 "committed", {"draft_ref": write.draft_ref, "scenario_ref": write.scenario_ref, "name": write.name}
             )
 
-        return self._edit(SAVE, draft_ref, intent, write_token, request_key, prepare, mutate, names=True)
+        return self._edit(
+            SAVE,
+            draft_ref,
+            expected_draft_revision=expected_draft_revision,
+            expected_plan_version=expected_plan_version,
+            prepare=prepare,
+            mutate=mutate,
+            names=True,
+        )
 
-    def discard(self, draft_ref, value, write_token, request_key):
+    def discard(self, draft_ref, value, request_key):
         reference(draft_ref)
-        intent = discard_input(value)
+        if not keys_conform(value, ("expected_draft_revision",)):
+            reject("invalid_input", SHAPE_REJECTED, 400)
+        expected_draft_revision = _admit_positive_int(value["expected_draft_revision"])
 
-        def guard(ticket):
-            ticket.confirm_live()
+        def guard():
             header = self.require_draft_header(draft_ref)
-            if header["status"] != "editing":
+            if header["status"] != "editing" or header["revision"] != expected_draft_revision:
                 raise WorkbenchCommandRejected("stale_write", messages.STALE)
-            ticket.confirm_head(draft_head_snapshot(header))
             return self.clock().isoformat(timespec="seconds")
 
         def mutate(now):
@@ -463,11 +553,7 @@ class WorkbenchTrialService:
             )
 
         return self.commands.execute(
-            request_key=request_key,
             action=DISCARD,
-            context_ref=draft_ref,
-            normalized_input=intent,
-            admit_ticket=lambda: self.context_admitter(write_token, draft_ref, DISCARD),
             guard=guard,
             mutate=mutate,
         )

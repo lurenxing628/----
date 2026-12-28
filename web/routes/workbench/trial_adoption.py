@@ -14,17 +14,17 @@ from web.api_responses import json_response, query_success
 from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
-from .read_context import current_snapshot_time, unbound_snapshot
 from .request_json import BodyTexts, command_body, read_json_body, rejecter, single_value_arguments
-from .write_context import admit_write_context, issue_write_context
+from .request_params import current_snapshot_time
+from .write_context import admit_preview, retain_preview
 
 
 def _service(clock):
     return WorkbenchTrialAdoptionService(
         g.db,
-        integration_enabled=current_app.config.get("WORKBENCH_CANDIDATE_ADOPTION_ENABLED"),
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
+        integration_enabled=bool(current_app.config.get("WORKBENCH_CANDIDATE_ADOPTION_ENABLED")),
+        preview_retainer=retain_preview,
+        preview_admitter=admit_preview,
         clock=clock,
     )
 
@@ -32,9 +32,9 @@ def _service(clock):
 def _save_and_adopt_service(clock):
     return WorkbenchTrialSaveAndAdoptService(
         g.db,
-        integration_enabled=current_app.config.get("WORKBENCH_CANDIDATE_ADOPTION_ENABLED"),
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
+        integration_enabled=bool(current_app.config.get("WORKBENCH_CANDIDATE_ADOPTION_ENABLED")),
+        preview_retainer=retain_preview,
+        preview_admitter=admit_preview,
         clock=clock,
     )
 
@@ -47,7 +47,7 @@ _BODY = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE, incomplete=SHAPE
 def trial_adoption_read(scenario_ref):
     single_value_arguments((), message="采用记录查询不支持附加筛选参数，请刷新页面后重试。")
     as_of = current_snapshot_time()
-    return query_success(read_trial_scenario_adoption(g.db, scenario_ref), unbound_snapshot(as_of))
+    return query_success(read_trial_scenario_adoption(g.db, scenario_ref), as_of)
 
 
 @api_endpoint
@@ -56,17 +56,13 @@ def trial_adopt_preview(scenario_ref):
         rejecter(SHAPE_REJECTED)()
     as_of = current_snapshot_time()
     data = _service(lambda: as_of).preview(scenario_ref)
-    return query_success(data, unbound_snapshot(as_of))
+    return query_success(data, as_of)
 
 
 @api_endpoint
 def trial_adopt(scenario_ref):
-    value = command_body(_BODY, stale="本页数据已过期，试调方案尚未采用。请刷新页面后重新点「确认正式采用」。")
-    return json_response(
-        _service(wall_clock(current_app)).adopt(
-            scenario_ref, value["write_token"], value["request_key"], value["input"]
-        )
-    )
+    value = command_body(_BODY)
+    return json_response(_service(wall_clock(current_app)).adopt(scenario_ref, value["request_key"], value["input"]))
 
 
 @api_endpoint
@@ -74,16 +70,14 @@ def trial_save_and_adopt_preview(draft_ref):
     expected_revision = expected_revision_input(read_json_body(_BODY))
     as_of = current_snapshot_time()
     data = _save_and_adopt_service(lambda: as_of).preview_save_and_adopt(draft_ref, expected_revision=expected_revision)
-    return query_success(data, unbound_snapshot(as_of))
+    return query_success(data, as_of)
 
 
 @api_endpoint
 def trial_save_and_adopt(draft_ref):
-    value = command_body(_BODY, stale="本页数据已过期，试调方案尚未保存或采用。请刷新页面后重新点「确认保存并采用」。")
+    value = command_body(_BODY)
     return json_response(
-        _save_and_adopt_service(wall_clock(current_app)).save_and_adopt(
-            draft_ref, value["write_token"], value["request_key"], value["input"]
-        )
+        _save_and_adopt_service(wall_clock(current_app)).save_and_adopt(draft_ref, value["request_key"], value["input"])
     )
 
 

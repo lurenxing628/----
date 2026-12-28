@@ -19,7 +19,6 @@ class OperationEffort:
 
     op_id: int
     batch_id: Optional[str]
-    piece_id: Optional[str]
     source: str
     target_quantity: Optional[int]
     remaining_quantity: Optional[int]
@@ -42,7 +41,6 @@ class OperationEffort:
         return {
             "op_id": self.op_id,
             "batch_id": self.batch_id,
-            "piece_id": self.piece_id,
             "source": self.source,
             "target_quantity": self.target_quantity,
             "remaining_quantity": self.remaining_quantity,
@@ -78,7 +76,6 @@ RUNTIME_EFFORT_ITEM_KEYS = frozenset(
     (
         "op_id",
         "batch_id",
-        "piece_id",
         "source",
         "target_quantity",
         "remaining_quantity",

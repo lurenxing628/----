@@ -98,7 +98,6 @@ REMAINING_FIELDS = (
     "零件名称",
     "工序号",
     "工序名称",
-    "分件编号",
     "排产时安排状态",
     "排产时说明",
 ) + tuple(label for label, _ in EFFORT_FIELDS)
@@ -192,8 +191,6 @@ def _explanations(data):
         }
         for support in entry["supporting_refs"]:
             drill = support["drill"]
-            detail_query = drill.get("detail_query") or {}
-            side = detail_query.get("event_side") or support["side"]
             yield {
                 "记录类型": "关联依据",
                 "名称": entry["label"],
@@ -203,7 +200,7 @@ def _explanations(data):
                 "相关明细页签": _SUPPORT_TAB_LABELS[drill.get("comparison_tab", "gantt")],
                 "相关明细比较起点": local_time_text(drill["range_start"]),
                 "相关明细比较终点": local_time_text(drill["range_end"]),
-                "相关明细侧别": _SUPPORT_SIDE_LABELS[side],
+                "相关明细侧别": _SUPPORT_SIDE_LABELS[support["side"]],
                 "关联依据": support["label"],
             }
 
@@ -224,13 +221,6 @@ def recommendation_export_records(source, data):
     explanation = list(_explanations(data))
     groups = source.completion.groups(data["candidates"])
     by_candidate = {ref: index + 1 for index, group in enumerate(groups) for ref in group["candidate_refs"]}
-    fixed = data["recommendation"]["candidate_ref"]
-    reference_comp = source.computation_key("reference")
-    reference_common = (
-        set(source.completion.common_refs(fixed))
-        if fixed is not None and source.computation_key(fixed) != reference_comp
-        else set()
-    )
     contexts = [(row["candidate_ref"], row["label"], "candidate") for row in data["candidates"]]
     if source.comparison_mode == "admission_official":
         contexts.append(("reference", source.baseline["label"], "admission_official"))
@@ -238,11 +228,7 @@ def recommendation_export_records(source, data):
     completion, remaining = [], []
     for key, label, kind, scope in scopes:
         available = scope["source_available"]
-        row_common = (
-            reference_common
-            if source.computation_key(key) == reference_comp
-            else set(source.completion.common_refs(key))
-        )
+        row_common = set(source.completion.common_refs(key)) if kind == "candidate" else set()
         identity = {
             "安排组号": by_candidate.get(key),
             "安排来源类型": BASELINE_KIND_LABELS[kind],
@@ -251,12 +237,12 @@ def recommendation_export_records(source, data):
         }
         for row in source.completion.delivery(key):
             ref = row["batch_ref"]
-            category, complete = batch_arrangement(row, available)
+            category = batch_arrangement(row, available)
             completion.append(
                 {
                     **identity,
                     "批次号": row["batch_id"],
-                    "双方工序都已排齐": boolean_text(ref in row_common and complete),
+                    "双方工序都已排齐": "" if kind == "admission_official" else boolean_text(ref in row_common),
                     "批次工序安排状态": category,
                     "交付状态": batch_risk_label(row, available),
                     "交期状态": DUE_STATE_LABELS[row["due_state"]],
@@ -280,7 +266,6 @@ def recommendation_export_records(source, data):
                     "零件名称": row["part_label"],
                     "工序号": row["sequence"],
                     "工序名称": row["process_label"],
-                    "分件编号": row["piece_id"],
                     "排产时安排状态": ADMISSION_STATUS_LABELS[row["disposition_status"]],
                     "排产时说明": issue_text(row["reasons"]),
                 }
@@ -304,11 +289,11 @@ def recommendation_export_records(source, data):
     return {"推荐说明": explanation, "工序安排": completion, "剩余需求": remaining}
 
 
-def common_export_columns(data, snapshot):
+def common_export_columns(data, as_of: str):
     scope, baseline = data["scope"], data["baseline"]
     identities = data["export_identities"]
     return [
-        local_time_text(snapshot["as_of"]),
+        local_time_text(as_of),
         identities["recommended_label"],
         identities["selected_label"],
         COMPARISON_MODE_LABELS[scope["comparison_mode"]],
@@ -320,8 +305,8 @@ def common_export_columns(data, snapshot):
     ]
 
 
-def recommendation_export_tables(data, snapshot):
-    common = common_export_columns(data, snapshot)
+def recommendation_export_tables(data, as_of: str):
+    common = common_export_columns(data, as_of)
     definitions = (("推荐说明", EXPLANATION_FIELDS), ("工序安排", COMPLETION_FIELDS), ("剩余需求", REMAINING_FIELDS))
     return {
         title: (
@@ -332,8 +317,8 @@ def recommendation_export_tables(data, snapshot):
     }
 
 
-def recommendation_csv(data, snapshot):
-    common = dict(zip(COMMON_HEADERS, common_export_columns(data, snapshot)))
+def recommendation_csv(data, as_of: str):
+    common = dict(zip(COMMON_HEADERS, common_export_columns(data, as_of)))
     return RECOMMENDATION_CSV_HEADERS, [
         [merged.get(field) for field in RECOMMENDATION_CSV_HEADERS]
         for title, rows in data["export_recommendation"].items()

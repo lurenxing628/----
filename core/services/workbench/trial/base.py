@@ -1,11 +1,11 @@
 """Copy the explicit complete base."""
 
+import hashlib
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Sequence
 
-from core.models.enums import OperationEffortBasis, RetentionReason, ScheduleBasisKind
-from core.models.target_quantity import target_quantity
+from core.models.enums import OperationEffortBasis, OperationQuantityBasis, RetentionReason, ScheduleBasisKind
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
 from core.models.workbench_trial import issue, reject
@@ -21,6 +21,7 @@ from core.services.workbench.plan.projection import project_official_plan
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.shared.local_datetime import row_interval, us_to_datetime
 from core.shared.refs import new_ref
+from core.shared.strict_json import canonical_json
 from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
 from data.repositories.workbench_plan_identity_repo import (
     WorkbenchPlanIdentityRepository,
@@ -104,17 +105,15 @@ def _plan(facts: LivePreflightFacts, ref, latest):
 
 def _official_point_work(raw_row):
     """The point work of an official plan row the plan stored as a point event (``Schedule.is_point_event``)."""
-    target_basis, _ = target_quantity(raw_row["piece_id"], raw_row["batch_quantity"])
     return {
         "operation": {
             "id": raw_row["op_id"],
-            "piece_id": raw_row["piece_id"],
             "source": raw_row["source"],
             "setup_us": raw_row["setup_us"],
             "unit_us": raw_row["unit_us"],
         },
         "batch": {"quantity": raw_row["batch_quantity"]},
-        "execution": {"target_quantity": raw_row["quantity"], "target_basis": target_basis},
+        "execution": {"target_quantity": raw_row["quantity"], "target_basis": OperationQuantityBasis.BATCH.value},
     }
 
 
@@ -123,7 +122,7 @@ def _candidate_point_work(op, batch, execution):
     candidate (``schedule_payload_contract``), so its operation, batch quantity and execution target are taken as
     the run archived them."""
     return {
-        "operation": {key: op[key] for key in ("id", "piece_id", "source", "setup_us", "unit_us")},
+        "operation": {key: op[key] for key in ("id", "source", "setup_us", "unit_us")},
         "batch": {"quantity": batch["quantity"]},
         "execution": {key: execution[key] for key in ("target_quantity", "target_basis")},
     }
@@ -396,7 +395,7 @@ def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str
     )
     issues = _uncovered_issues(origin)
     # 原前后关系只在来源的全部成员里找（正式计划来源是这一版归档里的成员）。
-    source_preds = _predecessors(rows, origin, issues)
+    source_preds = _predecessors(rows, origin)
     admission["base_issues"] = issues
     _attach_original_context(rows, origin, live, published)
     resolved_anchors = resolve_execution_anchors(rows, live)
@@ -416,10 +415,11 @@ def _original_external_judge(source: TrialSource, live):
 
 
 def _attach_original_context(rows, origin, live, published):
-    """每行的建稿时执行快照、任务展示目标量/整批量与原外协分组。正式计划来源里建稿前已退出本次试调（已删除、被替换或
-    已撤出）的行保留该版发布目标量（``Schedule.quantity``）与发布批次头整批量（``batch_heads``），外协原分组取这一版
-    发布来源归档里的（``published.external_groups``），不按当前活表核对；其余行取 ``original["execution"]["target_quantity"]``
-    与 ``original["batch"]["quantity"]``，外协工序照常按 ``_original_external_judge`` 核对。"""
+    """每行的任务展示目标量/整批量与原外协分组（来源执行快照由 ``origin.source_execution[op_ref]`` 统一提供）。
+    正式计划来源里建稿前已退出本次试调（已删除、被替换或已撤出）的行保留该版发布目标量（``Schedule.quantity``）
+    与发布批次头整批量（``batch_heads``），外协原分组取这一版发布来源归档里的（``published.external_groups``），
+    不按当前活表核对；其余行取 ``original_execution[op_ref]["target_quantity"]`` 与 ``original["batch"]["quantity"]``，
+    外协工序照常按 ``_original_external_judge`` 核对。"""
     original_execution = origin.source_execution
     exited_refs = origin.exited_refs
     batch_heads = origin.source.document["batch_heads"] if isinstance(origin.source, OfficialTrialSource) else None
@@ -427,11 +427,10 @@ def _attach_original_context(rows, origin, live, published):
     for row in rows:
         op_ref = row["operation_ref"]
         original = row["original"]
-        original["execution"] = original_execution[op_ref]
         if batch_heads is not None and op_ref in exited_refs:
             original["batch_quantity"] = batch_heads[original["batch_ref"]]["quantity"]
         else:
-            original["quantity"] = original["execution"]["target_quantity"]
+            original["quantity"] = original_execution[op_ref]["target_quantity"]
             original["batch_quantity"] = original["batch"]["quantity"]
         original["external_group"] = None
         if original["operation"]["source"] == "external":
@@ -457,12 +456,35 @@ def _attach_original_context(rows, origin, live, published):
             original["external_group"] = external_group(judge, original["operation"], original["batch"]["part_no"])
 
 
-def _predecessors(rows, origin, issues):
-    """Fill each row's original predecessors from ``topology.source_predecessors`` and append split-batch problems."""
-    previous, problems = source_predecessors(origin)
-    issues.extend(problems)
+def _predecessors(rows, origin):
+    """Fill each row's original predecessors from ``topology.source_predecessors``."""
+    previous = source_predecessors(origin)
     for row in rows:
         key = row["original"]["operation"]["id"]
         if key in previous:
             row["original"]["predecessor_operation_refs"] = previous[key]
     return previous
+
+
+def trial_preview_digest(
+    snapshot: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    validation: Mapping[str, Any],
+) -> str:
+    """Deterministic SHA-256 preview digest for draft creation/refresh: maps ephemeral ``task_ref``/``related_task_ref``
+    on validation issues to stable ``(source_row_ref, operation_ref)`` pairs so two identical previews hash alike."""
+    task_to_stable = {row["task_ref"]: [row["source_row_ref"], row["operation_ref"]] for row in rows}
+    stable_issues = []
+    for item in validation["issues"]:
+        normalized = dict(item)
+        for key in ("task_ref", "related_task_ref"):
+            ref = normalized.get(key)
+            if ref in task_to_stable:
+                normalized[key] = task_to_stable[ref]
+        stable_issues.append(normalized)
+    payload = {
+        "snapshot": snapshot,
+        "issues": stable_issues,
+        "validation_status": validation["constraints_status"],
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()

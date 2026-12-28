@@ -1,9 +1,11 @@
-"""Read-only preview, then a validated adoption prepared outside the write lock and one durable adoption receipt."""
+"""Read-only preview, then a validated adoption prepared outside the write lock and one durable official plan."""
 
 import getpass
+import hashlib
+import uuid
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Mapping
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_run_adoption import (
@@ -12,9 +14,8 @@ from core.models.workbench_run_adoption import (
     CandidateAdoptionEvidence,
     adoption_input,
 )
-from core.models.workbench_run_compute import EntryDigests
 from core.models.workbench_run_job import validate_run_ref
-from core.services.workbench.history_entries.writer import prepare_run_entry_digests, record_adoption_entry
+from core.services.workbench import messages
 from core.services.workbench.plan.official_persistence import (
     PreparedOfficialPlan,
     generation_adoption_labels,
@@ -22,6 +23,7 @@ from core.services.workbench.plan.official_persistence import (
     prepare_official_plan,
     write_official_plan_in_tx,
 )
+from core.shared.strict_json import canonical_json
 
 from .adoption_host import AdoptionCommandHost
 from .candidate_adoption_validation import (
@@ -33,20 +35,28 @@ from .candidate_adoption_validation import (
 )
 
 
+def _digest_preview(payload: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class _PreparedCandidateAdoption:
-    """One validated candidate adoption ready to write under the write lock: its official plan, its history entry
-    digests and the receipt's candidate and run."""
+    """One validated candidate adoption ready to write under the write lock."""
 
     candidate_ref: str
     run_ref: str
-    request_key: str
-    provenance: Mapping[str, Any]
     plan: PreparedOfficialPlan
-    entry_digests: EntryDigests
 
 
-def _prepare_adoption(evidence: CandidateAdoptionEvidence, intent, request_key, *, application_operator, adopted_at):
+def _prepare_adoption(
+    evidence: CandidateAdoptionEvidence,
+    intent,
+    request_key: str,
+    *,
+    receipt_ref: str,
+    application_operator: str,
+    adopted_at,
+) -> _PreparedCandidateAdoption:
     provenance, task_snapshots = adoption_provenance_and_snapshots(evidence)
     audit = {
         "source": "workbench_candidate_adoption",
@@ -65,20 +75,13 @@ def _prepare_adoption(evidence: CandidateAdoptionEvidence, intent, request_key, 
         task_snapshots=task_snapshots,
         deferred_reasons=evidence.deferred_reasons,
         audit=audit,
+        receipt_ref=receipt_ref,
         application_operator=application_operator,
         adopted_at=adopted_at,
         adoption_labels=generation_adoption_labels(evidence.generation_facts),
         frozen_resource=partial(generation_resource, evidence.generation_facts),
     )
-    digests = prepare_run_entry_digests(
-        evidence.run_ref,
-        evidence.capture,
-        evidence.generation_facts,
-        evidence.receipt,
-        evidence.candidate,
-        evidence.tasks,
-    )
-    return _PreparedCandidateAdoption(evidence.candidate_ref, evidence.run_ref, request_key, provenance, plan, digests)
+    return _PreparedCandidateAdoption(evidence.candidate_ref, evidence.run_ref, plan)
 
 
 def _write_adoption_in_tx(conn, prepared: _PreparedCandidateAdoption) -> WorkbenchCommandOutcome:
@@ -92,18 +95,6 @@ def _write_adoption_in_tx(conn, prepared: _PreparedCandidateAdoption) -> Workben
             "official_plan": plan,
             "row_count": written.row_count,
         },
-        after_receipt=lambda receipt_ref, committed_at_utc: record_adoption_entry(
-            conn,
-            request_key=prepared.request_key,
-            receipt_ref=receipt_ref,
-            committed_at_utc=committed_at_utc,
-            provenance=prepared.provenance,
-            entry_digests=prepared.entry_digests,
-            plan_ref=plan["plan_ref"],
-            plan_version=plan["version"],
-            adopted_at=written.adopted_second,
-            schedule_time=written.schedule_time,
-        ),
     )
 
 
@@ -112,9 +103,15 @@ class WorkbenchRunCandidateAdoptionService(AdoptionCommandHost):
     _blocked_error = CandidateAdoptionBlocked
     _disabled_code = "candidate_adoption_not_connected"
     _outer_message = "Candidate adoption must own the outer transaction"
-    _busy_message = "正在排产，这次采用没有执行，正式计划没有改动。请等排产结束后点「重新预检」，核对通过后再确认采用。"
 
-    def preview(self, candidate_ref):
+    def _valid_preview_payload(self, candidate_ref: str, evidence: CandidateAdoptionEvidence) -> Dict[str, Any]:
+        return {
+            "candidate_ref": candidate_ref,
+            "run_ref": evidence.run_ref,
+            **self._preview_result(evidence, warnings=()),
+        }
+
+    def preview(self, candidate_ref: str) -> Dict[str, Any]:
         self._outer()
         validate_run_ref(candidate_ref)
         try:
@@ -129,38 +126,54 @@ class WorkbenchRunCandidateAdoptionService(AdoptionCommandHost):
             return {
                 "candidate_ref": candidate_ref,
                 "validation": {"status": "blocked", "can_adopt": False, "issues": issues},
-                "write_context": {
-                    "write_token": None,
-                    "expires_at": None,
-                    "capabilities": {ADOPT_ACTION: False},
-                    "blocked_reasons": issues,
-                },
+                "capabilities": {ADOPT_ACTION: False},
+                "blocked_reasons": issues,
             }
-        return {
-            "candidate_ref": candidate_ref,
-            "run_ref": evidence.run_ref,
-            **self._preview_result(candidate_ref, evidence, warnings=()),
-        }
+        return self._valid_preview_payload(candidate_ref, evidence)
 
-    def adopt(self, candidate_ref, write_token, request_key, value):
+    def adopt(
+        self,
+        candidate_ref: str,
+        request_key: str,
+        value: Any,
+        *,
+        expected_snapshot: Optional[Mapping[str, Any]] = None,
+        expected_preview_digest: Optional[str] = None,
+        confirm_in_lock: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
         validate_run_ref(candidate_ref)
         intent = adoption_input(value, default_reason="正式采用排产方案")
+        receipt_ref = uuid.uuid4().hex
 
-        def prefetch(ticket):
+        def _confirm_in_lock(_prepared: _PreparedCandidateAdoption) -> None:
+            if confirm_in_lock is not None:
+                confirm_in_lock()
+
+        def prefetch():
             loaded = load_adoption(self.conn, candidate_ref, clock=self.clock)
-            # 新鲜度复核先于写票快照：正式计划已变的合法旧票照常报过期与现场分裂明细，不被快照核对抢报 stale_write。
+            # 新鲜度复核先于预检基线核对：正式计划已变的合法旧预检照常报过期与现场分裂明细，不被基线核对抢报 stale_write。
             admitted = admit_loaded_adoption(loaded)
-            ticket.confirm_snapshot(admitted.snapshot)
+            if expected_snapshot is not None and admitted.snapshot != expected_snapshot:
+                raise WorkbenchCommandRejected("stale_write", messages.STALE)
             evidence = validate_admitted_adoption(admitted)
-            return _prepare_adoption(
-                evidence, intent, request_key, application_operator=getpass.getuser(), adopted_at=loaded.evaluated_at
-            ), loaded.facts.stamp
+            if expected_preview_digest is not None:
+                if _digest_preview(self._valid_preview_payload(candidate_ref, evidence)) != expected_preview_digest:
+                    raise WorkbenchCommandRejected("stale_write", messages.STALE)
+            return (
+                _prepare_adoption(
+                    evidence,
+                    intent,
+                    request_key,
+                    receipt_ref=receipt_ref,
+                    application_operator=getpass.getuser(),
+                    adopted_at=loaded.evaluated_at,
+                ),
+                loaded.facts.stamp,
+            )
 
         return self._execute_adoption(
-            candidate_ref,
-            write_token,
-            request_key,
-            intent,
+            receipt_ref=receipt_ref,
             prefetch=prefetch,
+            confirm_in_lock=_confirm_in_lock,
             write=partial(_write_adoption_in_tx, self.conn),
         )

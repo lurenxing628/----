@@ -11,20 +11,18 @@ SCENARIO_ROW_FORMAT = "permanent_rows_v1"
 OMITTED_SCENARIO_KEYS = frozenset(
     ("tasks", "capacity", "change_history", "resources", "impacts", "impact_summary", "time_scope", "comparison")
 )
-SCENARIO_RESOURCE_KEYS = frozenset(("machines", "operators", "authorizations", "op_types"))
+SCENARIO_RESOURCE_KEYS = frozenset(("machines", "operators", "op_types"))
 _HEADER_PREFIX = '{"format":"' + SCENARIO_ROW_FORMAT + '","snapshot":'
 _INVALID_SCENARIO = "试调方案数据已损坏，无法打开，请刷新重试或联系维护人员。"
-# 一条已保存任务的载荷存保存时现场才有的事实（执行状态 execution 与保护判定 locked），
-# 以及三项血缘身份（草稿任务号 draft_task_ref、来源底稿行号 origin_row_ref、来源底稿任务号 origin_task_ref）；
-# 现安排存在方案行自身列上；原工作是它所出自的草稿行（source_row_ref）的原样，草稿行写入后永不改动，读回时按它联查。
-SCENARIO_TASK_FIELDS = frozenset(("execution", "locked", "draft_task_ref", "origin_row_ref", "origin_task_ref"))
+# 一条已保存任务的载荷只存保存时现场才有的事实（执行状态 execution 与保护判定 locked）；
+# 方案复用草稿行永久身份（row_ref/task_ref）与血缘身份（origin_row_ref/origin_task_ref），
+# 现安排存在方案行自身列上；原工作与草稿行身份在读回时按 source_row_ref 联查 WorkbenchTrialRows。
+SCENARIO_TASK_FIELDS = frozenset(("execution", "locked"))
 _SNAPSHOT_TASK_FIELDS = ("execution", "locked")
 
 
 @dataclass(frozen=True)
 class EncodedScenarioRow:
-    row_ref: str
-    task_ref: str
     source_row_ref: str
     ordinal: int
     operation_ref: str
@@ -48,13 +46,10 @@ def check_scenario_bytes(size: int) -> int:
     return size
 
 
-def _compact_task_payload(task: Mapping[str, Any], row: Mapping[str, Any]) -> Dict[str, Any]:
+def _compact_task_payload(task: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "execution": task["execution"],
         "locked": task["locked"],
-        "draft_task_ref": row["draft_task_ref"],
-        "origin_row_ref": row["source_row_ref"],
-        "origin_task_ref": row["source_task_ref"],
     }
 
 
@@ -77,14 +72,12 @@ def encode_scenario(
     encoded_rows, bodies = [], 0
     for task, row in zip(archive_tasks, rows):
         curr_text, curr_encoded = encode_trial_text(row["current"])
-        payload_text, payload_encoded = encode_trial_text(_compact_task_payload(task, row))
+        payload_text, payload_encoded = encode_trial_text(_compact_task_payload(task))
         bodies += len(curr_encoded) + len(payload_encoded)
         check_scenario_bytes(header_bytes + resources_bytes + bodies)
         encoded_rows.append(
             EncodedScenarioRow(
-                row_ref=row["row_ref"],
-                task_ref=row["task_ref"],
-                source_row_ref=row["draft_row_ref"],
+                source_row_ref=row["row_ref"],
                 ordinal=row["ordinal"],
                 operation_ref=row["operation_ref"],
                 current_json=curr_text,
@@ -151,10 +144,8 @@ def scenario_snapshot(
                 "ordinal": columns["ordinal"],
                 "original": original,
                 "current": current,
-                "draft_row_ref": columns["source_row_ref"],
-                "draft_task_ref": payload["draft_task_ref"],
-                "source_row_ref": payload["origin_row_ref"],
-                "source_task_ref": payload["origin_task_ref"],
+                "source_row_ref": columns["origin_row_ref"],
+                "source_task_ref": columns["origin_task_ref"],
             }
         )
     return dict(metadata, tasks=tasks), rows

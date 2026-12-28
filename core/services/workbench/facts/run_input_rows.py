@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import fields
-from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NamedTuple, NoReturn, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from core.models.batch import Batch
 from core.models.batch_operation import BatchOperation
@@ -10,8 +10,7 @@ from core.models.enums import SourceType
 from core.models.workbench_preflight import issue
 from core.models.workbench_run_compute import CandidateRunInputError, fail
 
-from .candidate_projection import AdmittedDispositions, admit_disposition_rows
-from .preflight_dependencies import link_chain, link_predecessors
+from .preflight_dependencies import link_chain
 
 _SCHEDULED = ("eligible", "auto_assign_required")
 
@@ -22,7 +21,7 @@ def batch_model(row):
 
 
 def operation_model(row):
-    """``row`` is a stored operation: its primary/foreign keys, sequence, ``op_type_name``, ``piece_id`` and numeric domains are held by the BatchOperations table constraints."""
+    """``row`` is a stored operation: its primary/foreign keys, sequence, ``op_type_name`` and numeric domains are held by the BatchOperations table constraints."""
     if row["source"] == SourceType.INTERNAL.value:
         for key in ("setup_us", "unit_us"):
             if row[key] is None:
@@ -103,7 +102,6 @@ def classify_rows(
             "op_id": op.id,
             "batch_ref": batch["ref"],
             "batch_id": op.batch_id,
-            "piece_id": op.piece_id,
             "sequence": op.seq,
             "status": status,
             "issues": reasons,
@@ -118,7 +116,7 @@ def classify_rows(
         if op.id in cycles:
             row["external_execution_cycle"] = cycles[op.id]
         rows.append(row)
-    _link_dispositions(rows, raw_batches, selection.piece_scope)
+    _link_dispositions(rows, raw_batches)
     blocked = [row for row in rows if row["status"] == "blocked"]
     if blocked:
         raise CandidateRunInputError(
@@ -182,7 +180,6 @@ def preflight_classification(
             "op_id": op.id,
             "batch_ref": source["batch_ref"],
             "batch_id": op.batch_id,
-            "piece_id": op.piece_id,
             "sequence": op.seq,
             "status": status,
             "issues": reasons,
@@ -212,33 +209,6 @@ def preflight_classification(
         raise CandidateRunInputError(
             "no_eligible_operations", "选定范围内没有可排的工序。请调整范围后重试。", issues=rows
         )
-    return rows, _mutable_scope(operations, rows)
-
-
-def _disposition_mismatch() -> NoReturn:
-    fail(
-        "admission_disposition_mismatch",
-        "排产时保存的工序处置和这次排产读到的工序对不上，这次排产没有计算。请重新做排产检查。",
-    )
-
-
-def admit_run_dispositions(raw) -> AdmittedDispositions:
-    """Admit and index a run's saved disposition rows once for both solver classification and decision read models."""
-    return admit_disposition_rows(raw, on_invalid=_disposition_mismatch)
-
-
-def admitted_classification(operations, admitted: AdmittedDispositions, protected_ids):
-    """The admission's archived classification is the run's only disposition source.
-
-    Disposition and computation read the same admitted run archive, so the worker
-    never reclassifies: date-dependent material readiness cannot drift overnight. The admission's unique ``op_id``
-    index covers exactly ``operations``, one row each.
-    """
-    rows = admitted.rows
-    if admitted.by_id.keys() != {op.id for op in operations} or {
-        row["op_id"] for row in rows if row["status"] == "protected"
-    } != set(protected_ids):
-        _disposition_mismatch()
     return rows, _mutable_scope(operations, rows)
 
 
@@ -274,15 +244,12 @@ def _mutable_scope(
     return mutable, presets, missing_internal_resources
 
 
-def _link_dispositions(rows, batches, piece_scope):
+def _link_dispositions(rows, batches):
     by_batch = defaultdict(list)
     for row in rows:
         by_batch[row["batch_id"]].append(row)
-    if piece_scope is None:
-        for chain in by_batch.values():
-            link_chain(chain)
-    else:
-        link_predecessors(rows, piece_scope)
+    for chain in by_batch.values():
+        link_chain(chain)
     for batch_id, batch in batches.items():
         if batch_id not in by_batch:
             fail(

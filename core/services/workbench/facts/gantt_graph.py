@@ -4,6 +4,8 @@ The critical chain comes from one aps-solver ``project`` gantt projection: tasks
 and every resource segment go in as integer microseconds and compact indexes, the chain's task indexes and edges come
 back and are mapped to task refs here."""
 
+from collections import defaultdict
+
 from core.infrastructure.kernel_session import default_kernel_session
 from core.infrastructure.wire_codec import (
     BIT_GANTT_GRAPH,
@@ -16,34 +18,26 @@ from core.infrastructure.wire_codec import (
     GanttTaskInputRow,
     ProjectRequest,
 )
-from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.shared.local_datetime import datetime_to_us, us_to_datetime
 
 from .arrangement_segments import arrangement_segments
 from .calendar_inputs import static_operator_row
 from .history_documents import frozen_segment_to_dict
-from .piece_scope import build_piece_operation_work
 
 _EDGE_TYPES = {GANTT_EDGE_PROCESS: "process", GANTT_EDGE_MACHINE: "machine", GANTT_EDGE_OPERATOR: "operator"}
 
 
-def frozen_process_relations(operations, batches, refs):
-    works = build_piece_operation_work(
-        operations.values(),
-        {key: row["quantity"] for key, row in batches.items()},
-    )
-    return {refs[row.op_id]: [refs[key] for key in row.predecessor_op_ids] for row in works}
-
-
-def unavailable_graph(scope, reason):
-    return {
-        "state": "unavailable",
-        "reason": reason,
-        "scope": scope,
-        "nodes": [],
-        "critical_task_refs": [],
-        "critical_edges": [],
-    }
+def frozen_process_relations(operations, refs):
+    by_batch = defaultdict(list)
+    for row in operations.values():
+        by_batch[row["batch_id"]].append(row)
+    relations = {}
+    for rows in by_batch.values():
+        previous = None
+        for row in sorted(rows, key=lambda item: (item["seq"], item["id"])):
+            relations[refs[row["id"]]] = [] if previous is None else [refs[previous["id"]]]
+            previous = row
+    return relations
 
 
 def _critical_edge_dto(tasks, edge):
@@ -67,7 +61,6 @@ def _node_dto(task, predecessor_refs):
                 "task_ref",
                 "operation_ref",
                 "batch_id",
-                "piece_id",
                 "sequence",
                 "process_label",
                 "start",
@@ -135,7 +128,6 @@ def _critical_chain(tasks, relations, task_intervals, operators_by_key):
         ProjectRequest(
             output_mask=BIT_GANTT_GRAPH,
             mode=PROJECT_MODE_GANTT_CRITICAL_CHAIN,
-            need_hit_details=False,
             max_intersections=0,
             machine_count=len(machines),
             operator_count=len(operators),
@@ -208,33 +200,33 @@ def project_official_gantt_graph(
             "task_ref": row["task_ref"],
             "operation_ref": op_ref,
             "batch_id": row["batch_id"],
-            "piece_id": row["piece_id"],
             "sequence": row["seq"],
             "process_label": row["op_type_name"],
             "start": us_to_datetime(row["start_us"]).isoformat(),
             "end": us_to_datetime(row["end_us"]).isoformat(),
             "predecessor_operation_refs": list(relations[op_ref]),
-            "basis_kind": row["basis_kind"],
         }
-        if row["entry_report_ref"] is not None:
-            node["entry_report_ref"] = row["entry_report_ref"]
-        if row["exit_report_ref"] is not None:
-            node["exit_report_ref"] = row["exit_report_ref"]
-        if row["pause_ref"] is not None:
-            node["pause_ref"] = row["pause_ref"]
-        if row["first_actual_start_us"] is not None:
-            node["first_actual_start"] = us_to_datetime(row["first_actual_start_us"]).isoformat()
-        segs = frozen_segments.get(op_ref)
-        if segs:
-            node["segments"] = [frozen_segment_to_dict(seg) for seg in segs]
-        if include_reservations and row["basis_kind"] == "planned" and row["is_point_event"] == 0:
-            node["reservation"] = {
-                "start": row["start_time"],
-                "end": row["end_time"],
-                "machine_ref": row["machine_ref"],
-                "operator_ref": row["operator_ref"],
-                "retention_reason": row["retention_reason"],
-            }
+        if include_reservations:
+            node["basis_kind"] = row["basis_kind"]
+            if row["entry_report_ref"] is not None:
+                node["entry_report_ref"] = row["entry_report_ref"]
+            if row["exit_report_ref"] is not None:
+                node["exit_report_ref"] = row["exit_report_ref"]
+            if row["pause_ref"] is not None:
+                node["pause_ref"] = row["pause_ref"]
+            if row["first_actual_start_us"] is not None:
+                node["first_actual_start"] = us_to_datetime(row["first_actual_start_us"]).isoformat()
+            segs = frozen_segments.get(op_ref)
+            if segs:
+                node["segments"] = [frozen_segment_to_dict(seg) for seg in segs]
+            if row["basis_kind"] == "planned" and row["is_point_event"] == 0:
+                node["reservation"] = {
+                    "start": row["start_time"],
+                    "end": row["end_time"],
+                    "machine_ref": row["machine_ref"],
+                    "operator_ref": row["operator_ref"],
+                    "retention_reason": row["retention_reason"],
+                }
         nodes.append(node)
     return {
         "state": "available",
@@ -246,12 +238,11 @@ def project_official_gantt_graph(
     }
 
 
-def _graph_node(task, batch_id, piece_id, resource_segments):
+def _graph_node(task, batch_id, resource_segments):
     return {
         "task_ref": task["row_ref"],
         "operation_ref": task["operation_ref"],
         "batch_id": batch_id,
-        "piece_id": piece_id,
         "sequence": task["sequence"],
         "process_label": task["process_label"],
         "start": task["start"],
@@ -261,18 +252,13 @@ def _graph_node(task, batch_id, piece_id, resource_segments):
 
 
 def candidate_gantt_graph(tasks, facts, resource_keys, *, task_intervals):
-    """A candidate's graph over its archived operations; a piece structure the frozen relations cannot order leaves
-    the graph unavailable. Resource dependencies use captured assignments by business key even when their display
-    directory is missing; actual work runs on its reported machines and operators."""
+    """A candidate's graph over its archived operations. Resource dependencies use captured assignments by business
+    key even when their display directory is missing; actual work runs on its reported machines and operators."""
     scope = "full_candidate"
     task_operations = {task["row_ref"]: facts.operation(task["operation_ref"]) for task in tasks}
     batch_ids = {operation["batch_id"] for operation in task_operations.values()}
     operations = {key: row for key, row in facts.tables["BatchOperations"].items() if row["batch_id"] in batch_ids}
-    batches = {key: facts.related("Batches", key) for key in batch_ids}
-    try:
-        relations = frozen_process_relations(operations, batches, facts.operation_refs)
-    except PieceAdoptionBlocked:
-        return unavailable_graph(scope, "此候选方案未保存完整的工艺前后关系，暂时无法显示关联线和关键链。")
+    relations = frozen_process_relations(operations, facts.operation_refs)
     entity_keys = None
     nodes = []
     for task in tasks:
@@ -309,7 +295,7 @@ def candidate_gantt_graph(tasks, facts, resource_keys, *, task_intervals):
                 resource_segments = tuple((seg.start, seg.end, seg.machine, seg.operator) for seg in expanded)
         else:
             resource_segments = () if start_dt == end_dt else ((start_dt, end_dt, *resource_keys[row_ref]),)
-        nodes.append(_graph_node(task, operation["batch_id"], operation["piece_id"], resource_segments))
+        nodes.append(_graph_node(task, operation["batch_id"], resource_segments))
     return build_gantt_graph(
         nodes, relations, scope=scope, task_intervals=task_intervals, operators=facts.tables["Operators"]
     )

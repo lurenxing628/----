@@ -46,8 +46,7 @@ def prepare_seed_preparation(
     retained: RetainedArrangements,
 ) -> SeedPreparation:
     """``reschedulable_ops`` 是这次参排与执行保护的工序（原始工序模型），``groups`` 是所选工序的合并外协组身份
-    （``execution_groups``，稀疏：不在其中即不属于合并外协组），``topology`` 是整份范围（普通链与分件图统一）
-    已定型的真实工艺关系。保留原安排只取未报工、未结案的工序（``retained_from_plan_rows``），执行种子只取已报工的，
+    （``execution_groups``，稀疏：不在其中即不属于合并外协组），``topology`` 是整份范围已定型的真实工艺关系。保留原安排只取未报工、未结案的工序（``retained_from_plan_rows``），执行种子只取已报工的，
     两份种子不会落在同一道工序上。"""
     reschedulable_ids = {op.id for op in reschedulable_ops}
     missing_from_scope = retained.retained_op_ids - reschedulable_ids
@@ -165,7 +164,7 @@ def _validate_seed_topology(
     actual_group_intervals: Mapping[GroupIdentity, Tuple[datetime, datetime]],
     execution_topology_starts: Mapping[int, datetime],
 ) -> None:
-    """在完整工艺关系 ``topology``（普通链与分件图单轨）上核验合并外协组周期一致与前道完工不晚于后道开工。"""
+    """在完整工艺关系 ``topology`` 上核验合并外协组周期一致与前道完工不晚于后道开工。"""
     if not seed_results:
         return
     seed_by_op_id = {seed["op_id"]: seed for seed in seed_results}

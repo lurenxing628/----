@@ -146,7 +146,7 @@ def batch_diagnosis_rows(delivery_items):
             item["due_date"],
             batch_risk_label(item, True),
             batch_finish_label(item),
-            batch_arrangement(item, True)[0],
+            batch_arrangement(item, True),
             item["delay_hours"],
             *delay_diagnosis_cells(item["delay_diagnosis"]),
         ]
@@ -169,12 +169,12 @@ def write_batch_diagnosis_sheet(ws_diag, delivery_items, *, cell_factory, header
         )
 
 
-def batch_arrangement(row, source_available):
-    """工序安排，以及它是否计为工序都已排齐：没有保存安排的一侧写“无对比方案”；按实绩定交付的批次按交付来源写
-    （已报完工固定计为排齐，已结案退出单列一类）；其余按工序安排状态写，有安排而状态真正未知的仍写“工序安排待确认”。"""
+def batch_arrangement(row, source_available) -> str:
+    """工序安排：没有保存安排的一侧写“无对比方案”；按实绩定交付的批次按交付来源写
+    （已报完工、已结案退出各归其类）；其余按工序安排状态写，有安排而状态真正未知的仍写“工序安排待确认”。"""
     if not source_available:
-        return DECISION_ARRANGEMENT_STATE_LABELS["unavailable"], False
+        return DECISION_ARRANGEMENT_STATE_LABELS["unavailable"]
     source = row["delivery_source"]
     if source in ACTUAL_DELIVERY_COMPLETION_LABELS:
-        return ACTUAL_DELIVERY_COMPLETION_LABELS[source], source == "completed_actual"
-    return DELIVERY_COMPLETION_STATE_LABELS[row["completion_state"]], row["completion_state"] == "complete"
+        return ACTUAL_DELIVERY_COMPLETION_LABELS[source]
+    return DELIVERY_COMPLETION_STATE_LABELS[row["completion_state"]]

@@ -135,7 +135,7 @@ class ArchiveTargets(NamedTuple):
     batch_ids: FrozenSet[str]
     archived_batch_refs: FrozenSet[str]
     archived_operation_refs: FrozenSet[str]
-    version_tables: Dict[str, Iterable[Mapping[str, Any]]]
+    version_tables: Dict[str, List[Dict[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -147,11 +147,6 @@ class CaptureScope:
     versions: Tuple[int, ...]
     batch_ids: FrozenSet[str]
     official_head: Mapping[str, Any]
-
-    @property
-    def latest_version(self) -> Optional[int]:
-        """这份闭包所在读快照的最新正式版本号（还没有正式版本时为 None）。"""
-        return self.official_head["version"]
 
 
 def resolve_active_scope(
@@ -424,6 +419,20 @@ class FactsCaptureBase:
         return self._chassis[version]
 
 
+class ArchiveCaptureBase(FactsCaptureBase):
+    """Connection-free in-memory archive read source sharing ``revisions``, ``archive["schedule_config"]`` and ``holds``."""
+
+    archive: Mapping[str, Any]
+
+    @property
+    def revisions(self) -> Dict[str, int]:
+        return self.archive["revisions"]
+
+    def holds(self, name: str) -> bool:
+        """An admitted archive is held in memory whole."""
+        return True
+
+
 class ProductionFactsCapture(FactsCaptureBase):
     """Capture each raw table once, within the caller's current read transaction.
 
@@ -475,22 +484,9 @@ class ProductionFactsCapture(FactsCaptureBase):
         self.scope = scope
         self.repo.bind_scope(scope.versions, scope.batch_ids)
 
-    def revisions_record(self) -> Dict[str, Any]:
-        return {"revisions": self.revisions}
-
     def matches_admitted(self, archived: "ArchivedFactsCapture") -> bool:
         """Production unchanged since an admitted archive's capture."""
         return archived.revisions == self.revisions
-
-    def matches_recorded(self, recorded):
-        """Production unchanged since a stored ``revisions_record()``, admitted here at its storage boundary."""
-        if (
-            type(recorded) is not dict
-            or recorded.keys() != {"revisions"}
-            or not _valid_revisions(recorded["revisions"])
-        ):
-            raise ValueError(CORRUPT_ARCHIVE)
-        return recorded["revisions"] == self.revisions
 
     def use_admitted_tables(self, archived: "ArchivedFactsCapture") -> None:
         """While production still matches an admitted archive, read each whole table from it instead of the database,
@@ -562,7 +558,7 @@ class ProductionFactsCapture(FactsCaptureBase):
             # 无基线时七张版本表不读，归档里是声明列的空表。
             archived_batch_refs: FrozenSet[str] = frozenset()
             archived_operation_refs: FrozenSet[str] = frozenset()
-            version_tables: Dict[str, Iterable[Mapping[str, Any]]] = dict.fromkeys(VERSION_TABLES, ())
+            version_tables: Dict[str, List[Dict[str, Any]]] = {name: [] for name in VERSION_TABLES}
         else:
             # 基线版本批次头里身份仍有效的批次（含登记撤出的）随归档保留全部工序，与归档保留的这版工序身份对得上；
             # 正式范围由归档按在用底盘另判。
@@ -570,19 +566,9 @@ class ProductionFactsCapture(FactsCaptureBase):
             archived_batch_refs = frozenset(row["batch_ref"] for row in archive.batches.values())
             target_batch_ids.update(live_version_batches(archive, self.batch_ids_by_ref).values())
             archived_operation_refs = frozenset(row["operation_ref"] for row in archive.rows).union(archive.deferred)
-            # 这一版的排程行、批次头、待料工序与冻结分段就是它的版本归档（都是 rowid 序）；头行、撤出登记与关系按版本切片。
+            # 七张业务版本表均按 rowid 序读入缓存，统一按基线版本号切片。
             version_tables = {
-                "ScheduleHistory": [row for row in self.table("ScheduleHistory") if row["version"] == baseline_version],
-                "Schedule": archive.rows,
-                "ScheduleVersionBatches": archive.batches.values(),
-                "ScheduleDeferredOperations": archive.deferred.values(),
-                "ScheduleBatchWithdrawals": [
-                    row for row in self.table("ScheduleBatchWithdrawals") if row["version"] == baseline_version
-                ],
-                "ScheduleFrozenSegments": archive.frozen_segment_rows,
-                "ScheduleVersionRelations": [
-                    row for row in self.table("ScheduleVersionRelations") if row["version"] == baseline_version
-                ],
+                name: [row for row in self.table(name) if row["version"] == baseline_version] for name in VERSION_TABLES
             }
         return ArchiveTargets(
             selected_batch_refs,
@@ -633,18 +619,8 @@ class ProductionFactsCapture(FactsCaptureBase):
         self.materialize(SCOPED_ARCHIVE_FULL_TABLES)
         return targets
 
-    def scoped_archive(self, targets: ArchiveTargets) -> Dict[str, Any]:
-        """A run archive: the whole ``SCOPED_ARCHIVE_FULL_TABLES``; of the growing tables, the batches ``targets`` keeps
-        (``prepare_scoped_archive``: the batches selected by ``batch_refs``, ``extra_batch_ids``, the busy operations'
-        batches and the still-live batches of ``baseline_version``'s batch heads), with their parts, operations, refs,
-        materials and frozen external contexts, and that version's ``ScheduleHistory`` row, its own archive
-        (``version_archive_scope``: plan rows, batch heads, deferred operations and frozen segments), its withdrawals
-        and its frozen process relations, keeping the permanent refs they name even after the batch or operation was
-        deleted. Without a baseline the seven version tables are empty.
-
-        The capture is bound (``bind_scope``) to a closure holding ``baseline_version``. When a busy operation lies
-        outside that closure (its finish reaching past the run start) the archive's batch slices are those read for the
-        widened batch set instead of the capture's, in the same rowid order."""
+    def scoped_named_tables(self, targets: ArchiveTargets) -> Dict[str, List[Dict[str, Any]]]:
+        """Materialize every table in ``SCOPED_ARCHIVE_TABLES`` as named row dicts without 2D-array flattening."""
         (
             selected_batch_refs,
             busy_op_refs,
@@ -660,7 +636,7 @@ class ProductionFactsCapture(FactsCaptureBase):
         target_op_ids = {row["id"] for row in kept_ops}
         kept_materials = [row for row in source("BatchMaterials") if row["batch_id"] in target_batch_ids]
         target_req_ids = {row["id"] for row in kept_materials}
-        scoped: Dict[str, Iterable[Mapping[str, Any]]] = {
+        scoped: Dict[str, List[Dict[str, Any]]] = {
             "WorkbenchEntityRefs": [
                 row
                 for row in source("WorkbenchEntityRefs")
@@ -691,16 +667,50 @@ class ProductionFactsCapture(FactsCaptureBase):
             ],
             **version_tables,
         }
-        declared = declared_tables()
-        tables: Dict[str, List[Any]] = {}
-        for name in sorted(SCOPED_ARCHIVE_TABLES):
-            columns = declared[name].columns
-            rows = scoped[name] if name in scoped else self.table(name)
-            tables[name] = [[row[column] for column in columns] for row in rows]
+        return {name: scoped[name] if name in scoped else self.table(name) for name in sorted(SCOPED_ARCHIVE_TABLES)}
 
-        return {
-            "columns": {name: list(declared[name].columns) for name in tables},
-            "tables": tables,
-            "revisions": self.revisions,
-            "schedule_config": default_schedule_config_archive(),
-        }
+    def scoped_archive(self, targets: ArchiveTargets) -> Dict[str, Any]:
+        """A run archive encoded into its positional ``{"columns", "tables", "revisions", "schedule_config"}`` shape."""
+        return encode_scoped_archive(
+            self.scoped_named_tables(targets),
+            revisions=self.revisions,
+            schedule_config=default_schedule_config_archive(),
+        )
+
+
+def encode_scoped_archive(
+    named_tables: Mapping[str, Iterable[Mapping[str, Any]]],
+    *,
+    revisions: Mapping[str, int],
+    schedule_config: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Flatten already-captured named tables into the stored positional archive shape once before persistence."""
+    declared = declared_tables()
+    tables: Dict[str, List[Any]] = {}
+    for name in sorted(SCOPED_ARCHIVE_TABLES):
+        columns = declared[name].columns
+        tables[name] = [[row[column] for column in columns] for row in named_tables[name]]
+    return {
+        "columns": {name: list(declared[name].columns) for name in tables},
+        "tables": tables,
+        "revisions": dict(revisions),
+        "schedule_config": dict(schedule_config),
+    }
+
+
+class NamedTablesArchiveCapture(ArchiveCaptureBase):
+    """Connection-free read source backed directly by named table rows captured in Phase 1 (zero 2D-array roundtrip)."""
+
+    def __init__(
+        self,
+        named_tables: Mapping[str, List[Dict[str, Any]]],
+        *,
+        revisions: Mapping[str, int],
+        schedule_config: Mapping[str, Any],
+    ):
+        super().__init__()
+        self.archive: Dict[str, Any] = {"revisions": dict(revisions), "schedule_config": dict(schedule_config)}
+        self.tables.update(named_tables)
+
+    def _read_table(self, name: str) -> List[Dict[str, Any]]:
+        raise KeyError(name)

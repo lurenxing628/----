@@ -3,7 +3,20 @@
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, overload
+from typing import (
+    AbstractSet,
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    overload,
+)
 
 from core.models.content import read_stored_json
 from core.models.enums import (
@@ -36,7 +49,6 @@ from core.services.workbench.facts.decision_baseline import read_decision_baseli
 from core.services.workbench.facts.decision_delivery import UnbasedDelivery, project_unbased_decision_delivery
 from core.services.workbench.facts.decision_metrics import (
     METRIC_DEFINITIONS_BY_KEY,
-    METRIC_VERSION,
     delivery_summary_from_coverage,
 )
 from core.services.workbench.facts.decision_preparation import project_decision_preparation_rows
@@ -60,6 +72,17 @@ from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 #: The stability differences a recommendation backs with saved operation comparison rows.
 STABILITY_METRIC_KEYS = tuple(key for key, row in METRIC_DEFINITIONS_BY_KEY.items() if row["group"] == "stability")
+#: Default page size used when drilling from a recommendation support target into the preparation table.
+PREPARATION_DRILL_PAGE_SIZE = 20
+
+
+class PreparationTarget(NamedTuple):
+    operation_ref: str
+    batch_ref: str
+    side: str
+    allocation_state: str
+    page: int
+
 
 _SEALED_MESSAGE = (
     "决策读快照已关闭，投影阶段不能再查数据库。请在该视图的读取步骤（读快照内，decision_session.sealed_load "
@@ -230,7 +253,7 @@ class DecisionRunFacts:
         )
 
     @cached_property
-    def external_group_labels(self) -> Dict[Tuple[str, str, Optional[str]], str]:
+    def external_group_labels(self) -> Dict[Tuple[str, str], str]:
         """Stable readable external-group labels over the run's full archived sides plus admission baseline version."""
         baseline_version = self.context["official_members"]["identity"]["version"]
         return build_external_group_labels(
@@ -271,6 +294,7 @@ class DecisionSource:
         self._pair_impact_aggregates: Dict[str, Dict[str, Any]] = {}
         self._batch_impacts: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]] = {}
         self._supporting_operations: Dict[Tuple[str, str], List[Tuple[str, bool, str]]] = {}
+        self._preparation_targets: Dict[str, Mapping[str, Tuple[PreparationTarget, ...]]] = {}
         self._identity_codes: Dict[str, Optional[str]] = {}
         self._operation_labels: Dict[str, Dict[str, Any]] = {}
         self.run, self.finished = run_facts.run, run_facts.finished
@@ -279,6 +303,7 @@ class DecisionSource:
         self._candidate_models = run_facts.candidate_models
         self._side_occupancy = run_facts.side_occupancy
         self._changeover_scans = ChangeoverScans() if changeover_scans is None else changeover_scans
+        self._changeover_handles: Dict[Tuple[str, Optional[FrozenSet[str]]], int] = {}
         self.occupancy_budget = OccupancyBudget() if occupancy_budget is None else occupancy_budget
         self.basis = selection_basis(None if self.header is None else self.header["selection"], self.rows)
         strategy_cards = self.basis["strategy_cards"]
@@ -317,6 +342,10 @@ class DecisionSource:
         self.batch_refs: List[str] = sorted(self.input["batch_refs"])
         self.admitted_operation_refs: List[str] = sorted(self._members("admission_operation_refs"))
         self._range_start, self._range_end, self.window_bounds = self._resolve_window(admitted_query)
+
+    def require_finished(self) -> None:
+        if not self.finished:
+            reject("constraint_conflict", "排产尚未结束，请刷新排产进度后再查看方案", 409)
 
     @property
     def store(self):
@@ -474,6 +503,14 @@ class DecisionSource:
             )
         return self._batch_impacts[key]
 
+    def set_preparation_targets(self, candidate_ref: str, targets: Mapping[str, Tuple[PreparationTarget, ...]]) -> None:
+        """Store pre-seal resolved preparation drill targets keyed by metric name for ``candidate_ref``."""
+        self._preparation_targets[candidate_ref] = targets
+
+    def preparation_targets(self, candidate_ref: str) -> Mapping[str, Tuple[PreparationTarget, ...]]:
+        """Pre-seal resolved preparation drill targets for ``candidate_ref``."""
+        return self._preparation_targets[candidate_ref]
+
     def supporting_operation_rows(self, candidate_ref: str, metric: str) -> List[Tuple[str, bool, str]]:
         """Up to three saved operation comparison rows backing stability ``metric`` of ``candidate_ref`` against the
         available reference (``WorkbenchRunRepository.supporting_operation_refs``), read once per candidate and
@@ -510,7 +547,7 @@ class DecisionSource:
         return self.memberships.refs(raw_metric["covered_batch_refs"], "batch")
 
     @property
-    def external_group_labels(self) -> Dict[Tuple[str, str, Optional[str]], str]:
+    def external_group_labels(self) -> Dict[Tuple[str, str], str]:
         """Fixed full-run merged external-group labels shared across every comparison mode and read path."""
         return self._run_facts.external_group_labels
 
@@ -849,12 +886,6 @@ class DecisionSource:
             self._batch_deliveries[key] = admitted_delivery
         return self._batch_details[key]
 
-    @staticmethod
-    def _checked_delivery(rows):
-        if any(type(row) is not dict or row.get("delivery_source") not in DELIVERY_SOURCES for row in rows):
-            corrupt()
-        return rows
-
     def delivery(self, key):
         """Each admitted batch's saved delivery on this side, in permanent batch-ref order: a candidate's is the one its
         batch pagination rows hold (``batch_detail``), taken as is once this request holds every admitted batch's row
@@ -865,20 +896,17 @@ class DecisionSource:
         if comp == "reference":
             if self._reference_delivery is None:
                 side = self.side_key("reference")
-                raw_rows = self._checked_delivery(self._saved_projection(comp, "delivery"))
-                rows = [self._admit_delivery_row(side, row) for row in raw_rows]
+                rows = [self._admit_delivery_row(side, row) for row in self._saved_projection(comp, "delivery")]
                 if self.comparison_mode == "admission_official":
                     self._batch_deliveries.update((("official", row["batch_ref"]), row) for row in rows)
                 self._reference_delivery = rows
             return self._reference_delivery
         if all((comp, ref) in self._batch_deliveries for ref in self.batch_refs):
-            return self._checked_delivery([self._batch_deliveries[comp, ref] for ref in self.batch_refs])
-        return self._checked_delivery(
-            [
-                self.batch_detail(comp, batch_ref, raw)["delivery"]
-                for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], comp)
-            ]
-        )
+            return [self._batch_deliveries[comp, ref] for ref in self.batch_refs]
+        return [
+            self.batch_detail(comp, batch_ref, raw)["delivery"]
+            for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], comp)
+        ]
 
     def side_deliveries(self, key: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """Saved delivery rows of admitted ``batch_refs`` on ``key`` by batch ref: a saved side's per-batch rows
@@ -913,7 +941,6 @@ class DecisionSource:
                 row = self._admit_delivery_row(side, read_stored_json(raw, dict))
                 self._batch_deliveries[side, ref] = row
                 result[ref] = row
-        self._checked_delivery(result.values())
         return result
 
     def paged_completion_deliveries(
@@ -933,15 +960,12 @@ class DecisionSource:
             offset=offset,
             limit=limit,
         )
-        deliveries = self._checked_delivery(
-            [self.batch_detail(candidate_ref, batch_ref, raw)["delivery"] for batch_ref, raw in rows]
-        )
+        deliveries = [self.batch_detail(candidate_ref, batch_ref, raw)["delivery"] for batch_ref, raw in rows]
         return deliveries, total
 
     def _delivery_with_last_operations(self, detail: Dict[str, Any]) -> Dict[str, Any]:
         """A saved batch detail's delivery with the tied last operations its row saved beside it
         (``build_side_batch_rows``)."""
-        self._checked_delivery((detail["delivery"],))
         return {**detail["delivery"], "last_operations": detail["last_operations"]}
 
     def delivery_detail(self, candidate_ref):
@@ -1004,7 +1028,6 @@ class DecisionSource:
             if row is None:
                 corrupt()
             self._official_summary = {
-                "source_states": read_stored_json(row["source_states"], list),
                 "coverage": read_stored_json(row["coverage"], dict),
                 "core_metrics": read_stored_json(row["core_metrics"], dict),
                 "completion": read_stored_json(row["completion"], dict),
@@ -1014,7 +1037,7 @@ class DecisionSource:
         return self._official_summary
 
     def preload_official(self) -> None:
-        """Load the full official projection once before ``state()`` when this read needs full official fields."""
+        """Load the full official projection once when this read needs full official fields."""
         if self.comparison_mode == "admission_official":
             _ = self.official
 
@@ -1078,7 +1101,7 @@ class DecisionSource:
             available=False,
             deferred_refs=self.deferred_refs,
         )
-        return preparation_summary(rows, available=False)
+        return preparation_summary(rows, available=False, include_coverage=False)
 
     @cached_property
     def _missing_reference_delivery(self) -> UnbasedDelivery:
@@ -1157,14 +1180,20 @@ class DecisionSource:
 
     def _changeover_handle(self, key, batch_refs: Optional[AbstractSet[str]]) -> int:
         comp = self.computation_key(key)
-        side = self.side_occupancy(comp)
-        members = side.operation_refs if batch_refs is None else side.batch_operation_refs(batch_refs)
-        return self._changeover_scans.register(
-            (self.run["run_ref"], comp),
-            lambda: self._changeover_input(side),
-            scope=members & self.operation_refs,
-            window=self.window_bounds,
-        )
+        scope_key = None if batch_refs is None else frozenset(batch_refs)
+        cache_key = (comp, scope_key)
+        handle = self._changeover_handles.get(cache_key)
+        if handle is None:
+            side = self.side_occupancy(comp)
+            members = side.operation_refs if scope_key is None else side.batch_operation_refs(scope_key)
+            handle = self._changeover_scans.register(
+                (self.run["run_ref"], comp),
+                lambda: self._changeover_input(side),
+                scope=members & self.operation_refs,
+                window=self.window_bounds,
+            )
+            self._changeover_handles[cache_key] = handle
+        return handle
 
     def materialize_changeovers(self, key, *, batch_refs: Optional[AbstractSet[str]] = None) -> None:
         """Register ``changeover_scan``'s scan of ``key`` (of ``batch_refs`` unless None) in the request's changeover
@@ -1301,17 +1330,3 @@ class DecisionSource:
         if self.comparison_mode == "candidates":
             return self.deferred_refs
         return frozenset(self.memberships.refs(self.official_summary["deferred_operation_refs"], "operation"))
-
-    def state(self):
-        return {
-            "run": self.run,
-            "capture_ref": self.run["run_ref"],
-            "metric_version": METRIC_VERSION,
-            "recommendation_version": "decision-recommendation-v1",
-            "official_sources": self.official_summary["source_states"]
-            if self.comparison_mode == "admission_official"
-            else [],
-            "candidates": [
-                {"candidate_ref": row["candidate_ref"], "task_count": row["task_count"]} for row in self.rows
-            ],
-        }

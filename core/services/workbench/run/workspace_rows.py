@@ -162,7 +162,6 @@ class CandidateTaskRow(NamedTuple):
     process_label: str
     source: str
     supplier: Optional[WorkspaceResource]
-    piece_id: Optional[str]
     quantity: Optional[int]
     batch_quantity: int
     due_date: Optional[str]
@@ -207,7 +206,6 @@ class CandidateTaskRow(NamedTuple):
             "process_label": self.process_label,
             "source": self.source,
             "supplier": None if self.supplier is None else self.supplier.to_dict(),
-            "piece_id": self.piece_id,
             "quantity": self.quantity,
             "batch_quantity": self.batch_quantity,
             "due_date": self.due_date,
@@ -244,7 +242,6 @@ class ReferenceTaskRow(NamedTuple):
     process_label: str
     source: str
     supplier: Optional[WorkspaceResource]
-    piece_id: Optional[str]
     quantity: Optional[int]
     batch_quantity: int
     due_date: Optional[str]
@@ -287,7 +284,6 @@ class ReferenceTaskRow(NamedTuple):
             "process_label": self.process_label,
             "source": self.source,
             "supplier": None if self.supplier is None else self.supplier.to_dict(),
-            "piece_id": self.piece_id,
             "quantity": self.quantity,
             "batch_quantity": self.batch_quantity,
             "due_date": self.due_date,
@@ -330,7 +326,6 @@ class WorkspaceUnplannedRow(NamedTuple):
     process_label: str
     source: str
     supplier: Optional[WorkspaceResource]
-    piece_id: Optional[str]
     quantity: Optional[int]
     batch_quantity: int
     due_date: Optional[str]
@@ -357,7 +352,6 @@ class WorkspaceUnplannedRow(NamedTuple):
             "process_label": self.process_label,
             "source": self.source,
             "supplier": None if self.supplier is None else self.supplier.to_dict(),
-            "piece_id": self.piece_id,
             "quantity": self.quantity,
             "batch_quantity": self.batch_quantity,
             "due_date": self.due_date,
@@ -595,7 +589,6 @@ class WorkspaceRowInterner:
             process_label=self.intern_req_str(row["process_label"]),
             source=self.intern_req_str(row["source"]),
             supplier=self.intern_resource(row["supplier"]),
-            piece_id=self.intern_str(row["piece_id"]),
             quantity=row["quantity"],
             batch_quantity=row["batch_quantity"],
             due_date=self.intern_str(row["due_date"]),
@@ -636,7 +629,6 @@ class WorkspaceRowInterner:
             process_label=self.intern_req_str(row["process_label"]),
             source=self.intern_req_str(row["source"]),
             supplier=self.intern_resource(row["supplier"]),
-            piece_id=self.intern_str(row["piece_id"]),
             quantity=row["quantity"],
             batch_quantity=row["batch_quantity"],
             due_date=self.intern_str(row["due_date"]),
@@ -679,7 +671,6 @@ class WorkspaceRowInterner:
             process_label=self.intern_req_str(row["process_label"]),
             source=self.intern_req_str(row["source"]),
             supplier=self.intern_resource(row["supplier"]),
-            piece_id=self.intern_str(row["piece_id"]),
             quantity=row["quantity"],
             batch_quantity=row["batch_quantity"],
             due_date=self.intern_str(row["due_date"]),

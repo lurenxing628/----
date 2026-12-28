@@ -25,11 +25,9 @@ from core.models.batch_operation import BatchOperation
 from core.models.enums import ScheduleBasisKind
 from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot
 from core.models.workbench_execution import ExecutionProjection
-from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.models.workbench_preflight import AdmittedRunInput, HoldWindowSpec, hold_window
 from core.models.workbench_run_compute import CandidateRunInputError, fail
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
-from core.services.workbench.facts.piece_scope import build_piece_adoption_scope
 from core.services.workbench.facts.plan_closeout import (
     MERGED_CYCLE_SPLIT_CODE,
     OfficialScopeResult,
@@ -39,7 +37,6 @@ from core.services.workbench.facts.plan_closeout import (
 )
 from core.services.workbench.facts.run_input_rows import (
     SchedulingPreset,
-    admitted_classification,
     batch_model,
     classify_rows,
     operation_model,
@@ -64,53 +61,29 @@ from .input_runtime import RetainedArrangements, resolve_retained_arrangements
 from .seed_preparation import SeedPreparation, prepare_seed_preparation
 
 if TYPE_CHECKING:
-    from core.models.workbench_piece_adoption import PieceAdoptionScope
-
     from .preflight import PreparedPreflight
     from .preflight_facts import PreflightFactsView
-
-_CLASSIFY_CURRENT = object()
 
 
 @dataclass(frozen=True)
 class SelectedScope:
-    """这次排产所选的范围，在一份事实快照里筛一次。
+    """这次排产所选的范围，在一份事实快照里经 ``select_scope`` 筛一次。
 
     ``raw_batches`` 是 ``PreflightFactsView.selected`` 按所选编号返回的 Batches 行（带永久编号 ``ref``），``operations``
-    是这些批次的全部 BatchOperations 行（按表内顺序），``piece_scope`` 是整份范围的分件前后关系，所选工序都没有
-    分件号时为 None。排产检查交出它（``PreparedPreflight.selection``），不经排产检查的入口用 ``select_scope`` 筛出
-    同一份；业务准备（``prepare_business_input``）只读它，不再筛。
+    是这些批次的全部 BatchOperations 行（按表内顺序）。排产检查（``PreparedPreflight.selection``）与不经排产检查的
+    入口共用 ``select_scope`` 筛出它；业务准备（``prepare_business_input``）只读它，不再筛。
     """
 
     raw_batches: List[Dict[str, Any]]
     operations: List[Mapping[str, Any]]
-    piece_scope: Optional[PieceAdoptionScope]
-
-
-def selected_rows(facts: PreflightFactsView, batch_refs) -> Tuple[List[Dict[str, Any]], List[Mapping[str, Any]]]:
-    """所选批次的 Batches 行与它们的全部 BatchOperations 行：排产检查与 ``select_scope`` 共用这一条筛法。"""
-    raw_batches = facts.selected(batch_refs)
-    batch_ids = {row["batch_id"] for row in raw_batches}
-    return raw_batches, [row for row in facts.capture.table("BatchOperations") if row["batch_id"] in batch_ids]
-
-
-def _selection_piece_scope(raw_batches, operations) -> Optional[PieceAdoptionScope]:
-    """所选范围的分件前后关系，建不出来即拒绝这次排产；所选工序都没有分件号时为 None。"""
-    if not any(row["piece_id"] is not None for row in operations):
-        return None
-    try:
-        return build_piece_adoption_scope(
-            operations,
-            {row["batch_id"]: row["quantity"] for row in raw_batches},
-        )
-    except PieceAdoptionBlocked as exc:
-        fail(exc.code, str(exc), batch_id=exc.batch_id)
 
 
 def select_scope(facts: PreflightFactsView, batch_refs) -> SelectedScope:
-    """不经排产检查的入口（后台计算、候选与试调采用核对）筛出这次排产的范围。"""
-    raw_batches, operations = selected_rows(facts, batch_refs)
-    return SelectedScope(raw_batches, operations, _selection_piece_scope(raw_batches, operations))
+    """筛出所选批次的 Batches 行与它们的全部 BatchOperations 行，直接交付 ``SelectedScope``。"""
+    raw_batches = facts.selected(batch_refs)
+    batch_ids = {row["batch_id"] for row in raw_batches}
+    operations = [row for row in facts.capture.table("BatchOperations") if row["batch_id"] in batch_ids]
+    return SelectedScope(raw_batches, operations)
 
 
 @dataclass(frozen=True)
@@ -130,15 +103,14 @@ class PreparedBusinessInput:
     execution_guard: ExecutionGuardState
     execution_projections: Mapping[str, ExecutionProjection]
     seeds: SeedPreparation
-    piece_scope: Optional[PieceAdoptionScope]
     dispositions: List[Dict[str, Any]]
-    #: ``dispositions`` 连成的真实工艺关系（普通链或分件图）：固定时窗、分件前道与底盘保留复核共用这一份。
+    #: ``dispositions`` 连成的真实工艺关系（线性链）：固定时窗、前道与底盘保留复核共用这一份。
     topology: RetentionTopology
     baseline_version: int
     #: 所选与上一版正式计划在用底盘批次中，在结案判定起点（候选是这次排产起日 00:00，试调采用是来源排产的起日 00:00）
     #: 已整批结案或已退出当前正式计划的批次；采用时退出新正式计划。
     closed_out_batch_ids: FrozenSet[str]
-    #: ``operations`` 中属于 ``closed_out_batch_ids`` 的工序编号集合，供准入读模型与分件采用复核直接消费。
+    #: ``operations`` 中属于 ``closed_out_batch_ids`` 的工序编号集合，供准入读模型与采用复核直接消费。
     closed_out_op_ids: FrozenSet[int]
     #: 上一版正式计划在用底盘的工序剔除已结案批次后的活跃正式范围；采用必须覆盖它。
     active_official_op_ids: FrozenSet[int]
@@ -172,7 +144,6 @@ def prepare_business_input(
     config_snapshot: Optional[ScheduleConfigSnapshot] = None,
     held: Optional[RetainedArrangements] = None,
     preflight: Optional[PreparedPreflight] = None,
-    admitted_dispositions: Any = _CLASSIFY_CURRENT,
     include_outside_occupancies: bool = True,
     admitted_official_scope: Optional[OfficialScopeResult] = None,
     readiness_end_for: Optional[Callable[[str], str]] = None,
@@ -181,8 +152,8 @@ def prepare_business_input(
 
     ``run_input`` is admitted by its caller, through the submit side (``admit_preflight_input``), the stored side
     (``check_stored_input``) or a trial adoption's own construction (``trial.materials.adoption_input``); its dates
-    and hold window are read from it, never parsed again. ``selection`` is its selected batches, their operations and
-    piece scope in ``facts``' snapshot: the same request's preflight hands over its own (``PreparedPreflight.selection``),
+    and hold window are read from it, never parsed again. ``selection`` is its selected batches and their operations in
+    ``facts``' snapshot: the same request's preflight hands over its own (``PreparedPreflight.selection``),
     other callers take ``select_scope``. ``preflight`` is the same request's preflight for ``run_input`` (run
     admission): its task rows are reused, with its official scope.
     ``admitted_official_scope`` is the official scope its caller already judged for this input (candidate adoption on
@@ -224,7 +195,7 @@ def prepare_business_input(
             issues=(),
         )
     closed_out, active_official = scope.closed_out_batch_ids, scope.active_official_op_ids
-    if admitted_dispositions is _CLASSIFY_CURRENT and preflight is None and settings["ready_check"]:
+    if preflight is None and settings["ready_check"]:
         checks = facts.checks()
         for batch in selection.raw_batches:
             batch_id = batch["batch_id"]
@@ -262,7 +233,6 @@ def prepare_business_input(
         base_config=base_config,
         held=held,
         preflight_rows=preflight_rows,
-        admitted_dispositions=admitted_dispositions,
         readiness_end_for=readiness_end_for,
     )
     mutable, presets, missing_internal_resources = scope
@@ -280,7 +250,6 @@ def prepare_business_input(
         execution_guard=guard,
         execution_projections=projections,
         seeds=seeds,
-        piece_scope=selection.piece_scope,
         dispositions=dispositions,
         topology=topology,
         baseline_version=prev_version,
@@ -327,7 +296,6 @@ def _prepare_execution_and_seeds(
     base_config: Optional[ScheduleConfigSnapshot],
     held: Optional[RetainedArrangements],
     preflight_rows: Optional[Sequence[Mapping[str, Any]]],
-    admitted_dispositions: Any,
     readiness_end_for: Optional[Callable[[str], str]],
 ) -> Tuple[
     ExecutionGuardState,
@@ -339,7 +307,6 @@ def _prepare_execution_and_seeds(
     Mapping[int, Mapping[str, Any]],
     SeedPreparation,
 ]:
-    piece_scope = selection.piece_scope
     projections = execution_projections.by_ref
     retained = resolve_retained_arrangements(
         held,
@@ -365,7 +332,6 @@ def _prepare_execution_and_seeds(
         evaluated_at=evaluated_at,
         include_outside_occupancies=include_outside_occupancies,
         retained_seeds=retained.seed_results,
-        piece_scope=piece_scope,
     )
     completed = execution_guard.execution_completed_op_ids
     continuations = execution_guard.execution_continuation_op_ids
@@ -379,7 +345,6 @@ def _prepare_execution_and_seeds(
         else external_execution_cycles(ext_groups, actual_group_intervals, execution_protected)
     )
     guarded_ids = set(completed) | set(continuations) | set(cycles)
-    protected_ids = guarded_ids | closed_out_op_ids
     dispositions, scope = _resolve_dispositions(
         facts,
         settings,
@@ -388,7 +353,6 @@ def _prepare_execution_and_seeds(
         operations,
         projections,
         execution_protected,
-        protected_ids,
         cycles,
         continuation_ids=continuations,
         paused_ids=paused,
@@ -396,7 +360,6 @@ def _prepare_execution_and_seeds(
         closed_out_op_ids=closed_out_op_ids,
         allow_all_seeded=allow_all_seeded,
         preflight_rows=preflight_rows,
-        admitted_dispositions=admitted_dispositions,
         readiness_end_for=readiness_end_for,
     )
     mutable, presets, _missing = scope
@@ -429,7 +392,6 @@ def _resolve_dispositions(
     operations: List[BatchOperation],
     projections: Mapping[str, ExecutionProjection],
     execution_protected: AbstractSet[int],
-    protected_ids: Set[int],
     cycles: Mapping[int, Dict[str, Any]],
     *,
     continuation_ids: AbstractSet[int],
@@ -438,11 +400,8 @@ def _resolve_dispositions(
     closed_out_op_ids: AbstractSet[int],
     allow_all_seeded: bool,
     preflight_rows: Optional[Sequence[Mapping[str, Any]]],
-    admitted_dispositions: Any,
     readiness_end_for: Optional[Callable[[str], str]],
 ):
-    if admitted_dispositions is not _CLASSIFY_CURRENT:
-        return admitted_classification(operations, admitted_dispositions, protected_ids)
     if preflight_rows is not None:
         return preflight_classification(
             operations,
@@ -492,5 +451,4 @@ __all__ = [
     "SelectedScope",
     "prepare_business_input",
     "select_scope",
-    "selected_rows",
 ]

@@ -17,7 +17,7 @@ from .decision_resources import (
     resource_details,
     resource_view,
 )
-from .decision_session import decision_snapshot_scope, decision_source
+from .decision_session import decision_source
 from .decision_source import AdmittedDecisionQuery
 
 
@@ -51,9 +51,8 @@ def normalize_saved_resource_view(
     source,
     *,
     display_window: Optional[LocalWindow],
-    resource_token,
 ):
-    """Drop only the same expired references and display range as storedQuery, reporting whether a token is invalidated."""
+    """Drop only the same expired references and display range as storedQuery."""
     resource_ref = saved_view.get("resource_ref")
     drop_resource = (
         resource_ref is not None and resource_ref not in source.scope["resource_refs"][saved_view["resource_kind"]]
@@ -61,7 +60,7 @@ def normalize_saved_resource_view(
     win_start, win_end = source.window_bounds
     drop_display = display_window is not None and (display_window.start < win_start or display_window.end > win_end)
     if not drop_resource and not drop_display:
-        return saved_view, display_window, resource_token, False
+        return saved_view, display_window
     value = dict(saved_view)
     effective_display = display_window
     if drop_resource:
@@ -72,19 +71,15 @@ def normalize_saved_resource_view(
         value.pop("display_end")
         value["heatmap_page"] = 1
         effective_display = None
-    return value, effective_display, None, True
+    return value, effective_display
 
 
 @dataclass(frozen=True)
 class ResourceWorkspaceLoad:
-    """The summary and its saved resource view read in one snapshot, both bound before either projects: the effective
-    saved view, both bindings and the resource view's own error (a stale resource token or an invalid view stays
-    beside the summary), with their projections over the sealed source."""
+    """The summary and its saved resource view read in one snapshot: the effective saved view and the resource
+    view's own error (an invalid view stays beside the summary), with their projections over the sealed source."""
 
     effective: Dict[str, Any]
-    snapshot: Any
-    resource_snapshot: Any
-    dropped_token: bool
     error: Optional[WorkbenchCommandRejected]
     _summary: Callable[[], Dict[str, Any]]
     _resource: Optional[Callable[[], Dict[str, Any]]]
@@ -107,20 +102,13 @@ def load_resource_workspace(
     saved_view,
     admitted_filters: AdmittedResourceFilters,
     admitted_query: AdmittedDecisionQuery,
-    resource_token,
-    bind_snapshot,
 ) -> ResourceWorkspaceLoad:
-    """``bind_snapshot(scope, state, resource)`` binds the summary and, when the resource view is shown,
-    ``resource`` = (its filters, its effective token). It returns
-    ``(snapshot, resource_snapshot, resource_error, load_resource)``.
-    """
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     source.preload_official()
-    effective, effective_display, effective_token, dropped_token = normalize_saved_resource_view(
+    effective, effective_display = normalize_saved_resource_view(
         saved_view,
         source,
         display_window=admitted_filters.display_window,
-        resource_token=resource_token,
     )
     working_filters = (
         admitted_filters.filters
@@ -146,16 +134,9 @@ def load_resource_workspace(
             )
         except WorkbenchCommandRejected as exc:
             error = exc
-    snapshot, resource_snapshot, bind_error, load_resource = bind_snapshot(
-        decision_snapshot_scope(source),
-        source.state(),
-        (working_filters, effective_token) if view is not None else None,
-    )
-    if bind_error is not None:
-        error = bind_error
     materialize_summary(source)
     resource = None
-    if load_resource:
+    if view is not None:
         try:
             selected_resource = (
                 source.resources.resource(working_filters["resource_ref"], working_filters["resource_kind"])
@@ -175,6 +156,4 @@ def load_resource_workspace(
         except WorkbenchCommandRejected as exc:
             error = exc
     source.seal()
-    return ResourceWorkspaceLoad(
-        effective, snapshot, resource_snapshot, dropped_token, error, partial(decision_summary, source), resource
-    )
+    return ResourceWorkspaceLoad(effective, error, partial(decision_summary, source), resource)

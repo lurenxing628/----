@@ -23,11 +23,6 @@ from .plan_closeout import closed_out_disposition_ids
 from .preflight_dependencies import material_deferred_reasons
 
 
-def candidate_snapshot_identity(run_ref, candidate_ref):
-    """Permanent source identity; query scope is bound by the read context."""
-    return {"read_contract_version": 1, "run_ref": run_ref, "candidate_ref": candidate_ref}
-
-
 class RunArchive:
     """One run's saved archive as this snapshot read it: its capture and the capture's generation facts, held by each
     kind of read (``SavedRunArchive``, ``SavedRun``). The admitted dispositions and the closeout they settle load here

@@ -87,11 +87,13 @@ def key_label(key: str, *, missing: str) -> str:
     return _number_label(cell["value"], cell["unit"])
 
 
-def relation_cell(labels, *, missing=EMPTY_RELATION_LABEL):
+def relation_cell(labels, *, missing=EMPTY_RELATION_LABEL, empty_state=None):
     values = sorted(text_key(label) for label in labels)
-    return TableCell(
-        canonical_json({"type": "relations", "value": values}), "、".join(values) or missing, (1, tuple(values))
-    )
+    payload = {"type": "relations", "value": values}
+    if not values and empty_state is not None:
+        payload["state"] = empty_state
+        return TableCell(canonical_json(payload), missing, (0, (empty_state,)))
+    return TableCell(canonical_json(payload), "、".join(values) or missing, (1, tuple(values)))
 
 
 def status_cell(kind, status):

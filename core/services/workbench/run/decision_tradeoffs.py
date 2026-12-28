@@ -27,11 +27,9 @@ _EVENT_IDENTITY = (
 
 
 def format_operation_label(labels: Mapping[str, Any]) -> str:
-    """Readable operation text ``批次号 · 工序号 工序名（分件 X）`` (no parentheses without piece_id)."""
+    """Readable operation text ``批次号 · 工序号 工序名``."""
     step = " ".join(str(v) for v in (labels["sequence"], labels["process_label"]) if v is not None and v != "")
-    piece_id = labels["piece_id"]
-    piece = f"（分件 {piece_id}）" if piece_id is not None and piece_id != "" else ""
-    return " · ".join(part for part in (labels["batch_label"], step + piece) if part)
+    return " · ".join(part for part in (labels["batch_label"], step) if part)
 
 
 def _resource_support_label(source, kind: str, ref: str, name: str) -> str:
@@ -55,13 +53,13 @@ def detail_drill(source, candidate_ref, tab, query):
     }
 
 
-def detail_support(source, candidate_ref, kind, ref, tab, query, *, label: str):
+def detail_support(source, candidate_ref, kind, ref, tab, query, *, label: str, side: str):
     return {
         "kind": kind,
         "ref": ref,
         "label": label,
         "candidate_ref": candidate_ref,
-        "side": "selected",
+        "side": side,
         "drill": detail_drill(source, candidate_ref, tab, query),
     }
 
@@ -76,6 +74,7 @@ def batch_support(source, candidate_ref, ref):
         "batches",
         {"batch_ref": ref, "delivery_filter": "all"},
         label=source.batch_label(ref),
+        side="selected",
     )
     support["drill"]["batch_ref"] = ref
     return support
@@ -96,6 +95,7 @@ def resource_supports(source, candidate_ref, definition, delta, before_window, a
             "resources",
             {"resource_kind": kind, "resource_ref": ref},
             label=_resource_support_label(source, kind, ref, names_by_ref[ref]),
+            side="selected",
         )
         for ref in supporting_resource_refs(source.resource_catalog, before_window, after_window, definition, delta)
     ]
@@ -191,6 +191,7 @@ def changeover_supports(source, candidate_ref, definition, delta, events, bounds
                 "changeovers",
                 {"machine_ref": ref, "event_side": side},
                 label=_resource_support_label(source, "machine", ref, target[ref][0]["machine_label"]),
+                side=side,
             )
             for ref in sorted(set(target) - set(other))[:3]
         ]
@@ -254,7 +255,7 @@ def collection_support(source, candidate_ref, definition):
         if tab == "resources"
         else DETAIL_TITLES[tab]
     )
-    return detail_support(source, candidate_ref, "collection", None, tab, query, label=label)
+    return detail_support(source, candidate_ref, "collection", None, tab, query, label=label, side="selected")
 
 
 def _number(value, unit, precision):
@@ -290,8 +291,8 @@ def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_
     ``supporting_refs`` holds at most three drill targets.
 
     A work-demand difference over different coverage only proves that the two sides counted different operations, so
-    its sentence states that and the actual change; it points to the details only when the supports name the
-    recommended candidate's remaining operations (kind ``preparation``), not when they are the bare collection entry."""
+    its sentence states that and the actual change; it points to the details only when the supports name concrete
+    operations (kind ``preparation``), not when they are the bare collection entry."""
     state, value = delta["state"], delta["value"]
     reason = delta.get("reason")
     label, unit, precision, source = (
@@ -305,7 +306,7 @@ def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_
             label + "的工时合计相同。" if value == 0 else _change(label, value, unit, precision)
         )
         if any(ref["kind"] == "preparation" for ref in supporting_refs):
-            text += "推荐方案未安排工序及已保存的工时见明细。"
+            text += "涉及变动的工序及已保存的工时见明细。"
     elif state == "different_coverage":
         text = label + "的两侧评价范围不同，按各自范围列出。"
     elif state == "unavailable":

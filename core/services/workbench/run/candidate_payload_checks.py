@@ -1,16 +1,16 @@
 """候选方案的整体规则：保持原安排的种子原样保留、新安排落在排产日期范围内、整条工艺链闭合（``check_candidate_payload``，
-正式采用在内核帧准入之后核）；零时长行的零工时依据（``point_basis``，候选发布与正式采用共用）；以及两种确定性业务拒绝的
-唯一构造：零行候选（``empty_candidate_rejection``，主因与部分排出共用唯一分类源 ``summarize_unscheduled_reasons``）与前道
-受同批固定后道阻断（``predecessor_blocked_by_fixed_successor``）。构造只返回拒绝，由调用方 ``raise``。"""
+正式采用在内核帧准入之后核）；零时长行的零工时依据校验（``require_point_row``，候选发布与正式采用共用）与实绩重放判定
+（``replays_actual_point``，正式采用用）；以及两种确定性业务拒绝的唯一构造：零行候选（``empty_candidate_rejection``，主因与
+部分排出共用唯一分类源 ``summarize_unscheduled_reasons``）与前道受同批固定后道阻断
+（``predecessor_blocked_by_fixed_successor``）。构造只返回拒绝，由调用方 ``raise``。"""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import AbstractSet, Any, Dict, List, Mapping, NamedTuple, Sequence, Tuple, cast
+from typing import AbstractSet, Any, Dict, List, Mapping, Sequence, Tuple, cast
 
 from core.models.batch_operation import BatchOperation
 from core.models.enums import ScheduleBasisKind
-from core.models.schedule_arrangement import SchedulePointEvidence
 from core.models.scheduler_public_errors import (
     CALENDAR_NO_WORKING_TIME,
     CALENDAR_NO_WORKING_TIME_CAUSE,
@@ -175,33 +175,29 @@ def predecessor_blocked_by_fixed_successor(
     )
 
 
-class PointBasis(NamedTuple):
-    """零时长行的 Python 零工时依据（``point_basis``）：它的点见证，以及它是否原样重放本工序已完工的实绩（是则成立，
-    否则还要按真实班次证这一时刻）。"""
-
-    evidence: SchedulePointEvidence
-    replays_actual: bool
-
-
-def point_basis(business, row, operations, dispositions) -> PointBasis:
-    """零时长行 ``row`` 的零工时依据，候选发布与正式采用共用：外协不能是点，只有本序执行目标上换型与单件工时都为零的
-    自制工序才是（否则 ``PointEventError``）。``operations`` / ``dispositions`` 是这次输入按工序编号建的索引。"""
+def require_point_row(business, row, operations, dispositions) -> None:
+    """核验零时长行 ``row`` 的零工时依据（候选发布与正式采用共用）：外协不能是点，只有本序执行目标上换型与单件工时都为零的
+    自制工序才是（否则抛 ``PointEventError``）。``operations`` / ``dispositions`` 是这次输入按工序编号建的索引。"""
     op = operations[row.op_id]
     # 排产输入为每道工序恰好分类一行处置（classify_rows），找得到工序就找得到处置。
     disposition = dispositions[row.op_id]
     if op.source != "internal":
         raise PointEventError("point_source_unproven", "只有自制工序才能是零工时工序。")
-    quantity = point_work_quantity(op.piece_id, business.batches[op.batch_id].quantity, disposition["execution"])
+    quantity = point_work_quantity(business.batches[op.batch_id].quantity, disposition["execution"])
     require_point_work(op.setup_us, op.unit_us, quantity)
-    evidence = SchedulePointEvidence(row.op_id, row.machine_id, row.operator_id, row.start_time)
+
+
+def replays_actual_point(business, row) -> bool:
+    """零时长行 ``row`` 是否原样重放本工序已完工的实绩（是则无需按真实班次重验）。"""
     guard = business.execution_guard
     if row.op_id not in guard.execution_completed_op_ids:
-        return PointBasis(evidence, False)
+        return False
     fact = guard.execution_facts[row.op_id]
-    return PointBasis(
-        evidence,
-        (row.start_time, row.end_time, row.machine_id, row.operator_id)
-        == (fact.actual_start_time, fact.actual_end_time, fact.actual_machine_id, fact.actual_operator_id),
+    return (row.start_time, row.end_time, row.machine_id, row.operator_id) == (
+        fact.actual_start_time,
+        fact.actual_end_time,
+        fact.actual_machine_id,
+        fact.actual_operator_id,
     )
 
 

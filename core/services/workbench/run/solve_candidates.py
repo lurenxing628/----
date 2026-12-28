@@ -5,29 +5,29 @@
 隔离写出的结构还原，未排原因与失败提示照旧读它们。
 """
 
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.models.duration import HOUR_US
-from core.models.enums import ObjectiveScope, SortStrategy, YesNo
+from core.models.enums import SortStrategy, YesNo
 from core.models.objective import OBJECTIVE_SPECS, score_display_values
 from core.models.schedule_arrangement import (
-    ValidatedSchedulePayload,
     ValidatedScheduleRow,
+    admit_schedule_rows,
     arrangement_row,
-    build_validated_schedule_payload,
+    parse_schedule_rows,
 )
 from core.models.scheduler_public_errors import (
     FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
     SCHEDULE_WINDOW_EXCEEDED,
     failure_minute_label,
 )
-from core.models.workbench_run_compute import ComputedCandidate
 from core.models.workbench_run_effort import OperationEffort
 from core.models.workbench_terms import STRATEGY_ROLE_LABELS
 from core.services.workbench.facts.candidate_artifact import scoring_scope_record, validated_payload_record
-from core.services.workbench.run.candidate_payload_checks import point_basis
 
-from .solve_outcome_types import SolveCard, SolveMetrics, SolvePlan, SolveResourceFacts
+from .candidate_payload_checks import require_point_row
+from .compute_types import ComputedCandidate
+from .solve_outcome_types import SolveCard, SolveMetrics, SolvePlan, SolveResourceFacts, SolveScope
 
 #: 窗口越界失败码：明细带工序自制外协来源（``source``）、截止标签与预计完工，公开文案按它们区分对象与截止。
 _BOUNDED_FAILURES = frozenset((SCHEDULE_WINDOW_EXCEEDED, FIXED_SUCCESSOR_DEADLINE_EXCEEDED))
@@ -123,8 +123,8 @@ def failure_details(card: SolveCard, *, business, card_business) -> List[Dict[st
 
 
 def _payload(plan: SolvePlan, card_business):
-    """本卡已核验的安排（标准序：本卡固定安排按工序序在前，求解新排的按派工序在后）与各行的保留种子来源。零时长行的点见证
-    取发布与正式采用共用的点依据（内核已证零工时与开工时刻）。"""
+    """本卡已核验的安排（标准序：本卡固定安排按工序序在前，求解新排的按派工序在后）与各行的保留种子来源。零时长行
+    只做零工时依据校验（内核已证开工时刻），不再自造见证自比。"""
     seeds = card_business.seeds.seed_results
     operations = {op.id: op for op in card_business.operations}
     dispositions = {item["op_id"]: item for item in card_business.dispositions}
@@ -140,32 +140,18 @@ def _payload(plan: SolvePlan, card_business):
         )
         for row in plan.results
     ]
-    payload = build_validated_schedule_payload(
+    parsed = parse_schedule_rows(
         rows,
         operation_sources=card_business.operation_sources,
         allowed_op_ids=card_business.allowed_op_ids,
-        point_validator=lambda row: point_basis(card_business, row, operations, dispositions).evidence,
     )
+
+    def point_proven(k: int) -> bool:
+        require_point_row(card_business, parsed.rows[k], operations, dispositions)
+        return True
+
+    payload = admit_schedule_rows(parsed, point_proven)
     return payload, {seed["op_id"]: seed["seed_source"] for seed in seeds}
-
-
-def _complete_batches(business, scheduled: Set[int], details: Sequence[Dict[str, Any]]) -> Set[str]:
-    """本卡完工的批次：求解批次里有期望工序、期望工序都已安排且没有失败证据的批次（期望工序是待排与种子，含求解前隔离）。"""
-    expected: Dict[str, Set[int]] = {}
-    for op in business.seeds.to_schedule:
-        expected.setdefault(op.batch_id, set()).add(op.id)
-    batch_of = {op.id: op.batch_id for op in business.operations}
-    for seed in business.seeds.seed_results:
-        expected.setdefault(batch_of[seed["op_id"]], set()).add(seed["op_id"])
-    evidence = {detail["batch_id"] for detail in details}
-    return {
-        bid
-        for bid in business.batches
-        if bid not in business.closed_out_batch_ids
-        and expected.get(bid)
-        and expected[bid] <= scheduled
-        and bid not in evidence
-    }
 
 
 def _used_params(plan: SolvePlan, config) -> Dict[str, Any]:
@@ -191,32 +177,33 @@ def card_candidate(
     sequence: int,
     representatives: Sequence[str],
     business,
+    solve_scope: SolveScope,
     card_business,
     operation_efforts: Tuple[OperationEffort, ...],
     reused: Optional[ComputedCandidate],
 ) -> ComputedCandidate:
     """有效卡 ``card``（安排 ``plan``）在本卡业务准备 ``card_business`` 上发布成的候选；``representatives`` 是它赢下的
-    方向（目标序），``operation_efforts`` 是本卡的工时账（``ResultEfforts.for_fills``）。"""
+    方向（目标序），``solve_scope`` 是 Go 内核为本安排产出的共享评分范围，``operation_efforts`` 是本卡的工时账
+    （``ResultEfforts.for_fills``）。"""
     config = business.config
     primary, targets = config.objective, OBJECTIVE_SPECS[config.objective].target_objectives
     if reused is None:
         payload, seed_sources = _payload(plan, card_business)
         results = [{"op_id": row.op_id, "seed_source": seed_sources.get(row.op_id)} for row in payload.schedule_rows]
     else:
-        # 内核明确复用源卡的安排。行已冻结，每张卡仍独立持有可变容器和种子来源记录。
-        source = reused.payload
-        payload = ValidatedSchedulePayload(source.schedule_rows.copy(), source.scheduled_op_ids.copy())
+        # 内核明确复用源卡的安排：payload 在本轮计算与结果准备期间只读共享，每张卡仍独立持有 artifact["results"] 容器。
+        payload = reused.payload
         results = [row.copy() for row in reused.artifact["results"]]
     scheduled = payload.scheduled_op_ids
     details = failure_details(card, business=business, card_business=card_business)
     metrics = plan.metrics
-    complete = _complete_batches(business, scheduled, details)
-    known = metrics.objective_scope != ObjectiveScope.UNKNOWN.value
+    complete = set(solve_scope.batch_ids)
+    known = solve_scope.components_known
     scope = scoring_scope_record(
         {
-            "objective_scope": metrics.objective_scope,
+            "objective_scope": solve_scope.objective_scope,
             "components_known": known,
-            "is_complete": metrics.objective_scope == ObjectiveScope.ALL.value,
+            "is_complete": solve_scope.is_complete,
         },
         scheduled=scheduled,
         complete=complete,

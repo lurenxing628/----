@@ -37,7 +37,6 @@ from core.infrastructure.wire_codec import (
     DELAY_MISSING_EXECUTION,
     DELAY_MISSING_OCCUPANCY,
     DELAY_MISSING_RELEASE,
-    DELAY_MISSING_TOPOLOGY,
     DELAY_PHASE_ACTUAL_OCCUPIED,
     DELAY_PHASE_CONTINUATION,
     DELAY_PHASE_EXTERNAL_CYCLE,
@@ -94,7 +93,6 @@ UNKNOWN_EVIDENCE_SPECS: Tuple[Tuple[int, str, str], ...] = (
 )
 
 MISSING_DOMAIN_SPECS: Tuple[Tuple[int, str, str], ...] = (
-    (DELAY_MISSING_TOPOLOGY, "missing_topology", "缺少完整的工艺先后关系资料，部分衔接时段无法拆分。"),
     (DELAY_MISSING_CALENDAR, "missing_calendar", "部分日期缺少班次资料或超出可读取范围，相关时段按班次资料不足单列。"),
     (DELAY_MISSING_DOWNTIME, "missing_downtime", "缺少对应时点的设备停机记录，未按当前停机记录推断。"),
     (DELAY_MISSING_CAPACITY, "missing_capacity", "缺少对应时点的人员同时看机上限资料，未按当前人员设置推断。"),

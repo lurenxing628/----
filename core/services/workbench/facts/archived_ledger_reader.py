@@ -1,4 +1,4 @@
-"""Connection-free execution ledger reader over an admitted ``ArchivedFactsCapture`` for background computation."""
+"""Connection-free execution ledger reader over an in-memory ``ArchiveCaptureBase`` for background computation."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from core.services.execution.plan_identity import official_plan_identity
-from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
-from core.services.workbench.facts.production_capture import latest_history
+from core.services.workbench.facts.production_capture import ArchiveCaptureBase, latest_history
 
 
 @dataclass
@@ -25,7 +24,7 @@ class ArchivedLedgerReadScope:
 class ArchivedLedgerReader:
     """Pure in-memory counterpart of ``ExecutionLedgerReader`` for computation-time plan and resource lookups."""
 
-    def __init__(self, capture: ArchivedFactsCapture):
+    def __init__(self, capture: ArchiveCaptureBase):
         self.capture = capture
 
     def current_plan(self, scope: ArchivedLedgerReadScope) -> Optional[Dict[str, Any]]:
@@ -58,6 +57,6 @@ class ArchivedLedgerReader:
 
 
 @contextmanager
-def archived_ledger_snapshot(capture: ArchivedFactsCapture) -> Iterator[ArchivedLedgerReadScope]:
+def archived_ledger_snapshot(capture: ArchiveCaptureBase) -> Iterator[ArchivedLedgerReadScope]:
     """Open a connection-free ledger read scope backed by ``capture``."""
     yield ArchivedLedgerReadScope(reader=ArchivedLedgerReader(capture))

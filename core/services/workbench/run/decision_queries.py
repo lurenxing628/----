@@ -29,14 +29,8 @@ from .decision_impact import (
     drill_target,
     impact_public_hours,
 )
-from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
-
-
-def snapshot_detail_filters(filters: Mapping[str, Any]) -> Dict[str, Any]:
-    """The filter fields bound into a detail snapshot token: reading anchor ``selected_batch_ref`` is excluded
-    so paging and export under the same list filters share one token."""
-    return {key: value for key, value in filters.items() if key != "selected_batch_ref"}
 
 
 def normalize_filters(
@@ -285,7 +279,7 @@ def public_decision_effort(source, cat, prep) -> Dict[str, Any]:
     effort = public_operation_effort(prep)
     group_ref = prep["external_group_id"]
     effort["external_group_label"] = (
-        None if group_ref is None else source.external_group_labels[cat["batch_label"], group_ref, cat["piece_id"]]
+        None if group_ref is None else source.external_group_labels[cat["batch_label"], group_ref]
     )
     return effort
 
@@ -333,7 +327,6 @@ def _materialize_operation_row(
                 "part_label",
                 "sequence",
                 "process_label",
-                "piece_id",
                 "quantity",
             )
         },
@@ -579,7 +572,6 @@ def load_decision_details(
     run_ref,
     section,
     *,
-    bind_snapshot,
     filters,
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
@@ -587,7 +579,4 @@ def load_decision_details(
 ) -> DecisionLoad:
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     admitted = admit_detail_filters(source, section, filters)
-    snapshot = bind_snapshot(
-        decision_snapshot_scope(source, filters=snapshot_detail_filters(admitted.filters)), source.state()
-    )
-    return sealed_load(source, snapshot, decision_details, read_detail_page(source, admitted, page=page, size=size))
+    return sealed_load(source, source.scope, decision_details, read_detail_page(source, admitted, page=page, size=size))

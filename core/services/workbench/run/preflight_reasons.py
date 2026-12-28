@@ -303,6 +303,7 @@ def evaluate_rows(
         ledger_changes_by_op=ledger_changes_by_op,
         cycles=cycles,
         seed_op_ids=seed_op_ids,
+        evaluate_capacity=evaluate_capacity,
     )
     execution = execution_fields(frame, op_index, ledger_changes_by_op, outside.occupancies, history=history)
     window_start_us = datetime_to_us(dates.start)

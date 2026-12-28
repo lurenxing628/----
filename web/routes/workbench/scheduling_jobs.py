@@ -2,9 +2,8 @@
 
 from flask import current_app, g, request
 
-from core.errors import BusinessError, ValidationError
-from core.models.enums import RunState
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_run_job import validate_run_ref
 from core.services.workbench.run.jobs import WorkbenchRunService, admit_input_ref
 from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
@@ -12,9 +11,8 @@ from web.runtime_host import run_dispatcher, wall_clock
 
 from .api_responses import api_endpoint
 from .preflight import admit_preflight_input_token, evaluate_preflight_input, load_preflight_input
-from .read_context import current_snapshot_time, unbound_snapshot
 from .request_json import BodyTexts, command_body, read_json_body, rejecter
-from .write_context import admit_write_context, issue_write_context
+from .request_params import current_snapshot_time
 
 _ENSURE_REQUEST_DB_EXTENSION = "aps.ensure_request_db"
 
@@ -28,9 +26,8 @@ def _service():
         input_loader=load_preflight_input,
         input_resolver=evaluate_preflight_input,
         input_admitter=admit_preflight_input_token,
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
         clock=wall_clock(current_app),
+        input_consumed=dispatcher.is_input_consumed if dispatcher is not None else None,
     )
 
 
@@ -43,7 +40,7 @@ _BODY = BodyTexts(
 
 def _query(data, as_of):
     # Run lookups read live state; no read snapshot backs them.
-    return query_success(data, unbound_snapshot(as_of))
+    return query_success(data, as_of)
 
 
 @api_endpoint
@@ -60,20 +57,9 @@ def preview_scheduling_run():
 @api_endpoint
 def accept_scheduling_run():
     # 排产受理的业务输入是排产检查交回的 input_ref，不是普通命令的 input。
-    value = command_body(
-        _BODY, payload="input_ref", stale="还没有确认开始排产，这次排产没有开始。请在排产检查页点「核对并开始排产」。"
-    )
+    value = command_body(_BODY, payload="input_ref")
     dispatcher = run_dispatcher(current_app)
-    try:
-        result = _service().accept(**value)
-    except (WorkbenchCommandRejected, BusinessError, ValidationError):
-        raise
-    except Exception:
-        if dispatcher is not None:
-            dispatcher.wake()
-        raise
-    if dispatcher is not None:
-        dispatcher.wake()
+    result = _service().accept(value["input_ref"], value["request_key"], runtime=dispatcher)
     response = json_response(result)
     response.status_code = 202
     return response
@@ -83,15 +69,14 @@ def accept_scheduling_run():
 def get_scheduling_run(run_ref):
     if request.args:
         raise WorkbenchCommandRejected("invalid_input", "查询这次排产不需要其他条件。请直接点「刷新」。", 400)
+    validate_run_ref(run_ref)
     as_of = current_snapshot_time()
-    status = _service().get(run_ref)
-    if status["state"] == RunState.RUNNING.value:
-        # 停机或运行时停用后分发器已撤下，正在落盘的运行照常查得到，只是不再有内存进度可读。
-        dispatcher = run_dispatcher(current_app)
-        progress = dispatcher.solve_host.progress_for(run_ref) if dispatcher is not None else None
-        if progress is not None:
-            status["progress"] = progress
-    return _query(status, as_of)
+    dispatcher = run_dispatcher(current_app)
+    memory_status = dispatcher.get_memory_run_status(run_ref) if dispatcher is not None else None
+    if memory_status is not None:
+        return _query(memory_status, as_of)
+    current_app.extensions[_ENSURE_REQUEST_DB_EXTENSION]()
+    return _query(_service().get(run_ref), as_of)
 
 
 def register_scheduling_job_routes(bp):

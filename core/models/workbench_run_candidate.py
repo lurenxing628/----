@@ -60,16 +60,6 @@ class RunCandidateCatalogScope:
         ):
             reject("invalid_input", "候选方案列表的筛选、排序或页码不对，请重新选择。", 400)
 
-    def scope(self):
-        return {
-            "kind": "run-candidate-catalog",
-            "run_ref": self.run_ref,
-            "status": self.status,
-            "sort": self.sort,
-            "order": self.order,
-            "size": self.size,
-        }
-
 
 @dataclass(frozen=True)
 class RunCandidateReadScope:

@@ -1,7 +1,7 @@
 """Counts and public result assembly; no inferred scheduling feasibility."""
 
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
 from core.models.workbench_preflight import issue, preflight_window, window_text
 from core.services.workbench.facts.official_scope_coverage import deferral_wording, deferred_official_reasons
@@ -67,11 +67,6 @@ _REASON_SUMMARY_TITLES = {
     "batch_already_closed_out": "批次已结案退出，不能重复排产",
     "material_stage_invalid": "物料分阶段齐套配置无效",
     "freeze_window_skipped": "前道缺少有效安排，本次不保留不重排时段原安排",
-    "skipped_not_adoptable": "存在不符合暂缓条件的跳过工序，结果仅可查看、不能采用",
-    "official_deferred_not_adoptable": "上一版正式计划已排工序本次等料暂缓，结果仅可查看、不能采用",
-    "piece_scope_incomplete": "分件数量与批次数量或工序覆盖不一致",
-    "piece_dependency_ambiguous": "同序号同时存在共同工序与分件工序",
-    "piece_stage_incomplete": "分件阶段缺少部分分件工序",
 }
 
 
@@ -92,31 +87,34 @@ def present_reason(item):
     return {**item, "summary_title": summary_title, "subject_kind": subject_kind}
 
 
-def result_counts(batches, rows, no_route, unready, *, blocked_op_refs):
-    ready_tasks = sum(row["status"] == "eligible" and row["operation_ref"] not in blocked_op_refs for row in rows)
-    auto_assign_required = sum(
-        row["status"] == "auto_assign_required" and row["operation_ref"] not in blocked_op_refs for row in rows
+def result_counts(batches, tasks, no_route, unready, *, blocked_task_count: int):
+    ready_tasks = sum(
+        not row["blocked"]
+        and (row["status"] == "eligible" or (row["status"] == "auto_assign_required" and row["held"] is not None))
+        for row in tasks
     )
-    counts = {
+    auto_assign_required = sum(
+        row["status"] == "auto_assign_required" and row["held"] is None and not row["blocked"] for row in tasks
+    )
+    return {
         "ready_tasks": ready_tasks,
         "auto_assign_required": auto_assign_required,
-        "skipped_tasks": sum(row["status"] == "skipped" for row in rows),
-        "blocked_tasks": len(blocked_op_refs),
-        "protected_tasks": sum(row["status"] == "protected" for row in rows),
+        "skipped_tasks": sum(row["status"] == "skipped" for row in tasks),
+        "blocked_tasks": blocked_task_count,
+        "protected_tasks": sum(row["status"] == "protected" for row in tasks),
         "selected_batches": len(batches),
-        "selected_tasks": len(rows),
+        "selected_tasks": len(tasks),
         "no_route_batches": len(no_route),
         "unready_batches": len(unready),
         "missing_resource_tasks": sum(
-            any(item["code"] in _RESOURCE_GAP_CODES for item in row["issues"]) for row in rows
+            any(item["code"] in _RESOURCE_GAP_CODES for item in row["issues"]) for row in tasks
         ),
         "eligible_tasks": ready_tasks + auto_assign_required,
-        "actual_fact_tasks": sum(row["has_execution_facts"] for row in rows),
+        "actual_fact_tasks": sum(row["has_execution_facts"] for row in tasks),
         # 每行的 held 由排产检查逐行写入：None 表示不保留，否则是保留标记。
-        "held_tasks": sum(row["held"] is not None for row in rows),
-        "hold_window_tasks": sum(row["held"] is not None and row["held"]["basis"] == "hold_window" for row in rows),
+        "held_tasks": sum(row["held"] is not None for row in tasks),
+        "hold_window_tasks": sum(row["held"] is not None and row["held"]["basis"] == "hold_window" for row in tasks),
     }
-    return counts
 
 
 def _is_active_protected_row(row, active_official_op_ids) -> bool:
@@ -169,22 +167,39 @@ def result_warnings(settings):
     return warnings
 
 
-def adoption_warnings(settings, rows, active_official_op_ids):
+def adoption_warnings(settings, rows, active_official_op_ids, *, blocked: bool):
     """采用要把选中批次的工序全部排上，只有「按工序齐套」下明确等料的工序可以留待以后排（与候选采用同一口径）。
 
     其余本次跳过、不符合按工序齐套暂缓条件的工序（严格齐套下等料的也算）会让这次结果只能查看、不能采用；
     按批次提醒，请用户先处理跳过原因。上一版正式计划已排的工序（``active_official_op_ids``）本次等料，采用同样不放行
     （``deferred_official_reasons``）：按批次预告，按这批实际出现的待料原因逐项指引（``deferral_wording``）。两种提醒读同一份
-    待料判定。
+    待料判定。当本次检查已存在启动阻断（``blocked=True``）时，明确说明先处理上述无法启动排产的问题后若仍保留这些跳过/暂缓工序才影响采用。
     """
     deferred_reasons = material_deferred_reasons(rows, settings)
     skipped = unadoptable_skipped_batches(rows, deferred_reasons)
+    outcome_text = (
+        "先处理上述无法启动排产的问题后，若仍保留这些跳过或暂缓工序，排出的结果只能查看、不能采用"
+        if blocked
+        else "排出的结果只能查看、不能采用"
+    )
+    skipped_title = (
+        "先处理无法启动排产的问题，再核对不符合暂缓条件的跳过工序"
+        if blocked
+        else "存在不符合暂缓条件的跳过工序，结果仅可查看、不能采用"
+    )
+    official_title = (
+        "先处理无法启动排产的问题，再核对上一版已排工序的等料暂缓"
+        if blocked
+        else "上一版正式计划已排工序本次等料暂缓，结果仅可查看、不能采用"
+    )
     warnings = [
         issue(
             "skipped_not_adoptable",
-            "这批有工序本次跳过，且不符合按工序齐套暂缓条件，排出的结果只能查看、不能采用。请先处理跳过原因后再正式排产。",
+            f"这批有工序本次跳过，且不符合按工序齐套暂缓条件，{outcome_text}。请先处理跳过原因后再正式排产。",
             batch_ref=ref,
             batch_id=batch_id,
+            summary_title=skipped_title,
+            subject_kind="batch",
         )
         for batch_id, ref in sorted(skipped.items())
     ]
@@ -200,9 +215,11 @@ def adoption_warnings(settings, rows, active_official_op_ids):
         warnings.append(
             issue(
                 "official_deferred_not_adoptable",
-                f"这批有上一版正式计划已排的工序本次{cause}暂未安排，排出的结果只能查看、不能采用。请{remedy}后再正式排产。",
+                f"这批有上一版正式计划已排的工序本次{cause}暂未安排，{outcome_text}。请{remedy}后再正式排产。",
                 batch_ref=ref,
                 batch_id=batch_id,
+                summary_title=official_title,
+                subject_kind="batch",
             )
         )
     return warnings
@@ -218,7 +235,8 @@ _INTERNAL_TASK_KEYS = ("op_id", "external_execution_cycle")
 
 def _public_task_row(row, *, blocked: bool, extra_blockers):
     public = {key: value for key, value in row.items() if key not in _INTERNAL_TASK_KEYS}
-    issues = list(row["issues"])
+    strip_resource_gaps = row["held"] is not None and not blocked
+    issues = [item for item in row["issues"] if not (strip_resource_gaps and item["code"] in _RESOURCE_GAP_CODES)]
     seen = {(item["code"], item["message"]) for item in issues}
     for item in extra_blockers:
         key = (item["code"], item["message"])
@@ -236,7 +254,6 @@ def _public_task_row(row, *, blocked: bool, extra_blockers):
 
 
 def preflight_verdict(
-    settings,
     rows,
     no_route,
     dependency_reasons,
@@ -244,10 +261,11 @@ def preflight_verdict(
     *,
     active_official_op_ids,
 ) -> Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...], str]:
-    """续用检查与首检共用的预检结论：(blockers, warnings, calendar_check)。
+    """续用检查与首检共用的预检结论：(blockers, notes, calendar_check)。
 
     全保护工序（无 eligible/auto_assign_required 但存在活跃受保护工序）不触发 ``no_eligible_tasks``；
-    不构造页面明细（tasks、counts、included_batches、excluded_batches、run_blocked_reasons）。
+    不构造页面明细（tasks、counts、included_batches、excluded_batches、run_blocked_reasons），也不提前固化
+    随最终是否无法启动排产变化的采用提醒（由公开出口统一调用 ``public_warnings`` 生成）。
     """
     raw_blockers = result_blockers(rows, no_route) + dependency_reasons
     if not raw_blockers and not any(_is_participating_row(row, active_official_op_ids) for row in rows):
@@ -255,11 +273,23 @@ def preflight_verdict(
             issue("no_eligible_tasks", "当前选择范围里没有能排产的工序。请重新勾选批次，或先补齐缺的资料。")
         )
     blockers = tuple(present_reason(item) for item in raw_blockers)
-    warnings = tuple(
-        present_reason(item)
-        for item in result_warnings(settings) + adoption_warnings(settings, rows, active_official_op_ids) + notes
-    )
-    return blockers, warnings, "not_evaluated"
+    presented_notes = tuple(present_reason(item) for item in notes)
+    return blockers, presented_notes, "not_evaluated"
+
+
+def public_warnings(prepared: "PreparedPreflight", *, blocked: bool) -> List[Dict[str, Any]]:
+    """首检与运行确认预览共用的提醒出口：按最终是否无法启动排产生成采用提醒并合并检查说明与附注。"""
+    settings = prepared.run_input.settings
+    return [
+        *(present_reason(item) for item in result_warnings(settings)),
+        *adoption_warnings(
+            settings,
+            prepared.evaluation_rows,
+            prepared.official_scope.active_official_op_ids,
+            blocked=blocked,
+        ),
+        *prepared.notes,
+    ]
 
 
 def project_preflight_public_data(prepared: "PreparedPreflight") -> Dict[str, Any]:
@@ -271,16 +301,13 @@ def project_preflight_public_data(prepared: "PreparedPreflight") -> Dict[str, An
     unready = [{"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in prepared.unready_batches]
     active_official_op_ids = prepared.official_scope.active_official_op_ids
     blockers = list(prepared.blockers)
-    warnings = list(prepared.warnings)
+    warnings = public_warnings(prepared, blocked=bool(prepared.blockers))
     blockers_by_op_ref = defaultdict(list)
     for item in blockers:
         op_ref = item.get("operation_ref")
         if op_ref:
             blockers_by_op_ref[op_ref].append(item)
     blocked_op_refs = {row["operation_ref"] for row in rows if row["status"] == "blocked"} | set(blockers_by_op_ref)
-    counts = result_counts(batches, rows, no_route, unready, blocked_op_refs=blocked_op_refs)
-    run_blocked_reasons = [present_reason(issue("schedule_not_computed", "尚未生成排产结果。"))] + blockers
-    included_refs = {row["batch_ref"] for row in rows if _is_participating_row(row, active_official_op_ids)}
     public_tasks = [
         _public_task_row(
             row,
@@ -289,6 +316,9 @@ def project_preflight_public_data(prepared: "PreparedPreflight") -> Dict[str, An
         )
         for row in rows
     ]
+    counts = result_counts(batches, public_tasks, no_route, unready, blocked_task_count=len(blocked_op_refs))
+    run_blocked_reasons = [present_reason(issue("schedule_not_computed", "尚未生成排产结果。"))] + blockers
+    included_refs = {row["batch_ref"] for row in rows if _is_participating_row(row, active_official_op_ids)}
     included = [
         {"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in batches if row["ref"] in included_refs
     ]

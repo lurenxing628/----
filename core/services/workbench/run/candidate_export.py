@@ -39,7 +39,6 @@ HEADERS = (
     "零件名称",
     "工序顺序",
     "工序名称",
-    "分件编号",
     "数量",
     "交期",
     "安排开始",
@@ -67,21 +66,26 @@ COMPLETENESS = {"complete": "完整", "partial": "不完整"}
 RESOURCE_KINDS = {"task": ("machine", "operator", "supplier"), "unplanned_operation": ("supplier",)}
 
 
-def export_rows(data, snapshot, *, include_diagnosis: bool = False):
+def export_rows(data, as_of: str, *, include_diagnosis: bool = False):
     candidate, generation = data["candidate"], data["generation"]
     common = [
         candidate["label"],
         CANDIDATE_STATUS_LABELS[candidate["status"]],
         COMPLETENESS[candidate["completeness"]],
         local_time_text(generation["accepted_at"]),
-        local_time_text(snapshot["as_of"]),
+        local_time_text(as_of),
         local_time_text(data["time_scope"]["range_start"]),
         local_time_text(data["time_scope"]["range_end"]),
     ]
     tasks, unplanned = data["tasks"], data["unplanned_operations"]
     delivery = data["delivery_risks"]["items"] if include_diagnosis else ()
     if not tasks and not unplanned and not delivery:
-        empty_row = [RECORD_KINDS["candidate"], *common, *([None] * 16), messages_text(())]
+        empty_row = [
+            RECORD_KINDS["candidate"],
+            *common,
+            *([None] * (len(HEADERS) - 1 - len(common) - 1)),
+            messages_text(()),
+        ]
         if include_diagnosis:
             empty_row.extend(("", "", "", ""))
         yield empty_row
@@ -100,7 +104,6 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
             row["part_label"],
             row["sequence"],
             row["process_label"],
-            row["piece_id"],
             row["quantity"],
             row["due_date"],
             local_time_text(row["start"]) if is_task else None,
@@ -135,7 +138,6 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
             item["part_label"],
             None,
             None,
-            None,
             item["quantity"],
             item["due_date"],
             None,
@@ -156,8 +158,8 @@ _EXPORT_ERROR_CODE = "candidate_capacity_exceeded"
 _EXPORT_ERROR_MESSAGE = "候选方案导出文件超过 32 MB，请缩小范围后重新导出。"
 
 
-def write_run_candidate_export(data, snapshot, fmt):
-    stream, count = _csv(data, snapshot) if fmt == "csv" else _xlsx(data, snapshot)
+def write_run_candidate_export(data, as_of: str, fmt):
+    stream, count = _csv(data, as_of) if fmt == "csv" else _xlsx(data, as_of)
     mime = (
         "text/csv; charset=utf-8"
         if fmt == "csv"
@@ -166,8 +168,8 @@ def write_run_candidate_export(data, snapshot, fmt):
     return SpooledFileDownload("候选范围导出." + fmt, mime, stream, count)
 
 
-def _csv(data, snapshot):
-    rows = ([csv_cell(value) for value in row] for row in export_rows(data, snapshot, include_diagnosis=True))
+def _csv(data, as_of: str):
+    rows = ([csv_cell(value) for value in row] for row in export_rows(data, as_of, include_diagnosis=True))
     return spooled_csv_stream_with_count(
         CSV_HEADERS,
         rows,
@@ -177,7 +179,7 @@ def _csv(data, snapshot):
     )
 
 
-def _xlsx(data, snapshot):
+def _xlsx(data, as_of: str):
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Font
@@ -193,7 +195,7 @@ def _xlsx(data, snapshot):
             cell.font = bold
         ws.append(headers)
         count = 0
-        for row in export_rows(data, snapshot, include_diagnosis=False):
+        for row in export_rows(data, as_of, include_diagnosis=False):
             cells = []
             for value in row:
                 validate_xlsx_cell(value)

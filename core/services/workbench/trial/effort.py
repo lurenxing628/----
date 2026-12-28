@@ -3,8 +3,13 @@
 from typing import AbstractSet, Any, Dict, Mapping, NamedTuple, Optional, Tuple, Union
 
 from core.models.duration import us_to_days, us_to_hours
-from core.models.enums import OperationEffortBasis, OperationRequirementRole, OperationSetupState, SourceType
-from core.models.target_quantity import target_quantity
+from core.models.enums import (
+    OperationEffortBasis,
+    OperationQuantityBasis,
+    OperationRequirementRole,
+    OperationSetupState,
+    SourceType,
+)
 from core.models.workbench_run_effort import OperationEffort
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
 from core.services.workbench.facts.candidate_facts import operation_type_identity
@@ -76,30 +81,37 @@ def public_duration(duration: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def effective_slot_quantity(original: Mapping[str, Any], slot_quantity: Optional[int]) -> Optional[int]:
+def effective_slot_quantity(
+    original: Mapping[str, Any],
+    slot_quantity: Optional[int],
+    *,
+    source_execution: Mapping[str, Any],
+) -> Optional[int]:
     """Normalized slot quantity key within one trial evaluation: external rows ignore slot_quantity (None);
     internal rows resolve None to the admitted source target quantity while preserving explicit 0."""
     if original["operation"]["source"] == "external":
         return None
-    return original["execution"]["target_quantity"] if slot_quantity is None else slot_quantity
+    return source_execution["target_quantity"] if slot_quantity is None else slot_quantity
 
 
 def prepare_slot_work(
     original,
     *,
     execution: Mapping[str, Any],
+    source_execution: Mapping[str, Any],
     slot_quantity: Optional[int],
 ) -> Union[OperationEffort, WorkRejection]:
     """The operation-local standard requirement of ``original``'s work on one settled slot quantity, or the
     rejection (``WorkRejection``) of a source target or work it cannot be built on.
 
     ``execution`` is the current execution projection (supplying ``target_quantity``/``target_basis``/
-    ``remaining_quantity``); ``slot_quantity`` is the slot quantity ``effective_slot_quantity`` settled for this
-    timepoint (None for an external row): a check's cache (``SlotWorkCache``) settles it once for its key, a reopened
-    scenario (``slot_hours_result``) for its single preparation.
+    ``remaining_quantity``); ``source_execution`` is the source-time execution snapshot (from
+    ``origin.source_execution[op_ref]``); ``slot_quantity`` is the slot quantity ``effective_slot_quantity`` settled
+    for this timepoint (None for an external row): a check's cache (``SlotWorkCache``) settles it once for its key,
+    a reopened scenario (``slot_hours_result``) for its single preparation.
     """
     op = original["operation"]
-    target = _original_target(op, original["batch"], original["execution"])
+    target = _original_target(original["batch"], source_execution)
     if isinstance(target, WorkRejection):
         return target
     basis, quantity = target
@@ -137,7 +149,8 @@ class SlotWorkCache:
     的执行）。拖动与重放的准入、草稿核对的估时、任务投影与需求账本都从这里取；准备不成的记下它的拒绝值
     （``WorkRejection``）原样交回。重开已存方案每行只准备一次，不经缓存（``slot_hours_result``）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, source_execution: Mapping[str, Mapping[str, Any]]) -> None:
+        self._source_execution = source_execution
         self._prepared: Dict[Tuple[str, Optional[int]], Union[OperationEffort, WorkRejection]] = {}
 
     def prepare(
@@ -148,23 +161,28 @@ class SlotWorkCache:
         slot_quantity: Optional[int],
     ) -> Union[OperationEffort, WorkRejection]:
         """``row`` 在 ``slot_quantity``（None 是来源目标量）上的标准工作，或它准备不成的拒绝值。"""
-        effective_qty = effective_slot_quantity(row["original"], slot_quantity)
+        src_exec = self._source_execution[row["operation_ref"]]
+        effective_qty = effective_slot_quantity(row["original"], slot_quantity, source_execution=src_exec)
         key = (row["row_ref"], effective_qty)
         prepared = self._prepared.get(key)
         if prepared is None:
-            prepared = prepare_slot_work(row["original"], execution=execution, slot_quantity=effective_qty)
+            prepared = prepare_slot_work(
+                row["original"],
+                execution=execution,
+                source_execution=src_exec,
+                slot_quantity=effective_qty,
+            )
             self._prepared[key] = prepared
         return prepared
 
 
-def _original_target(op, batch, execution) -> Union[Tuple[str, int], WorkRejection]:
-    """这道工序自己的分件或批次目标 ``(依据, 目标量)``，建稿准入的目标量与依据就是它；不是时为拒绝值。"""
+def _original_target(batch, execution) -> Union[Tuple[str, int], WorkRejection]:
+    """这道工序自己的批次目标 ``(依据, 目标量)``，建稿准入的目标量与依据就是它；不是时为拒绝值。"""
     quantity = execution["target_quantity"]
-    basis, target = target_quantity(op["piece_id"], batch["quantity"])
+    basis = OperationQuantityBasis.BATCH.value
+    target = batch["quantity"]
     if not is_stored_number(quantity, integer=True) or quantity != target or execution["target_basis"] != basis:
-        return WorkRejection(
-            "piece_quantity_unknown" if basis == "piece" else "quantity_unknown", "原分件或批次目标量缺失。"
-        )
+        return WorkRejection("quantity_unknown", "原批次目标量缺失。")
     return basis, target
 
 
@@ -388,6 +406,7 @@ def slot_hours_result(
     row: Mapping[str, Any],
     *,
     execution: Mapping[str, Any],
+    source_execution: Mapping[str, Any],
     effort_item: Optional[Mapping[str, Any]],
     point_proven: bool,
     is_effective: bool,
@@ -402,7 +421,10 @@ def slot_hours_result(
         slot_quantity = execution["remaining_quantity"]
     if prepared_slot_work is None:
         effort = prepare_slot_work(
-            row["original"], execution=execution, slot_quantity=effective_slot_quantity(row["original"], slot_quantity)
+            row["original"],
+            execution=execution,
+            source_execution=source_execution,
+            slot_quantity=effective_slot_quantity(row["original"], slot_quantity, source_execution=source_execution),
         )
     else:
         effort = prepared_slot_work.prepare(row, execution=execution, slot_quantity=slot_quantity)

@@ -1,9 +1,9 @@
 """Strict CSV/XLSX decoding; blank cells omit, escaped nulls remain explicit."""
 
-import re
 from typing import List, Literal, Optional, Union, overload
 
 from core.errors import ValidationError
+from core.models.duration import DECIMAL_TEXT_RE
 from core.models.workbench_resource_file import (
     CODE_FIELDS,
     ENUM_CODES,
@@ -25,7 +25,7 @@ from core.services.workbench.facts.file_source import cell_filled, code_text, ha
 from .file_headers import match_headers
 from .file_lists import decode_code_list
 
-NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+NUMBER = DECIMAL_TEXT_RE
 CLEAR_TOKEN = "清除"
 
 

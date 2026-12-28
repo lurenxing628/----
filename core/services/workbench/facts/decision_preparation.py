@@ -2,7 +2,6 @@
 
 from typing import Any
 
-from .candidate_tasks import operation_labels
 from .operation_effort_evidence import archived_standard_effort
 from .preparation_projection import (
     operation_allocation,
@@ -73,7 +72,6 @@ def project_decision_preparation_row(
                 external_group_labels,
                 batch_id=original["batch_id"],
                 group_ref=original["effort"]["external_group_id"],
-                piece_id=original["piece_id"],
             )
         )
     else:
@@ -90,7 +88,6 @@ def project_decision_preparation_row(
                 external_group_labels,
                 batch_id=op["batch_id"],
                 group_ref=None if runtime is None else runtime["external_group_id"],
-                piece_id=op["piece_id"],
             )
         )
     row = project_operation_effort(
@@ -169,21 +166,4 @@ def preparation_summary_work_items(facts, rows, disposition, *, available=True):
                 "disposition": disposition[ref],
             }
         )
-    return result
-
-
-def preparation_work_items(facts, rows, disposition, *, available=True, batch_refs):
-    """Join pending unarranged rows in ``batch_refs`` to their full archived labels and reasons."""
-    if not available:
-        return []
-    result = []
-    for row in rows:
-        if row["arranged"] or row["allocation_state"] == "completed":
-            continue
-        ref = row["operation_ref"]
-        op = facts.operation(ref)
-        if facts.entity_ref("batch", op["batch_id"]) not in batch_refs:
-            continue
-        identity = operation_labels(facts, ref, operation=op)[0]
-        result.append({**identity, **row, "disposition": disposition[ref]})
     return result

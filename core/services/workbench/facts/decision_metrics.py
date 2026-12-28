@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Mapping, Tuple
 from core.models.duration import us_to_hours
 from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION
 from core.models.workbench_run_baseline import baseline_reason
+from core.shared.local_datetime import datetime_to_us
 
 from .delivery_projection import known_delivery_batch_refs
 from .preflight_dependencies import material_deferred_ids
@@ -522,13 +523,20 @@ def project_official_core_metrics(
         if available and tasks
         else []
     )
-    span = (max(end for _, end in spans) - min(start for start, _ in spans)).total_seconds() / 3600.0 if spans else None
+    span_us = (
+        datetime_to_us(max(end for _, end in spans)) - datetime_to_us(min(start for start, _ in spans))
+        if spans
+        else None
+    )
+    span = None if span_us is None else us_to_hours(span_us)
     makespan_reason = (
         absent_reason if not available else baseline_reason("no_comparable_operations") if span is None else None
     )
-    values["makespan_hours"] = metric_value(
+    makespan = metric_value(
         span, unknown=int(span is None), scope="full_candidate", reason=makespan_reason, member_unit="record"
     )
+    makespan["value_us"] = span_us
+    values["makespan_hours"] = makespan
     return values, {"schedulable": counts, "delivery": coverage}
 
 
@@ -571,6 +579,12 @@ def metric_difference(definition, selected_metric: Mapping[str, Any], previous_m
     convert once; archived resource utilization ratios subtract exact ``Fraction`` ratios of their microsecond
     numerator and denominator."""
     if definition["source"] in ("archived_delivery", "archived_resource_calendar") and definition["unit"] == "小时":
+        return us_to_hours(selected_metric["value_us"] - previous_metric["value_us"])
+    if (
+        definition["key"] == "makespan_hours"
+        and selected_metric.get("value_us") is not None
+        and previous_metric.get("value_us") is not None
+    ):
         return us_to_hours(selected_metric["value_us"] - previous_metric["value_us"])
     if definition["source"] == "archived_resource_calendar" and definition["unit"] == "%":
         return ratio_difference(

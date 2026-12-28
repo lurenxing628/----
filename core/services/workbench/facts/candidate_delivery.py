@@ -86,7 +86,6 @@ def last_operations(item, tasks):
         "row_ref",
         "operation_ref",
         "sequence",
-        "piece_id",
         "process_label",
         "start",
         "end",

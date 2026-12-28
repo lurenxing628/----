@@ -24,7 +24,7 @@ from core.shared.local_datetime import datetime_to_us, us_to_datetime
 from .baseline_retention_seeds import BASELINE_FILL_SEED_SOURCE, BATCH_PINNED_SEED_SOURCE, FREEZE_WINDOW_SEED_SOURCE
 from .solve_outcome_types import SolveSeedIssue
 
-KEEP_MESSAGE = "排产会原样保留这个安排，排出的方案都不能采用。"
+KEEP_MESSAGE = "排产会原样保留这个安排，当前无法启动排产。"
 SOFT_KEEP_MESSAGE = "A 方案无法沿用这个原安排，其他方案可重新排这道工序。"
 SHORTEN_HOLD_HINT = "到排产检查把不重排时段改短或不设"
 
@@ -65,7 +65,7 @@ class HeldSeedLabel:
         self.is_soft = seed_source == BASELINE_FILL_SEED_SOURCE
         self.keep_message = SOFT_KEEP_MESSAGE if self.is_soft else KEEP_MESSAGE
         self.downtime_message = (
-            SOFT_KEEP_MESSAGE if self.is_soft else "保留的安排排产时原样保留、不会避开停机，排出的方案都不能采用。"
+            SOFT_KEEP_MESSAGE if self.is_soft else "保留的安排排产时原样保留、不会避开停机，当前无法启动排产。"
         )
 
     def action(self, fix):

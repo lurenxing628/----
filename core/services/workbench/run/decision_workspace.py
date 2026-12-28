@@ -4,7 +4,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.enums import DeferredOperationReason
@@ -83,7 +83,6 @@ def _frozen_reference_gantt_graph(
             "task_ref": task["row_ref"],
             "operation_ref": task["operation_ref"],
             "batch_id": task["batch_label"],
-            "piece_id": task["piece_id"],
             "sequence": task["sequence"],
             "process_label": task["process_label"],
             "start": task["start"],
@@ -113,7 +112,6 @@ def load_reference_workspace_base(
     run_ref: str,
     *,
     resource_view: str,
-    admit_default_scope: Callable[[Dict[str, Any], str, str, Dict[str, Any]], Any],
 ) -> DecisionLoad:
     """在调用方只读快照内加载受理时正式基准底盘所需归档，密封后由 ``project()`` 构建不可变 ``ReferenceWorkspaceBase``。"""
     admitted_query = AdmittedDecisionQuery(
@@ -126,7 +124,6 @@ def load_reference_workspace_base(
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     if source.baseline["state"] != "available":
         reject("entity_not_found", "这次排产时没有正式计划，所选方案仍可查看。", 404)
-    state_dict = source.state()
     base_scope = source.scope
     scope_template = {
         key: value
@@ -135,7 +132,6 @@ def load_reference_workspace_base(
     }
     default_range_start = base_scope["range_start"]
     default_range_end = base_scope["range_end"]
-    state_fp = admit_default_scope(scope_template, default_range_start, default_range_end, state_dict)
     full_view = source.resource_view == "full_candidate"
     if not full_view:
         source.preload_official()
@@ -148,7 +144,7 @@ def load_reference_workspace_base(
     chain_raw = _read_baseline_critical_chain(conn, source)
     return sealed_load(
         source,
-        state_fp,
+        base_scope,
         _build_reference_workspace_base,
         valid_candidate_refs,
         scope_template,

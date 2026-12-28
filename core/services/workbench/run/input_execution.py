@@ -3,23 +3,21 @@
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, cast
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Sequence, Set, Tuple, cast
 
+from core.models.enums import OperationQuantityBasis
 from core.models.resource_occupancy import ResourceOccupancy
 from core.models.schedule_arrangement import is_point_work
-from core.models.target_quantity import target_quantity
 from core.models.workbench_changeover import (
     EMPTY_CHANGEOVER_BACKGROUND,
     ChangeoverSegment,
     MachineChangeoverBackground,
 )
 from core.models.workbench_execution import ExecutionProjection, ProductionReport
-from core.models.workbench_piece_adoption import PieceAdoptionScope
 from core.models.workbench_run_compute import fail
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
 from core.services.execution.projection import execution_report_timeline, report_segments
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
-from core.services.workbench.facts.piece_scope import block
 
 from .execution_guardrails import build_execution_guardrails_from_projections
 from .jobs_facts import internal_reservation_starts, occupancy_since
@@ -46,24 +44,13 @@ class ExecutionGuardState:
 
 
 def _validate_execution_target(op, batches, projection):
-    basis, quantity = target_quantity(op.piece_id, batches[op.batch_id].quantity)
-    if projection.target_quantity != quantity or projection.target_basis != basis:
+    quantity = batches[op.batch_id].quantity
+    if projection.target_quantity != quantity or projection.target_basis != OperationQuantityBasis.BATCH.value:
         fail(
             "execution_target_changed",
             "这道工序的报工目标数量和当前批次数量对不上，这次排产没有开始。请到现场记录核对后重试。",
             op_id=op.id,
         )
-
-
-def verify_piece_quantities(scope, refs, projections):
-    """已知完工量与剩余量互相对得上：``project_execution`` 已将无效质量、缺数量与超量统一归约为
-    ``remaining_quantity is None``。"""
-    for work in scope.operations:
-        if projections[refs[work.op_id]].remaining_quantity is None:
-            block(
-                "piece_execution_quantity_unproven",
-                "报工数量缺失、互相矛盾或超过目标量，本次没有采用。请到现场记录核对后重新排产。",
-            )
 
 
 def _operations_by_ref(facts, refs: Sequence[str]) -> Dict[str, Mapping[str, Any]]:
@@ -207,14 +194,11 @@ def execution_guards(
     evaluated_at: datetime,
     include_outside_occupancies: bool,
     retained_seeds: Sequence[Mapping[str, Any]],
-    piece_scope: Optional[PieceAdoptionScope],
 ) -> ExecutionGuardState:
     """``execution_projections`` 已按整批结案范围核对过（``plan_closeout.official_scope``）；``active_official_op_ids`` 是这次之后
     仍留在正式计划里的上一版工序，只有它们的台账执行必须能沿用成排程处置；``merged_external_op_ids`` 是 ``operations`` 里
     合并外协组成员的工序编号，受阻时与排产检查同码。"""
     projections = execution_projections.by_ref
-    if piece_scope is not None:
-        verify_piece_quantities(piece_scope, {op.id: facts.operation_refs[op.id] for op in operations}, projections)
     for op in operations:
         _validate_execution_target(op, batches, projections[facts.operation_refs[op.id]])
     guardrail = build_execution_guardrails_from_projections(

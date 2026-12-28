@@ -47,13 +47,14 @@ def _failure_message(message):
 
 
 def validate_job_clocks(row) -> None:
+    """只解析保存的本地时刻；不核对先后，允许单机校时回拨。"""
     try:
-        accepted = local_datetime(row["accepted_at"])
-        started = local_datetime(row["started_at"]) if row["started_at"] is not None else None
-        finished = local_datetime(row["finished_at"]) if row["finished_at"] is not None else None
+        local_datetime(row["accepted_at"])
+        if row["started_at"] is not None:
+            local_datetime(row["started_at"])
+        if row["finished_at"] is not None:
+            local_datetime(row["finished_at"])
     except ValueError:
-        inconsistent()
-    if (started is not None and started < accepted) or (finished is not None and finished < (started or accepted)):
         inconsistent()
 
 

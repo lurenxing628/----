@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Iterable, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Tuple
 
 from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
-from data.repositories.workbench_resource_table_repo import select_resource_source_revisions
 
 if TYPE_CHECKING:
     import sqlite3
@@ -48,6 +47,39 @@ BATCH_SOURCE_KEYS: Tuple[str, ...] = (
     "schedule_references",
     "schedule_history",
 )
+
+# 批次列表与跨页全选唯一键集：常规/未齐套/排产预检选批只读 8 张源表（+ material_day）；
+# 仅当 focus == "gaps"（工序缺项定位）时额外读取 9 张静态资源表，共 17 键（+ material_day）。
+BATCH_LIST_BASE_SOURCE_KEYS: Tuple[str, ...] = (
+    "batches",
+    "parts",
+    "batch_operations",
+    "batch_external_contexts",
+    "batch_materials",
+    "batch_material_arrivals",
+    "execution_ledger",
+    "schedule_history",
+)
+
+BATCH_GAPS_RESOURCE_SOURCE_KEYS: Tuple[str, ...] = (
+    "machines",
+    "machine_op_types",
+    "operators",
+    "operator_machines",
+    "operator_skills",
+    "workbench_operator_profiles",
+    "op_types",
+    "suppliers",
+    "workbench_supplier_op_types",
+)
+
+BATCH_LIST_GAPS_SOURCE_KEYS: Tuple[str, ...] = BATCH_LIST_BASE_SOURCE_KEYS + BATCH_GAPS_RESOURCE_SOURCE_KEYS
+
+
+def batch_list_source_keys(query: Mapping[str, Any]) -> Tuple[str, ...]:
+    """唯一键集构造函数：列表读取与跨页全选共用。"""
+    return BATCH_LIST_GAPS_SOURCE_KEYS if query["focus"] == "gaps" else BATCH_LIST_BASE_SOURCE_KEYS
+
 
 # 工艺共享字典：只绑工艺实际读取的目录——工种、供应商及其可做工种、工种政策（工种、供应商的身份变化也推进这两项）。
 # 工艺不读设备、人员、班次，这些变化不让工艺读快照过期。单零件作用域时与目标零件闭包组合，
@@ -92,102 +124,9 @@ PROCESS_OP_TYPE_MATCH_CONFIRM_SOURCE_KEYS: Tuple[str, ...] = PROCESS_OP_TYPE_MAT
     "workbench_op_type_policies",
 )
 
-# 物料领域：只绑物料列表、明细、列筛选、批删预检与文件导出实际读取的物料主表与批次物料需求表；
-# 物料身份由物料主表触发器同语句维护，不绑全域身份表与未读的批次、零件、分期、到料记录。
-MATERIAL_SOURCE_KEYS: Tuple[str, ...] = (
-    "materials",
-    "batch_materials",
-)
-
-# 资源领域：按资源子类精确绑定各自列表、明细、列筛选、批删预检与文件导出实际读取的表；
-# 各资源读到的身份均由对应主表触发器同语句维护，不绑全域身份表。设备与人员列表/详情仅统计停机与个人日历条数，
-# 在单次查询中按资源前导索引聚合非零计数，修改停机备注或个人日历备注/时段不使对应列表读票失效。
-RESOURCE_SOURCE_KEYS_BY_KIND: Dict[str, Tuple[str, ...]] = {
-    "machine": (
-        "machines",
-        "machine_op_types",
-        "op_types",
-        "workbench_machine_groups",
-        "workbench_machine_group_members",
-        "operator_machines",
-        "batch_operations",
-        "schedule_references",
-        "execution_ledger",
-    ),
-    "operator": (
-        "operators",
-        "workbench_operator_profiles",
-        "operator_skills",
-        "operator_machines",
-        "machines",
-        "op_types",
-        "workbench_shift_profiles",
-        "workbench_shift_pattern_days",
-        "batch_operations",
-        "schedule_references",
-        "execution_ledger",
-    ),
-    "supplier": (
-        "suppliers",
-        "workbench_supplier_op_types",
-        "op_types",
-        "part_operations",
-        "batch_operations",
-        "external_groups",
-    ),
-    "op_type": (
-        "op_types",
-        "workbench_op_type_policies",
-        "machines",
-        "machine_op_types",
-        "operators",
-        "workbench_operator_profiles",
-        "operator_skills",
-        "operator_machines",
-        "suppliers",
-        "workbench_supplier_op_types",
-        "part_operations",
-        "batch_operations",
-    ),
-    "machine_group": (
-        "workbench_machine_groups",
-        "workbench_machine_group_members",
-    ),
-    "shift_profile": (
-        "workbench_shift_profiles",
-        "workbench_shift_pattern_days",
-        "workbench_operator_profiles",
-    ),
-}
-
-# 工种关联查询：按 relation 精确绑定该关联实际读取的资料表；读到的资源身份都由各自主表的触发器维护并同步推进主表修订，
-# 不绑全域身份表，也不绑其他关联类型的表、工种外协政策、默认工作时段、个人日历、停机、设备组、班次模板、批次与计划。
-RESOURCE_RELATION_SOURCE_KEYS_BY_RELATION: Dict[str, Tuple[str, ...]] = {
-    "machines": ("op_types", "machines", "machine_op_types"),
-    "operators": (
-        "op_types",
-        "machines",
-        "machine_op_types",
-        "operators",
-        "operator_skills",
-        "operator_machines",
-        "workbench_operator_profiles",
-    ),
-    "suppliers": ("op_types", "suppliers", "workbench_supplier_op_types"),
-}
-
-# 日历与人员日历领域：全局日历只读 WorkCalendar 与默认工作时段；个人日历读快照单独绑定该人员自身的 identity+record，
-# 来源修订仅绑 OperatorCalendar 与默认工作时段，不因无关人员增改或无关全局工作日改动导致月历读票误过期。
-CALENDAR_SOURCE_KEYS: Tuple[str, ...] = (
+# 全局工作日历写入确认（单日、范围、全局文件）：假期默认效率为静态常量（8000bp），只绑 WorkCalendar 与默认工作时段。
+CALENDAR_WRITE_SOURCE_KEYS: Tuple[str, ...] = (
     "work_calendar",
-    "workbench_calendar_defaults",
-)
-
-# 全局工作日历写入确认（单日、范围、全局文件）：假期默认效率为静态常量（8000bp），与月历读取同源。
-CALENDAR_WRITE_SOURCE_KEYS: Tuple[str, ...] = CALENDAR_SOURCE_KEYS
-
-OPERATOR_CALENDAR_SOURCE_KEYS: Tuple[str, ...] = (
-    "operator_calendar",
     "workbench_calendar_defaults",
 )
 
@@ -199,14 +138,6 @@ OPERATOR_CALENDAR_IMPORT_SOURCE_KEYS: Tuple[str, ...] = (
     "workbench_operator_profiles",
     "operator_skills",
     "operator_machines",
-)
-
-# 日历文件导出：全局日历导出只读 WorkCalendar，个人日历导出只读 OperatorCalendar 与 Operators。
-CALENDAR_EXPORT_SOURCE_KEYS: Tuple[str, ...] = ("work_calendar",)
-
-OPERATOR_CALENDAR_EXPORT_SOURCE_KEYS: Tuple[str, ...] = (
-    "operator_calendar",
-    "operators",
 )
 
 # 主数据总览领域：只绑总览整表读取的资料表（workbench_master_query_repo.MASTER_OVERVIEW_TABLES）。它读到的身份
@@ -235,20 +166,6 @@ MASTER_OVERVIEW_SOURCE_KEYS: Tuple[str, ...] = (
     "batch_materials",
     "batch_material_arrivals",
 )
-
-# 外协领域：只绑外协目标、回执列表、详情与历史实际读取的外协台账、批次、批次工序、零件与供应商主表；
-# 关联身份与计划工序源引用分别由对应主表及 BatchOperations 触发器维护。
-OUTSOURCING_SOURCE_KEYS: Tuple[str, ...] = (
-    "outsourcing",
-    "batches",
-    "batch_operations",
-    "parts",
-    "suppliers",
-)
-# 外协目标查询额外读取批次冻结外协上下文（BatchExternalContexts），以同源交付合并段有效工艺周期。
-OUTSOURCING_TARGET_SOURCE_KEYS: Tuple[str, ...] = OUTSOURCING_SOURCE_KEYS + ("batch_external_contexts",)
-# 外协详情与历史另外并列读各成员在执行台账里的已报合格数量。
-OUTSOURCING_DETAIL_SOURCE_KEYS: Tuple[str, ...] = OUTSOURCING_SOURCE_KEYS + ("execution_ledger",)
 
 # 预检领域（覆盖 ProductionFactsCapture 读取的全部生产输入表；
 # 严格不含 outsourcing、SystemConfig、run_jobs、trial_records、dashboard_handling）
@@ -297,14 +214,6 @@ TRIAL_SOURCE_KEYS: Tuple[str, ...] = _unique_keys(
     ),
 )
 
-# 试调目录：只读草稿与方案的头行，另带出草稿来源的计划版本号、候选序号与运行受理时间。来源在草稿准入前已写入，
-# 之后不改不删（计划历史没有改删路径，候选与运行受理列由触发器锁定），所以只绑试调记录：正式计划发布、主数据与
-# 现场改动都不让目录读票过期。
-TRIAL_CATALOG_SOURCE_KEYS: Tuple[str, ...] = ("trial_records",)
-
-# 计划目录：只读正式计划头行，只绑计划头行修订。
-PLAN_CATALOG_SOURCE_KEYS: Tuple[str, ...] = ("schedule_history",)
-
 # 计划领域（精确覆盖 /plans/<plan_ref>/{workspace,tasks,gantt-graph,capacity,baseline,export} 实际读取的表；
 # 回看已发布版本只读这一版自有的排程行、冻结甘特分段、版本批头与待料工序（随 schedule_history 推进），不读活表批次、批次工序与报工台账；
 # 读到的设备、人员与工种身份均由各自主表触发器同语句维护，不绑全域身份表，也不绑计划不读的物料、数量拆分、外协、报工台账、值班台与运行/试调表）
@@ -336,10 +245,10 @@ DASHBOARD_SOURCE_KEYS: Tuple[str, ...] = _unique_keys(
     ),
 )
 
-# 值班台独立分析领域：非 material 7 个分区只绑 17 个基础键，material 分区额外绑定待排物料需求、到料记录与物料档案；
+# 值班台计划底盘与独立分析共享的 17 个基础修订键；material 分区在当次读快照内按日窄读待排物料，不另分支键集。
 # 读到的批次、物料、设备、人员身份均由各自主表触发器同语句维护，不绑全域身份表，也不绑候选目录 run_jobs、
 # 处置状态 dashboard_handling、试调记录、工艺模板/工种政策/供应商/设备组/外协/校准表。
-_DASHBOARD_ANALYSIS_BASE_SOURCE_KEYS: Tuple[str, ...] = (
+DASHBOARD_ANALYSIS_SOURCE_KEYS: Tuple[str, ...] = (
     "schedule_history",
     "batches",
     "batch_operations",
@@ -358,21 +267,6 @@ _DASHBOARD_ANALYSIS_BASE_SOURCE_KEYS: Tuple[str, ...] = (
     "workbench_calendar_defaults",
     "execution_ledger",
 )
-
-_DASHBOARD_ANALYSIS_MATERIAL_SOURCE_KEYS: Tuple[str, ...] = _unique_keys(
-    _DASHBOARD_ANALYSIS_BASE_SOURCE_KEYS,
-    (
-        "batch_materials",
-        "batch_material_arrivals",
-        "materials",
-    ),
-)
-
-
-def dashboard_analysis_source_keys(section: str) -> Tuple[str, ...]:
-    if section == "material":
-        return _DASHBOARD_ANALYSIS_MATERIAL_SOURCE_KEYS
-    return _DASHBOARD_ANALYSIS_BASE_SOURCE_KEYS
 
 
 # 现场执行领域：只绑现场任务列表/详情/报工文件预检与导出真实读取的表（计划头行与归档行、批次与工序及
@@ -464,10 +358,3 @@ CALIBRATION_SOURCE_KEYS: Tuple[str, ...] = (
 
 def read_source_revisions(conn: sqlite3.Connection, keys: Tuple[str, ...]) -> Dict[str, int]:
     return select_source_revisions(conn, keys)
-
-
-def read_resource_source_revisions(conn: sqlite3.Connection, kind: str) -> Dict[str, int]:
-    keys = RESOURCE_SOURCE_KEYS_BY_KIND[kind]
-    if kind in ("machine", "operator"):
-        return select_resource_source_revisions(conn, keys, kind)
-    return read_source_revisions(conn, keys)

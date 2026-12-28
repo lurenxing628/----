@@ -47,6 +47,15 @@ def _relation(name, *, missing=None):
     )
 
 
+def _operator_skill_cell(row) -> TableCell:
+    declared = row.skills_declared()
+    return relation_cell(
+        row.relation_names("skill_refs"),
+        missing="已声明为空（无技能资格）" if declared else "未声明（按设备授权）",
+        empty_state="declared_empty" if declared else "undeclared",
+    )
+
+
 def _resource(kind, key, *columns):
     return (_text("business_code", key), _text("label", "name"), *columns, _status(kind))
 
@@ -63,7 +72,7 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
     "operator": _resource(
         "operator",
         "operator_id",
-        _relation("skill_refs"),
+        TableColumn("skill_refs", _operator_skill_cell),
         _relation("shift_profile_ref", missing=DEFAULT_SHIFT_PROFILE_LABEL),
         TableColumn(
             "max_concurrent_machines",

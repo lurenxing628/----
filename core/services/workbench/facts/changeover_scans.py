@@ -153,6 +153,9 @@ class ChangeoverScan:
     _gaps: Tuple[ChgGapRow, ...]
     _conflicts: Tuple[ChgConflictRow, ...]
     _consulted: Tuple[int, ...]
+    _machine_refs: Sequence[Optional[str]] = ()
+    _operation_refs: Sequence[str] = ()
+    _start_us: Sequence[int] = ()
 
     @classmethod
     def of(
@@ -165,6 +168,9 @@ class ChangeoverScan:
         gaps: Tuple[ChgGapRow, ...],
         conflicts: Tuple[ChgConflictRow, ...],
         consulted: Tuple[int, ...],
+        machine_refs: Sequence[Optional[str]] = (),
+        operation_refs: Sequence[str] = (),
+        start_us: Sequence[int] = (),
     ) -> "ChangeoverScan":
         complete = row.state == CHG_SCAN_COMPLETE
         messages = [message for gap in gaps for _field, _code, message in _gap_rules(gap)]
@@ -189,7 +195,41 @@ class ChangeoverScan:
             _gaps=gaps,
             _conflicts=conflicts,
             _consulted=consulted,
+            _machine_refs=machine_refs,
+            _operation_refs=operation_refs,
+            _start_us=start_us,
         )
+
+    def raw_events(self) -> Tuple[ChgEventRow, ...]:
+        """Raw kernel event index rows for compact filtering and pagination before materializing endpoints."""
+        return self._events
+
+    def event_machine_ref(self, event: ChgEventRow) -> Optional[str]:
+        return self._machine_refs[event.current_idx]
+
+    def event_machine_label(self, event: ChgEventRow) -> Optional[str]:
+        return self._arrangement(event.current_idx).machine_label
+
+    def event_next_operation_ref(self, event: ChgEventRow) -> str:
+        return self._operation_refs[event.current_idx]
+
+    def event_next_start_us(self, event: ChgEventRow) -> int:
+        return self._start_us[event.current_idx]
+
+    def materialize_event(self, event: ChgEventRow) -> Dict[str, Any]:
+        """Materialize one confirmed changeover event dict from its raw index row."""
+        previous, current = self._arrangement(event.previous_idx), self._arrangement(event.current_idx)
+        return {
+            **_ends(previous, current),
+            "previous_type_ref": previous.type_ref,
+            "next_type_ref": current.type_ref,
+            "previous_type": previous.type_label,
+            "next_type": current.type_label,
+            "sequence": event.sequence,
+            "overlap": previous.end > current.start,
+            "conflict": event.conflict,
+            "state": "partial" if event.conflict else "complete",
+        }
 
     @cached_property
     def consulted_keys(self) -> FrozenSet[ChangeoverPhysicalKey]:
@@ -211,23 +251,7 @@ class ChangeoverScan:
 
     def events(self) -> List[Dict[str, Any]]:
         """已确认的切换，按后段起点、设备与机内位置排序。"""
-        result = []
-        for event in self._events:
-            previous, current = self._arrangement(event.previous_idx), self._arrangement(event.current_idx)
-            result.append(
-                {
-                    **_ends(previous, current),
-                    "previous_type_ref": previous.type_ref,
-                    "next_type_ref": current.type_ref,
-                    "previous_type": previous.type_label,
-                    "next_type": current.type_label,
-                    "sequence": event.sequence,
-                    "overlap": previous.end > current.start,
-                    "conflict": event.conflict,
-                    "state": "partial" if event.conflict else "complete",
-                }
-            )
-        return result
+        return [self.materialize_event(event) for event in self._events]
 
     def issues(self) -> List[Dict[str, Any]]:
         """窗口计数读到的每项缺失事实与冲突，或为什么一条安排也读不到。"""
@@ -358,6 +382,9 @@ def _project(inputs: Sequence[ChangeoverInput], scans: Sequence[_Scan]) -> List[
             gaps=tuple(islice(gaps, row.gap_count)),
             conflicts=tuple(islice(conflicts, row.conflict_count)),
             consulted=tuple(item.arrangement_idx for item in islice(consulted, row.consulted_count)),
+            machine_refs=inputs[source].machine_refs,
+            operation_refs=inputs[source].operation_refs,
+            start_us=inputs[source].start_us,
         )
         for (source, _scope, _window), row in zip(scans, response.chg_scan_results)
     ]

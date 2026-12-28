@@ -19,7 +19,6 @@ from core.services.workbench.facts.candidate_projection import (
 )
 from core.services.workbench.facts.candidate_read_source import (
     CandidateReadSource,
-    candidate_snapshot_identity,
     load_saved_candidate,
     saved_candidate_catalog,
 )
@@ -53,7 +52,7 @@ class CandidateWorkspaceSource:
 
     candidate_source: CandidateReadSource
     saved_batch_details: Mapping[str, Dict[str, Any]]
-    external_group_labels: Mapping[Tuple[str, str, Optional[str]], str]
+    external_group_labels: Mapping[Tuple[str, str], str]
 
 
 @dataclass(frozen=True)
@@ -77,32 +76,13 @@ class CandidateWorkspaceBase:
     resource_business_codes: Mapping[str, str]
 
 
-def load_scoped_candidate(store, scope, *, bind_snapshot, continuation: bool):
-    """候选按范围读一族（工作区、详情、导出、基准对照）的共同读序。续读先按归属标量核票（范围全由请求给定，事实是候选与它的
-    运行，受理后不可改），另一读法或另一候选的票不再解码候选工件、回执与运行归档；首读直接读完整候选行，按它记下的运行签票。
-    两种读法都经 ``load_saved_candidate`` 准入真实回执。"""
-    read_scope, ref = scope.scope(), scope.candidate_ref
-    if continuation:
-        snapshot = bind_snapshot(read_scope, candidate_snapshot_identity(store.candidate_run(ref), ref))
-        saved, candidate = load_saved_candidate(store, ref)
-    else:
-        saved, candidate = load_saved_candidate(store, ref)
-        snapshot = bind_snapshot(read_scope, candidate_snapshot_identity(candidate["run_ref"], ref))
-    return saved, candidate, snapshot
-
-
 class WorkbenchRunCandidateQueryService:
     def __init__(self, conn):
         self.store = CandidateStore(conn)
 
-    def catalog(self, scope, *, bind_snapshot):
-        """Return the public DTO and its snapshot; the source identity is independent of page number."""
+    def catalog(self, scope):
         with self.store.snapshot():
             run = self.store.run(scope.run_ref)
-            snapshot = bind_snapshot(
-                scope.scope(),
-                {"read_contract_version": 1, "run_ref": run["run_ref"], "run_state": run["state"]},
-            )
             source = DecisionSource(self.store, scope.run_ref)
             rows = source.rows
             summaries = [(row["sequence"], source.saved_candidate_catalog(row["candidate_ref"])) for row in rows]
@@ -116,7 +96,7 @@ class WorkbenchRunCandidateQueryService:
             filtered.sort(key=sort, reverse=scope.order == "desc")
             offset = (scope.page - 1) * scope.size
             total = len(filtered)
-            data = {
+            return {
                 "run_ref": run["run_ref"],
                 "run_state": run["state"],
                 "candidates": [item for _, item in filtered[offset : offset + scope.size]],
@@ -124,18 +104,11 @@ class WorkbenchRunCandidateQueryService:
                 "candidate_count": len(rows),
                 "catalog_complete": source.finished,
             }
-            return data, snapshot
 
-    def identity(self, candidate_ref, *, bind_snapshot, require_scope, continuation: bool):
-        """续读先按归属标量核范围，另一读法的票不再校验已保存摘要；首读直接读身份小头。"""
+    def identity(self, candidate_ref):
         reference(candidate_ref)
-        read_scope = {"kind": "run-candidate-identity", "candidate_ref": candidate_ref}
         with self.store.snapshot():
-            if continuation:
-                self.store.candidate_run(candidate_ref)
-                require_scope(read_scope)
-            data = self.store.candidate_identity(candidate_ref)
-            return data, bind_snapshot(read_scope, {"read_contract_version": 1, **data})
+            return self.store.candidate_identity(candidate_ref)
 
     def load_workspace_source(self, candidate_ref: str) -> Tuple[CandidateWorkspaceSource, Dict[str, Any]]:
         """在调用方已持有的只读快照内读取单个候选的完整工作区源数据（不含投影与内核调用）。"""
@@ -161,13 +134,11 @@ class WorkbenchRunCandidateQueryService:
         candidate_dto = saved_candidate_catalog(self.store, candidate)
         return source, candidate_dto
 
-    def export_workspace(self, scope, *, bind_snapshot):
-        """Lightweight candidate export read: bind snapshot first, push single-batch and/or narrow-window filters to SQLite."""
+    def export_workspace(self, scope):
+        """Lightweight candidate export read: push single-batch and/or narrow-window filters to SQLite."""
         saved_by_ref: Dict[str, Dict[str, Any]] = {}
         with self.store.snapshot():
-            saved, candidate, snapshot = load_scoped_candidate(
-                self.store, scope, bind_snapshot=bind_snapshot, continuation=True
-            )
+            saved, candidate = load_saved_candidate(self.store, scope.candidate_ref)
             admitted_refs_all = list(saved.capture["input"].settings["batch_refs"])
             admitted_set = frozenset(admitted_refs_all)
             if scope.batch_ref is not None and scope.batch_ref not in admitted_set:
@@ -237,7 +208,7 @@ class WorkbenchRunCandidateQueryService:
                 "delivery_risks": {"items": [saved_by_ref[ref] for ref in batch_refs]},
                 "resource_business_codes": saved.facts.resource_business_codes,
             }
-        return data, snapshot
+        return data
 
 
 def _delivery_actual_basis(summary: Mapping[str, Any]) -> str:

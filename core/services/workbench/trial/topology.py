@@ -23,9 +23,8 @@ from core.services.workbench.facts.trial_source_candidate import CandidateTrialS
 from core.services.workbench.run.schedule_row_constraints import merged_external_group_key
 
 from .occupancy import ReportedExecution
-from .piece_scope import predecessor_refs, split_batch_work
 
-GroupKey = Tuple[Any, Any, Any]
+GroupKey = Tuple[Any, Any]
 
 
 class UnarrangedStartedNode(NamedTuple):
@@ -34,7 +33,6 @@ class UnarrangedStartedNode(NamedTuple):
     operation_ref: str
     op_id: int
     batch_id: str
-    piece_id: Optional[str]
     seq: int
     op_type_name: str
     predecessor_operation_refs: Tuple[str, ...]
@@ -63,7 +61,7 @@ def source_group_keys(
     origin,
     all_rows: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Optional[GroupKey]]:
-    """Merged external group key ``(batch_id, group_ref, piece_id)`` (or None) for every draft row (active or
+    """Merged external group key ``(batch_id, group_ref)`` (or None) for every draft row (active or
     inactive background) and every unarranged source member whose existing ``origin`` external contexts prove a
     merged group."""
     keys: Dict[str, Optional[GroupKey]] = {
@@ -85,33 +83,23 @@ def source_group_keys(
     for op_ref, op in unarranged_external:
         ctx = contexts.get(op["id"])
         if ctx is not None and ctx["merge_mode"] == "merged" and ctx["group_ref"] is not None:
-            keys[op_ref] = (op["batch_id"], ctx["group_ref"], op["piece_id"])
+            keys[op_ref] = (op["batch_id"], ctx["group_ref"])
         else:
             keys[op_ref] = None
     return keys
 
 
-def source_predecessors(origin) -> Tuple[Dict[int, List[str]], List[Dict[str, Any]]]:
+def source_predecessors(origin) -> Dict[int, List[str]]:
     """Derive original predecessor operation refs for every source batch member (``origin.batches`` + ``origin.operations``).
 
-    A split batch (one with any piece operation) derives its split/merge stages via ``piece_scope.split_batch_work``
-    (a broken batch is reported once and its operations keep no predecessor edges); a plain batch chains its members in
-    ``seq`` order. Only split-batch problems belonging to participating batches enter ``problems``.
+    Each batch chains its members in ``(seq, id)`` order.
     """
-    members = {
-        batch["batch_id"]: (origin.operations[batch["batch_id"]], batch["quantity"])
-        for batch in origin.batches.values()
-    }
-    split = {batch_id: item for batch_id, item in members.items() if any(op["piece_id"] is not None for op in item[0])}
-    works, problems = split_batch_work(split)
-    problems = [item for item in problems if item["batch_id"] in origin.participating_batch_ids]
-    previous = predecessor_refs(chain.from_iterable(works.values()), origin.refs_by_op_id)
-    for batch_id, (operations, _quantity) in members.items():
-        if batch_id not in split:
-            ordered = sorted(operations, key=lambda op: op["seq"])
-            for left, right in zip(ordered, ordered[1:]):
-                previous[right["id"]] = [origin.refs_by_op_id[left["id"]]]
-    return previous, problems
+    previous: Dict[int, List[str]] = {}
+    for batch in origin.batches.values():
+        ordered = sorted(origin.operations[batch["batch_id"]], key=lambda op: (op["seq"], op["id"]))
+        for left, right in zip(ordered, ordered[1:]):
+            previous[right["id"]] = [origin.refs_by_op_id[left["id"]]]
+    return previous
 
 
 def source_predecessors_by_ref(
@@ -184,7 +172,7 @@ def draft_predecessor_topology(
         inactive_predecessors[ref] = None
     for row in inactive_rows:
         inactive_predecessors[row["operation_ref"]] = row["task_ref"]
-    # 草稿外工序的已确认完工各读一次（``ReportedExecution.confirmed_finish``），读到的有无都记下：分件共享的前序
+    # 草稿外工序的已确认完工各读一次（``ReportedExecution.confirmed_finish``），读到的有无都记下：共享的前序
     # 和穿透到的祖先不再重读同一份执行投影。
     outside_ends: Dict[str, datetime] = {}
     probed: Set[str] = set()
@@ -304,7 +292,6 @@ def unarranged_started_successors(
             operation_ref=op_ref,
             op_id=op["id"],
             batch_id=op["batch_id"],
-            piece_id=op["piece_id"],
             seq=op["seq"],
             op_type_name=op["op_type_name"],
             predecessor_operation_refs=tuple(preds.get(op["id"], ())),

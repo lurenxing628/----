@@ -2,16 +2,29 @@
 
 from contextlib import suppress
 
-from flask import g, send_file
+from flask import current_app, g, send_file
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_decision_history import QUERY_FIELDS
+from core.services.workbench.history.export import HISTORY_EXPORT_VERSION, write_history_export
+from core.services.workbench.history.queries import (
+    DECISION_HISTORY_SOURCE_KEYS,
+    read_decision_history,
+    read_history_all,
+)
 from web.api_responses import query_success
+from web.read_cache import TrialHistoryEntryCache, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
-from .read_context import snapshot_binder
 from .request_json import single_value_arguments
+from .request_params import (
+    current_snapshot_time,
+    format_source_stamp,
+    parse_as_of,
+    parse_source_stamp,
+    verify_source_stamp,
+)
 
 
 def _query(extra=()):
@@ -21,18 +34,21 @@ def _query(extra=()):
 @api_endpoint
 def decision_history():
     values = _query()
-    token = values.pop("snapshot_ref", None)
+    as_of = current_snapshot_time()
+    entry_cache = TrialHistoryEntryCache(get_read_cache(current_app))
     with PLAN_READ_SLOTS.slot():
-        from core.services.workbench.history.queries import read_decision_history
-
-        data, snapshot = read_decision_history(g.db, values, bind_snapshot=snapshot_binder(token))
-    return query_success(data, snapshot)
+        data, revisions = read_decision_history(g.db, values, entry_cache=entry_cache)
+    stamp = format_source_stamp(revisions, DECISION_HISTORY_SOURCE_KEYS)
+    return query_success(data, as_of, source_stamp=stamp)
 
 
 @api_endpoint
 def decision_history_export():
-    values = _query(("format", "section"))
-    fmt, section, token = values.pop("format", None), values.pop("section", "entries"), values.pop("snapshot_ref", None)
+    values = _query(("format", "section", "as_of", "source_stamp"))
+    fmt = values.pop("format", None)
+    section = values.pop("section", "entries")
+    raw_as_of = values.pop("as_of", None)
+    raw_stamp = values.pop("source_stamp", None)
     if (
         fmt not in ("csv", "xlsx")
         or section not in ("entries", "conditions", "configurations", "all")
@@ -42,23 +58,19 @@ def decision_history_export():
         raise WorkbenchCommandRejected(
             "invalid_input", "CSV 只能导出单项内容，导出全部内容请选择 Excel（XLSX）格式。", 422
         )
-    if not token:
-        raise WorkbenchCommandRejected("invalid_input", "请先刷新历史记录后再导出。", 422)
+    stamp = parse_source_stamp(raw_stamp, missing_message="请先刷新历史记录后再导出。", missing_status=422)
+    _as_of, as_of_text = parse_as_of(raw_as_of)
+    entry_cache = TrialHistoryEntryCache(get_read_cache(current_app))
     with PLAN_READ_SLOTS.slot():
-        from core.services.workbench.history.export import (
-            HISTORY_EXPORT_VERSION,
-            write_history_export,
-        )
-        from core.services.workbench.history.queries import read_history_all
-
-        data, snapshot = read_history_all(
+        data = read_history_all(
             g.db,
             values,
             section=None if section == "all" else section,
             export_format=fmt,
-            bind_snapshot=snapshot_binder(token),
+            entry_cache=entry_cache,
+            verify_revisions=lambda revs: verify_source_stamp(revs, DECISION_HISTORY_SOURCE_KEYS, stamp),
         )
-    download = write_history_export(data, snapshot, fmt, section)
+    download = write_history_export(data, as_of_text, fmt, section)
     try:
         response = send_file(
             download.stream,
@@ -67,7 +79,7 @@ def decision_history_export():
             download_name=download.filename,
             max_age=0,
         )
-        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        response.headers["X-Workbench-As-Of"] = as_of_text
         response.headers["X-Workbench-Export-Version"] = str(HISTORY_EXPORT_VERSION)
         response.headers["X-Workbench-Row-Count"] = str(download.row_count)
         return response

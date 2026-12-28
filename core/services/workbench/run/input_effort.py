@@ -27,7 +27,6 @@ from core.models.enums import (
     OperationSetupState,
     SourceType,
 )
-from core.models.target_quantity import target_quantity
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_run_effort import OperationEffort
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
@@ -59,7 +58,7 @@ def _paused_slot_quantity(op: BatchOperation, execution_facts: Mapping[int, Exec
 def slot_quantity(op: BatchOperation, batch: Batch, execution_facts: Mapping[int, ExecutionFact]) -> int:
     """一道工序这次排槽的件数：暂停让机的余段是它的剩余件数，其余是整单目标数量。"""
     paused = _paused_slot_quantity(op, execution_facts)
-    return target_quantity(op.piece_id, batch.quantity)[1] if paused is None else paused
+    return batch.quantity if paused is None else paused
 
 
 def slot_standard_us(op: BatchOperation, batch: Batch, execution_facts: Mapping[int, ExecutionFact]) -> int:
@@ -87,7 +86,6 @@ def internal_operation_effort(
     return OperationEffort(
         op_id=op.id,
         batch_id=op.batch_id,
-        piece_id=op.piece_id,
         source=SourceType.INTERNAL.value,
         target_quantity=target_quantity,
         remaining_quantity=remaining_quantity,
@@ -119,7 +117,6 @@ def external_operation_effort(
     return OperationEffort(
         op_id=op.id,
         batch_id=op.batch_id,
-        piece_id=op.piece_id,
         source=SourceType.EXTERNAL.value,
         target_quantity=target_quantity,
         remaining_quantity=remaining_quantity,
@@ -147,7 +144,6 @@ def continuation_operation_effort(
     return OperationEffort(
         op_id=op.id,
         batch_id=op.batch_id,
-        piece_id=op.piece_id,
         source=op.source,
         target_quantity=target_quantity,
         remaining_quantity=remaining_quantity,
@@ -267,7 +263,6 @@ def _seed_effort(
     return OperationEffort(
         op_id=op.id,
         batch_id=op.batch_id,
-        piece_id=op.piece_id,
         source=source,
         target_quantity=target,
         remaining_quantity=projection.remaining_quantity,
@@ -334,7 +329,7 @@ def build_operation_efforts(
             result.append(_seed_effort(op, role, saved, projection))
             continue
         # 排槽工序来自本次输入构建：所属批次必在本次批次里，来源只会是自制或外协。
-        basis, quantity = target_quantity(op.piece_id, batches[op.batch_id].quantity)
+        basis, quantity = OperationQuantityBasis.BATCH.value, batches[op.batch_id].quantity
         remaining = projection.remaining_quantity
         if op.source == SourceType.INTERNAL.value:
             effort = internal_operation_effort(

@@ -36,11 +36,15 @@ from core.services.execution.ledger_reader import (
 from core.services.execution.plan_identity import official_plan_identity
 from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
 from core.services.workbench.command_prefetch import DomainRevisionStamp, read_at_stamp, revision_stamp
-from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.archived_ledger_reader import ArchivedLedgerReadScope, archived_ledger_snapshot
 from core.services.workbench.facts.history_documents import HistoryDocuments
 from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts, PreflightChecks
-from core.services.workbench.facts.production_capture import CaptureScope, ProductionFactsCapture, ReadSeal
+from core.services.workbench.facts.production_capture import (
+    ArchiveCaptureBase,
+    CaptureScope,
+    ProductionFactsCapture,
+    ReadSeal,
+)
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.source_revisions import PREFLIGHT_SOURCE_KEYS
 
@@ -253,16 +257,16 @@ class PreflightFactsView:
 
 
 class ArchivedPreflightFacts(PreflightFactsView):
-    """The facts of an admitted run archive (``ArchivedFactsCapture``) in memory, for background computation: no
+    """The facts of an in-memory run archive (``ArchiveCaptureBase``), for background computation: no
     connection, no write stamp and no later read; every table is the archive's own."""
 
-    def __init__(self, *, ledger: ArchivedLedgerReadScope, capture: ArchivedFactsCapture):
+    def __init__(self, *, ledger: ArchivedLedgerReadScope, capture: ArchiveCaptureBase):
         super().__init__(ledger=ledger, capture=capture)
         self._config_snapshot: Optional[ScheduleConfigSnapshot] = None
 
     @classmethod
     @contextmanager
-    def open(cls, capture: ArchivedFactsCapture) -> Iterator["ArchivedPreflightFacts"]:
+    def open(cls, capture: ArchiveCaptureBase) -> Iterator["ArchivedPreflightFacts"]:
         """The archive's facts under a connection-free ledger scope (``archived_ledger_snapshot``); no SQLite
         transaction is opened."""
         with archived_ledger_snapshot(capture) as ledger:

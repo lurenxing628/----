@@ -6,7 +6,7 @@ from functools import cached_property
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, cast
 
 from core.models.batch import DueDateRecord, parse_stored_due_date
-from core.models.target_quantity import target_quantity
+from core.models.enums import OperationQuantityBasis
 from core.models.workbench_run_candidate import reference
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.services.execution.projection import execution_report_timeline
@@ -352,13 +352,13 @@ class GenerationFacts:
 
     def base_operation_labels(self, ref, op):
         """This archived operation's labels, built once per capture: its quantity is its execution's target at
-        generation, recorded on the same basis (piece or batch) as the archived batch quantity gives it, and its supplier
+        generation, recorded on the batch basis as the archived batch quantity gives it, and its supplier
         the archived one it names (``assigned_resource``), whether or not this run arranged it."""
         if ref not in self._operation_labels:
             batch = self.related("Batches", op["batch_id"])
             gaps = []
             execution = self._execution_at_generation(ref, gaps)
-            basis, _ = target_quantity(op["piece_id"], batch["quantity"])
+            basis = OperationQuantityBasis.BATCH.value
             quantity = None
             if execution is not None and execution["target_basis"] == basis:
                 quantity = execution["target_quantity"]
@@ -382,7 +382,7 @@ class GenerationFacts:
 
     def baseline_operation_labels(self, row):
         """The labels of an arranged or deferred row of the baseline version, from that version's own archive: the row's
-        operation snapshot (sequence, piece, process and its type, source, supplier, target and batch quantities as
+        operation snapshot (sequence, process and its type, source, supplier, target and batch quantities as
         published, ``recorded_resource``) and its batch's head in that version (``ScheduleVersionBatches``: number, part
         name and due date as published). Only its execution at generation is this admission's, by permanent ref; an
         operation deleted before the admission has none."""
@@ -420,7 +420,7 @@ class GenerationFacts:
         gaps,
         due: DueDateRecord,
     ):
-        """``op`` carries the operation's ``seq``, ``piece_id``, ``op_type_name`` and ``source`` and ``batch`` its batch's
+        """``op`` carries the operation's ``seq``, ``op_type_name`` and ``source`` and ``batch`` its batch's
         ``batch_id`` (its parsed due date is in ``due``); ``supplier`` is the operation's own (``None`` naming
         none), arranged or not; ``gaps`` already holds the execution's own."""
         return {
@@ -432,7 +432,6 @@ class GenerationFacts:
             "process_label": op["op_type_name"],
             "source": op["source"],
             "supplier": supplier,
-            "piece_id": op["piece_id"],
             "quantity": quantity,
             "batch_quantity": batch_quantity,
             **_stored_date(due, gaps),
@@ -456,7 +455,7 @@ class GenerationFacts:
         domains = {
             "execution_state": ("complete", "partial", "started", "unreported"),
             "data_quality": ("invalid", "incomplete", "complete"),
-            "target_basis": ("piece", "batch"),
+            "target_basis": ("batch",),
         }
         for key, allowed in domains.items():
             value = row[key]

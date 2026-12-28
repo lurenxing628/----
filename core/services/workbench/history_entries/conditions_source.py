@@ -164,15 +164,6 @@ def outside_consulted_keys(
     return consulted_keys.intersection(report.key for report in source.outside_reports)
 
 
-def window_dependent_outside(source: "ConditionSource", resource_refs: AbstractSet[str]) -> bool:
-    """Whether a changeover scan can add outside facts to the protecting ones: some outside positive segment protects
-    nothing, and only a scan of the compared window says whether it is consulted."""
-    since = source.input.dates.start
-    return any(
-        report.key is not None and not _protects(report, resource_refs, since) for report in source.outside_reports
-    )
-
-
 class ConditionSource:
     """Normalize one verified packet without reading current production facts.
 
@@ -395,7 +386,7 @@ class ConditionSource:
         return {row["operation_ref"]: row for row in self.baseline["rows"]}
 
     @cached_property
-    def external_group_labels(self) -> Dict[Tuple[str, str, Optional[str]], str]:
+    def external_group_labels(self) -> Dict[Tuple[str, str], str]:
         """Stable readable external-group labels built once from the original archive's external contexts."""
         ops_by_id = self._original_capture.index("BatchOperations", "id")
         entries = []
@@ -404,7 +395,7 @@ class ConditionSource:
             if group_ref is None:
                 continue
             op = ops_by_id[row["operation_id"]]
-            entries.append((op["batch_id"], group_ref, op["piece_id"], op["seq"]))
+            entries.append((op["batch_id"], group_ref, op["seq"]))
         return build_external_group_labels(entries)
 
     def _resource_display(self, kind: str, ref: str, *, origin: str) -> Optional[str]:
@@ -436,7 +427,6 @@ class ConditionSource:
                     self.external_group_labels,
                     batch_id=op["batch_id"],
                     group_ref=value,
-                    piece_id=op["piece_id"],
                 )
             if field == "material_ref":
                 return self._environment_capture.entity_keys_by_ref[("material", value)]

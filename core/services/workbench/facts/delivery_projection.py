@@ -38,7 +38,6 @@ from core.infrastructure.wire_codec import (
     DLV_DUE_SPECIFIED,
     DLV_DUE_UNSPECIFIED,
     DLV_OVERDUE_ACTUAL,
-    DLV_OVERDUE_INVALID_DUE,
     DLV_OVERDUE_PLANNED,
     DLV_OVERDUE_UNSCHEDULED,
     DLV_REASON_MATERIAL_DEFERRED,
@@ -126,7 +125,6 @@ _CHANGES = (
 _OVERDUE_LABELS = {
     DLV_OVERDUE_ACTUAL: "实际超期",
     DLV_OVERDUE_PLANNED: "预计超期",
-    DLV_OVERDUE_INVALID_DUE: "交期写法异常",
     DLV_OVERDUE_UNSCHEDULED: "未排程超期",
 }
 _FINISHED_BUCKETS = frozenset((DLV_OVERDUE_ACTUAL, DLV_OVERDUE_PLANNED))
@@ -410,14 +408,13 @@ class DeliveryProjection:
             "slack_us": verdict.slack_us if known else None,
         }
 
-    def overdue_report_entries(self) -> List[Tuple[Dict[str, Any], int, int]]:
-        """Each overdue report row paired with its exact kernel ``(bucket, delay_us)``."""
-        entries: List[Tuple[Dict[str, Any], int, int]] = []
+    def overdue_report_entries(self) -> List[Tuple[Dict[str, Any], Mapping[str, Any], int, int]]:
+        """Each overdue report row paired with its source raw row and exact kernel ``(bucket, delay_us)``."""
+        entries: List[Tuple[Dict[str, Any], Mapping[str, Any], int, int]] = []
         for item in self.overdue_items:
             row = self.report_rows[item.batch_idx]
             finish_us = row["finish_us"]
             finish_text = format_local_datetime(us_to_datetime(finish_us)) if finish_us is not None else None
-            delayed = item.bucket != DLV_OVERDUE_INVALID_DUE
             entries.append(
                 (
                     {
@@ -429,11 +426,12 @@ class DeliveryProjection:
                         "quantity": row["quantity"],
                         "due_date": row["due_date"],
                         "finish_time": finish_text,
-                        "delay_hours": rounded_hours(item.delay_us, ndigits=2) if delayed else None,
-                        "delay_days": rounded_days(item.delay_us, ndigits=2) if delayed else None,
+                        "delay_hours": rounded_hours(item.delay_us, ndigits=2),
+                        "delay_days": rounded_days(item.delay_us, ndigits=2),
                     },
+                    row,
                     item.bucket,
-                    item.delay_us if delayed else 0,
+                    item.delay_us,
                 )
             )
         return entries
@@ -550,8 +548,8 @@ def known_delivery_batch_refs(items) -> List[str]:
 
 def project_overdue_entries(
     rows: Sequence[Mapping[str, Any]], *, as_of: datetime
-) -> List[Tuple[Dict[str, Any], int, int]]:
-    """The overdue report rows paired with exact kernel ``(bucket, delay_us)``."""
+) -> List[Tuple[Dict[str, Any], Mapping[str, Any], int, int]]:
+    """The overdue report rows paired with their source raw row and exact kernel ``(bucket, delay_us)``."""
     request = DeliveryRequest()
     request.overdue_report(rows, as_of=as_of)
     return request.project().overdue_report_entries()

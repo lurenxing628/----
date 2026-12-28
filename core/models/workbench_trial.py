@@ -74,11 +74,6 @@ def create_input(value):
     return {"base": {key: reference(base[key])}, "scope": _scope(value.get("scope", {})), "name": name}
 
 
-def refresh_input(value):
-    fields(value, ())
-    return {}
-
-
 def expected_revision_input(value: Any) -> int:
     fields(value, ("expected_revision",))
     revision = value["expected_revision"]
@@ -91,19 +86,9 @@ def expected_revision_input(value: Any) -> int:
 class AdmittedTrialChange:
     task_ref: str
     start: datetime
-    start_text: str
     machine_ref: Optional[str]
     operator_ref: Optional[str]
     cascade_downstream: bool
-
-    def to_command_input(self) -> Dict[str, Any]:
-        return {
-            "task_ref": self.task_ref,
-            "start": self.start_text,
-            "machine_ref": self.machine_ref,
-            "operator_ref": self.operator_ref,
-            "cascade_downstream": self.cascade_downstream,
-        }
 
 
 def _scope(scope):
@@ -138,12 +123,9 @@ def change_input(value) -> AdmittedTrialChange:
     cascade_downstream = value["cascade_downstream"]
     if type(cascade_downstream) is not bool:
         reject("invalid_input", "是否顺延后道工序必须明确选择。", 400)
-    start_text = value["start"]
-    start = parse_local_time(start_text)
     return AdmittedTrialChange(
         task_ref=reference(value["task_ref"]),
-        start=start,
-        start_text=start_text,
+        start=parse_local_time(value["start"]),
         machine_ref=reference(value["machine_ref"]) if value["machine_ref"] is not None else None,
         operator_ref=reference(value["operator_ref"]) if value["operator_ref"] is not None else None,
         cascade_downstream=cascade_downstream,
@@ -180,13 +162,6 @@ def save_and_adopt_input(value) -> Dict[str, str]:
             fields=("name",),
         )
     return {"name": name, **adoption_fields(value, default_reason="正式采用试调方案")}
-
-
-def discard_input(value):
-    fields(value, ("confirm",))
-    if value["confirm"] is not True:
-        reject("invalid_input", "请明确确认放弃指定草稿。", 400)
-    return {"confirm": True}
 
 
 def issue(

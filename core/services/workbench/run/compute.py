@@ -1,23 +1,20 @@
-"""排产候选计算：在受理归档上做一次业务准备，编成一帧 CMD_SOLVE 交 Go 内核求解，再把终帧按卡组装成候选、选择结果与
-保存的共同优化过程。
+"""排产候选计算：直接消费 Phase 1 交接的零连接业务准备，编成一帧 CMD_SOLVE 交 Go 内核求解，再把终帧按卡组装成候选、
+选择结果与保存的共同优化过程。
 
 搜索、发布复核、推荐与方向赢家都在内核里；宿主只做业务准备、编码、解码，并按每张有效卡保留的底盘派生它的业务准备
 （``card_business``）来核验安排、写候选工件（``solve_candidates``）。被拒卡按拒绝行定型成业务拒绝；整轮没有推荐卡时按最后
 一张带拒绝行的卡结束这次运行。
 """
 
-from datetime import datetime
 from typing import Any, Dict, FrozenSet, Mapping
 
 from core.infrastructure.solve_host import SolveHost
-from core.models.workbench_preflight import AdmittedRunInput
-from core.models.workbench_run_compute import CandidateRunComputation, CandidateRunInputError, ComputedCandidate
-from core.services.workbench.facts.production_capture import official_version
+from core.models.workbench_run_compute import CandidateRunInputError
 
 from .card_business import derive_card_business_input, prepare_baseline_fill_seeds
-from .input import prepare_business_input, select_scope
+from .compute_types import CandidateRunComputation, ComputedCandidate
+from .input import PreparedBusinessInput
 from .input_effort import prepare_result_efforts
-from .preflight_facts import ArchivedPreflightFacts
 from .solve_candidates import card_candidate
 from .solve_outcome import decode_solve_outcome
 from .solve_outcome_types import SolveOutcome
@@ -26,32 +23,16 @@ from .solve_selection import build_selection, fill_issue_conflicts, rejection_er
 from .solve_wire import encode_solve_request
 
 
-def compute_candidate_run(
-    run_input: AdmittedRunInput,
-    execution_projections,
+def compute_prepared_run(
+    business: PreparedBusinessInput,
     *,
-    capture,
-    dispositions,
-    evaluated_at: datetime,
     run_ref: str,
     solve_host: SolveHost,
 ) -> CandidateRunComputation:
-    """从受理归档 ``capture`` 算出运行 ``run_ref`` 的候选，不碰任何在线连接（worker 持排产锁）；归档读源不开 SQLite 事务，
-    求解在事务外。"""
-    with ArchivedPreflightFacts.open(capture) as facts:
-        facts.bind_execution(execution_projections)
-        business = prepare_business_input(
-            run_input,
-            execution_projections,
-            facts=facts,
-            selection=select_scope(facts, run_input.settings["batch_refs"]),
-            evaluated_at=evaluated_at,
-            baseline_version=official_version(facts.capture),
-            admitted_dispositions=dispositions,
-        )
-        encoded = encode_solve_request(business)
-        response, elapsed_us = solve_host.run(run_ref, encoded.request)
-        return _computation(business, decode_solve_outcome(response, encoded.directory, elapsed_us=elapsed_us))
+    """直接从 Phase 1 交接的零连接 ``business`` 编码并交 Go 内核求解，零重跑业务准备、零碰 SQLite。"""
+    encoded = encode_solve_request(business)
+    response, elapsed_us = solve_host.run(run_ref, encoded.request)
+    return _computation(business, decode_solve_outcome(response, encoded.directory, elapsed_us=elapsed_us))
 
 
 class _CardInputs:
@@ -98,6 +79,7 @@ def _computation(business, outcome: SolveOutcome) -> CandidateRunComputation:
             sequence=sequence,
             representatives=representatives(index, outcome.directions),
             business=business,
+            solve_scope=outcome.scopes[card.plan.scope_index],
             reused=None
             if card.reused_from is None
             else next(c for c in by_index.values() if c.strategy_role == card.reused_from),

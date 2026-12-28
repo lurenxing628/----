@@ -8,15 +8,11 @@ from uuid import uuid4
 from flask import current_app, g, request
 from werkzeug.exceptions import HTTPException
 
-from core.errors import AppError, ValidationError
+from core.errors import AppError
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import same
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_preflight import (
-    SCHEDULING_PREFERENCES_ACTION,
-    SCHEDULING_PREFERENCES_SUBJECT,
-    default_preflight_date_window,
-)
+from core.models.workbench_preflight import default_preflight_date_window
 from core.models.workbench_run_job import AdmittedPreflightInput
 from core.services.workbench.facts.work_freshness import disposition_semantics, work_scope_text
 from core.services.workbench.run.preferences import SchedulingPreferencesService
@@ -25,12 +21,11 @@ from core.services.workbench.run.preflight_facts import SelectedBatchMissing
 from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.shared.refs import new_ref
 from web.api_responses import failure, json_response, query_success
-from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token_with_expiry
 
 from .api_responses import api_endpoint, domain_failure, rejection_failure
-from .read_context import current_snapshot_time, unbound_snapshot
 from .request_json import BodyTexts, command_body, read_json_body
-from .write_context import admit_write_context, issue_write_context
+from .request_params import current_snapshot_time
+from .write_context import admit_preview, retain_preview
 
 if TYPE_CHECKING:
     from core.services.workbench.run.preflight import LoadedPreflight, PreparedPreflight
@@ -83,9 +78,9 @@ def _work_scope(prepared: "PreparedPreflight") -> Optional[str]:
     )
 
 
-def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=900):
-    """签发私有排产检查续读令牌：把这次检查定型的排产输入、指纹、处置语义、阻断身份签名集合与排产工作范围一并绑定，另绑正式版本
-    与在用底盘，续用时由 ``load_preflight_input`` 先于读表核对。"""
+def issue_preflight_input_token(prepared: "PreparedPreflight") -> str:
+    """签发进程内存排产检查续读句柄：把这次检查定型的排产输入、指纹、处置语义、阻断身份签名集合与排产工作范围一并绑定，
+    另绑正式版本与在用底盘，续用时由 ``load_preflight_input`` 先于读表核对。"""
     semantics, blocker_signatures = _preflight_semantics(prepared)
     work_scope = _work_scope(prepared)
     if work_scope is None:
@@ -102,37 +97,35 @@ def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=90
         "work_scope": work_scope,
         "check_ref": new_ref(),
     }
-    return issue_public_token_with_expiry(
+    return retain_preview(
         INPUT_SCOPE,
-        MappingProxyType(binding),
-        key=binding["check_ref"],
-        group=prepared.fingerprint,
-        ttl_seconds=ttl_seconds,
+        target_identity=("preflight", prepared.baseline_version, work_scope),
+        normalized_input=MappingProxyType(binding),
+        preview_output_digest=prepared.fingerprint,
     )
 
 
 def _resolve_preflight_input_token(input_ref):
     try:
-        return resolve_public_token_with_expiry(
+        record = admit_preview(
             INPUT_SCOPE,
             input_ref,
-            message="排产检查结果已过期，这次排产没有开始。请重新点「开始排产检查」。",
-            field="input_ref",
+            stale_message="排产检查结果已过期，这次排产没有开始。请重新点「开始排产检查」。",
         )
-    except ValidationError as exc:
+    except WorkbenchCommandRejected as exc:
         raise WorkbenchCommandRejected(
             "snapshot_stale", "排产检查结果已过期或读不出来，这次排产没有开始。请重新点「开始排产检查」。"
         ) from exc
+    return record.normalized_input
 
 
 def admit_preflight_input_token(input_ref: str) -> AdmittedPreflightInput:
-    """纯内存核验并定型排产检查续读令牌，一次取出绑定内容与到期时间戳；过期即抛 409 snapshot_stale。"""
-    bound, expires_at = _resolve_preflight_input_token(input_ref)
+    """纯内存核验并定型排产检查续读句柄，一次取出绑定内容；失效即抛 409 snapshot_stale。"""
+    bound = _resolve_preflight_input_token(input_ref)
     return AdmittedPreflightInput(
         input_ref=input_ref,
         run_input=bound["input"],
         fingerprint=bound["fingerprint"],
-        expires_at=expires_at,
         disposition_semantics=bound["disposition_semantics"],
         blocker_codes=bound["blocker_codes"],
         baseline_version=bound["baseline_version"],
@@ -178,18 +171,13 @@ def scheduling_preflight():
             body, material_day=as_of.date().isoformat(), evaluated_at=as_of
         )
         data = project_preflight_public_data(prepared)
-        token, expires = issue_preflight_input_token(prepared)
+        token = issue_preflight_input_token(prepared)
         data.update(
             input_ref=token,
-            input_expires_at=datetime.fromtimestamp(expires).strftime("%Y-%m-%dT%H:%M:%S"),
-            write_context={
-                "write_token": None,
-                "expires_at": None,
-                "capabilities": {"scheduling.preflight": True, "scheduling.run": False},
-                "blocked_reasons": data["run_blocked_reasons"],
-            },
+            capabilities={"scheduling.preflight": True, "scheduling.run": False},
+            blocked_reasons=data["run_blocked_reasons"],
         )
-        response = query_success(data, {"snapshot_ref": token, "as_of": as_of.isoformat(timespec="seconds")})
+        response = query_success(data, as_of)
     except WorkbenchCommandRejected as exc:
         response = rejection_failure(exc)
     except AppError as exc:
@@ -219,13 +207,10 @@ def scheduling_preferences_read():
     as_of = current_snapshot_time()
     start_date, end_date = default_preflight_date_window(as_of.date())
     with TransactionManager(g.db).transaction():
-        data, state = SchedulingPreferencesService(g.db).snapshot()
+        data, config_digest = SchedulingPreferencesService(g.db).snapshot()
         data["default_date_window"] = {"start_date": start_date, "end_date": end_date}
-        data["write_context"] = issue_write_context(
-            SCHEDULING_PREFERENCES_SUBJECT, [SCHEDULING_PREFERENCES_ACTION], state
-        )
-    # 排产偏好只读这一次、不续读；保存时由写令牌核对它没变。
-    return query_success(data, unbound_snapshot(as_of))
+        data["config_digest"] = config_digest
+    return query_success(data, as_of)
 
 
 @api_endpoint
@@ -235,14 +220,9 @@ def scheduling_preferences_write():
             transport="排产范围的保存内容格式不正确。",
             malformed="排产范围的保存内容格式不正确。",
             incomplete="排产范围的保存内容不完整或有多余项。",
-        ),
-        stale="本页数据已过期，排产范围还没有保存。请刷新页面后重新选择。",
+        )
     )
-    result = SchedulingPreferencesService(g.db, current_app.logger).save(
-        body["input"],
-        request_key=body["request_key"],
-        admit_context=lambda subject, action: admit_write_context(body["write_token"], subject, action),
-    )
+    result = SchedulingPreferencesService(g.db, current_app.logger).save(body["input"])
     return json_response(result)
 
 

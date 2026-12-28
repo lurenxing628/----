@@ -60,7 +60,7 @@ def point_witness(span, arrangement, *, original) -> Optional[SchedulePointEvide
         return None
     op = point_work["operation"]
     try:
-        quantity = point_work_quantity(op["piece_id"], point_work["batch"]["quantity"], point_work["execution"])
+        quantity = point_work_quantity(point_work["batch"]["quantity"], point_work["execution"])
     except PointEventError:
         return None
     setup, unit = op["setup_us"], op["unit_us"]
@@ -80,7 +80,7 @@ def _completed_point_witness(origin, operation_ref, at, arrangement, execution) 
     that work has hours or its target cannot be proven."""
     op, batch_quantity = origin.admitted_work(operation_ref)
     try:
-        quantity = point_work_quantity(op["piece_id"], batch_quantity, execution)
+        quantity = point_work_quantity(batch_quantity, execution)
         return completed_point_evidence(
             op["id"],
             op["setup_us"],

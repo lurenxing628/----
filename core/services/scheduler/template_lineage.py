@@ -156,14 +156,19 @@ class TemplateLineageWriter:
             for origin in (origins[ref],)
         ]
 
-    def copy_prepared_instances(self, batch_id, prepared_rows) -> List[int]:
-        """batch_id is a copy of the source batch in this transaction, so both share one part identity."""
+    def copy_prepared_instances_many(
+        self, targets: Sequence[Tuple[str, Sequence[_PreparedInstance]]]
+    ) -> Dict[str, List[int]]:
+        """Insert every target batch's copied operations in one ``insert_instances`` call and read their permanent
+        refs once, then write each operation's frozen external context and birth origin."""
         self.require_ready()
+        pending = [(batch_id, prepared) for batch_id, rows in targets for prepared in rows]
         op_ids = self.repo.insert_instances(
-            [instance_copy_payload(prepared.row, batch_id) for prepared in prepared_rows]
+            [instance_copy_payload(prepared.row, batch_id) for batch_id, prepared in pending]
         )
         refs_by_id = self.identities.operation_refs_by_ids(op_ids)
-        for prepared, op_id in zip(prepared_rows, op_ids):
+        copied: Dict[str, List[int]] = {batch_id: [] for batch_id, _rows in targets}
+        for (batch_id, prepared), op_id in zip(pending, op_ids):
             original = prepared.row
             if original["source"] == "external":
                 self.contexts.copy_captured(cast(dict, prepared.context), op_id)
@@ -175,4 +180,5 @@ class TemplateLineageWriter:
                 origin["template_revision"],
                 source_eligible=prepared.source_eligible,
             )
-        return op_ids
+            copied[batch_id].append(op_id)
+        return copied

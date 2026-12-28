@@ -32,8 +32,8 @@ def _scope_state(items, *, available):
 def _pending_rows(work_items: Sequence[Mapping[str, Any]], batch_refs: Collection[str]) -> List[Mapping[str, Any]]:
     """The operations of ``work_items`` in ``batch_refs`` whose work is not completed, in batch, then sequence order.
 
-    ``work_items`` are ``preparation_work_items``: only unarranged operations, each joined to its disposition, and
-    none at all without a source to read."""
+    ``work_items`` are unarranged pending operations joined to their dispositions (and, when expanding remaining
+    details, their saved catalog labels), and none at all without a source to read."""
     return sorted(
         (
             row
@@ -68,9 +68,9 @@ def project_completion_summary(
 ) -> Dict[str, Any]:
     """Build complete cohorts and per-batch remaining metrics without operation DTOs.
 
-    ``work_items`` are ``preparation_work_items``: the unarranged operations'
-    public labels joined to their preparation rows and dispositions. They are
-    full-admission facts, independent of resource windows and display pages.
+    ``work_items`` are the unarranged operations' preparation rows joined to their batch, sequence and disposition
+    (``preparation_summary_work_items``). They are full-admission facts, independent of resource windows and display
+    pages.
     ``remaining_work`` carries the preparation metrics of every pending operation and each listed batch its own, in
     whole microseconds (``preparation_metrics``). Batch evidence that is unresolved without a known missing operation
     stays in ``unknown_batch_refs``.

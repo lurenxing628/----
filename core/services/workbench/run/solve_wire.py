@@ -9,7 +9,7 @@
 - 目录：批次是业务准备的在排批次（剔除整批结案），按批次号升序；工序是这些批次的全部处置行，按 OpID 升序；机台是
   在用设备与任一处被引用的设备（有效预设、种子与分段、底盘候选、范围外占用、换型背景、可用时刻不明），人员同理，都按永久键
   升序、日历行带真实状态（停用、已删除照实）；工种是全部工序行、范围外占用、换型背景的工种与目录设备能做的全部工种；
-  合并外协组按组身份 (批次, 组, 分件) 升序；分件身份是 (批次, 分件号)。
+  合并外协组按组身份 (批次, 外协组) 升序。
 - SolveOps：Role 由硬底种子（HardSeed）、硬底待排（Pending）与其余处置行（Inactive，跳过行）定；有效预设取业务准备
   的保留预设（``PreparedBusinessInput.presets``，Pending 与 HardSeed 都编，Inactive 行无预设）；WorkUs 待排自制取本次排槽
   标准工时（``slot_standard_us``，暂停余段按剩余件数）、单道外协取 ``ext_us``，硬底自制种子、合并外协成员与 Inactive 恒为 0
@@ -44,7 +44,6 @@ from core.infrastructure.wire_codec import DowntimeInputRow, RcMachineTypeInputR
 from core.models.duration import DAY_US
 from core.models.enums import SKILL_LEVEL_RANKS, ScheduleBasisKind, SortStrategy
 from core.models.schedule_arrangement import is_point_work
-from core.models.target_quantity import target_quantity
 from core.models.workbench_load_limits import MAX_CALENDAR_DATES
 from core.services.workbench.facts.calendar_days import epoch_day
 from core.services.workbench.facts.calendar_inputs import CAPTURE_CALENDAR_TABLES
@@ -203,10 +202,6 @@ def _instant(value: Optional[datetime]) -> Tuple[bool, int]:
     return (False, 0) if value is None else (True, datetime_to_us(value))
 
 
-def _group_key(group: Any) -> Tuple[str, ...]:
-    return tuple("" if part is None else str(part) for part in group)
-
-
 def _add_present(keys: Set[str], key: Optional[str]) -> None:
     if key is not None:
         keys.add(key)
@@ -314,17 +309,8 @@ def encode_solve_request(business: Any) -> EncodedSolve:
     work_type_set.update(work_type for types in machine_types for work_type in types)
     work_type_index = _index(sorted(work_type_set))
     group_of = {op_id: topology.group_by_op_id[op_id] for op_id in op_ids if op_id in topology.group_by_op_id}
-    groups = sorted(set(group_of.values()), key=_group_key)
+    groups = sorted(set(group_of.values()))
     group_index = _index(groups)
-    piece_index = _index(
-        sorted(
-            {
-                (op_by_id[op_id].batch_id, op_by_id[op_id].piece_id)
-                for op_id in op_ids
-                if op_by_id[op_id].piece_id is not None
-            }
-        )
-    )
     batch_index, op_index = _index(batch_ids), _index(op_ids)
 
     # 工序行与前道
@@ -364,10 +350,9 @@ def encode_solve_request(business: Any) -> EncodedSolve:
                 order_rank[op_id],
                 role,
                 external,
-                is_point_work(op.source, op.setup_us, op.unit_us, target_quantity(op.piece_id, batch.quantity)[1]),
+                is_point_work(op.source, op.setup_us, op.unit_us, batch.quantity),
                 *_ref(work_type_index, op.op_type_id or None),
                 *_ref(group_index, group),
-                *_ref(piece_index, None if op.piece_id is None else (op.batch_id, op.piece_id)),
                 *_ref(machine_index, machine_id),
                 *_ref(operator_index, operator_id),
                 work_us,

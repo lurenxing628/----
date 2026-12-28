@@ -127,13 +127,14 @@ class PreparedOfficialPlan:
 
 @dataclass(frozen=True)
 class OfficialPlanWrite:
-    """What one persisted official plan wrote: the plan's identity, its task count, and the adoption and schedule
-    times its ``ScheduleHistory`` head records."""
+    """What one persisted official plan wrote: the plan's identity, its task count, and the adoption, schedule and
+    commit times its ``ScheduleHistory`` head records."""
 
     official_plan: Dict[str, Any]
     row_count: int
     adopted_second: datetime
     schedule_time: str
+    committed_at_utc: str
 
 
 def build_work_snapshot(
@@ -155,7 +156,6 @@ def build_work_snapshot(
         "quantity": int(execution["target_quantity"]),
         "batch_quantity": int(batch["quantity"]),
         "quantity_basis": quantity_basis,
-        "quantity_reason": None,
         "supplier_id": operation["supplier_id"],
         "supplier_ref": supplier.ref,
         "supplier_label": supplier.label,
@@ -204,6 +204,7 @@ def prepare_official_plan(
     task_snapshots: Mapping[int, Mapping[str, Any]],
     deferred_reasons: Mapping[int, str],
     audit: Mapping[str, Any],
+    receipt_ref: str,
     application_operator: str,
     adopted_at: datetime,
     adoption_labels: AdoptionLabels,
@@ -283,7 +284,6 @@ def prepare_official_plan(
                 "end_time": row.end_time,
                 "batch_id": op.batch_id,
                 "batch_priority": batch.priority,
-                "piece_id": op.piece_id,
                 "seq": op.seq,
                 "op_type_name": operation_names[row.op_id],
                 "op_type_ref": snapshot["op_type_ref"],
@@ -295,7 +295,6 @@ def prepare_official_plan(
                 "remaining_quantity": snapshot["remaining_quantity"],
                 "batch_quantity": snapshot["batch_quantity"],
                 "quantity_basis": snapshot["quantity_basis"],
-                "quantity_reason": snapshot["quantity_reason"],
                 "machine_id": row.machine_id,
                 "machine_ref": snapshot["machine_ref"],
                 "machine_label": snapshot["machine_label"],
@@ -399,7 +398,6 @@ def prepare_official_plan(
                 "batch_ref": entity_refs["batch", op.batch_id],
                 "batch_id": op.batch_id,
                 "seq": op.seq,
-                "piece_id": op.piece_id,
                 "op_type_name": operation_names[op_id],
                 "op_type_ref": snapshot["op_type_ref"],
                 "op_type_label": snapshot["op_type_label"],
@@ -410,7 +408,6 @@ def prepare_official_plan(
                 "quantity": snapshot["quantity"],
                 "batch_quantity": snapshot["batch_quantity"],
                 "quantity_basis": snapshot["quantity_basis"],
-                "quantity_reason": snapshot["quantity_reason"],
                 "supplier_id": snapshot["supplier_id"],
                 "supplier_ref": snapshot["supplier_ref"],
                 "supplier_label": snapshot["supplier_label"],
@@ -447,6 +444,7 @@ def prepare_official_plan(
         "plan_start_time": plan_start_time,
         "plan_end_time": plan_end_time,
         "end_includes_point": end_includes_point,
+        "receipt_ref": receipt_ref,
     }
     log_detail.update(
         plan_ref=plan_ref,
@@ -486,7 +484,7 @@ def write_official_plan_in_tx(conn, plan: PreparedOfficialPlan) -> OfficialPlanW
     history = ScheduleHistoryRepository(conn)
     # 写入顺序跟外键走：头行先写（AUTOINCREMENT 分配版本号），版本批头按版本引用头行，排程行与待料工序再按版本批头引用它；
     # 冻结历史分段引用排程行 (version, operation_ref)，因此与工艺前驱、关键链在排程行之后写入。
-    version, schedule_time = history.create(plan.head)
+    version, schedule_time, committed_at_utc = history.create(plan.head)
     archive = ScheduleVersionArchiveRepository(conn)
     archive.create(version, plan.batch_rows, plan.deferred_rows)
     ScheduleRepository(conn).bulk_create(version, plan.schedule_rows)
@@ -514,7 +512,7 @@ def write_official_plan_in_tx(conn, plan: PreparedOfficialPlan) -> OfficialPlanW
         "is_current_official": True,
         "baseline_ref": plan.baseline_ref,
     }
-    return OfficialPlanWrite(identity, len(plan.schedule_rows), plan.adopted_second, schedule_time)
+    return OfficialPlanWrite(identity, len(plan.schedule_rows), plan.adopted_second, schedule_time, committed_at_utc)
 
 
 def _material_policy(settings, run_window):

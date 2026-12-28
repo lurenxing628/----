@@ -15,8 +15,8 @@ from core.services.workbench.facts.decision_read_models import ALL_RESOURCE_METR
 from core.services.workbench.facts.plan_impacts import impact_attribution
 from core.services.workbench.facts.preparation_projection import public_preparation_metric
 
-from .decision_recommendation import recommendation
-from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_recommendation import build_preparation_targets, recommendation
+from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import STABILITY_METRIC_KEYS, AdmittedDecisionQuery
 
 CORE_METRIC_KEYS = (
@@ -53,22 +53,19 @@ def operation_change_metrics_from_sql(source, candidate_ref):
     }
 
 
-def load_run_decision(conn, run_ref, *, bind_snapshot, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
-    source, snapshot = _bound_source(conn, run_ref, bind_snapshot, admitted_query)
+def load_run_decision(conn, run_ref, *, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    source.require_finished()
+    source.preload_official()
     materialize_overview(source)
-    return sealed_load(source, snapshot, decision_overview)
+    return sealed_load(source, source.scope, decision_overview)
 
 
-def load_run_decision_summary(conn, run_ref, *, bind_snapshot, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
-    source, snapshot = _bound_source(conn, run_ref, bind_snapshot, admitted_query)
-    materialize_summary(source)
-    return sealed_load(source, snapshot, decision_summary)
-
-
-def _bound_source(conn, run_ref, bind_snapshot, admitted_query: AdmittedDecisionQuery):
+def load_run_decision_summary(conn, run_ref, *, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     source.preload_official()
-    return source, bind_snapshot(decision_snapshot_scope(source), source.state())
+    materialize_summary(source)
+    return sealed_load(source, source.scope, decision_summary)
 
 
 def _core_candidates(source, *, include_evaluations: bool = True):
@@ -130,12 +127,9 @@ def materialize_recommendation(source) -> None:
     if key is None:
         return
     source.materialize_projection(key, "completion")
-    remaining = source.completion.scope(key)
-    op_refs = (
-        set(remaining["unplanned_operation_refs"][:3])
-        | set(remaining["deferred_operation_refs"][:3])
-        | set((remaining["unplanned_operation_refs"] + remaining["deferred_operation_refs"])[:3])
-    )
+    prep_targets = build_preparation_targets(source, key)
+    source.set_preparation_targets(key, prep_targets)
+    op_refs = {target.operation_ref for items in prep_targets.values() for target in items}
     if source.baseline["state"] == "available":
         common_refs = source.completion.common_refs(key)
         # 先读共同排齐批次的影响行：部分共同排齐时逐批可比性直接取自它们（``pair_comparable_by_refs``）。
@@ -144,19 +138,22 @@ def materialize_recommendation(source) -> None:
         if common_refs:
             _ = source.batch_labels
         if source.computation_key(key) != source.computation_key("reference"):
+            agg = source.pair_impact_aggregate(key)
             for metric in STABILITY_METRIC_KEYS:
-                op_refs.update(ref for ref, _, _ in source.supporting_operation_rows(key, metric))
-        source.resources.materialize_windows(["reference", key])
-        for side_key in ("reference", key):
-            if source.arrangement_available(side_key):
-                op_refs.update(
-                    row["operation_ref"]
-                    for row in source.occupancy(side_key)[0]
-                    if row["operation_ref"] in source.operation_refs
-                )
-        res_refs = {row["ref"] for row in source.resource_catalog} | set(source.occupied_machines)
-        if res_refs:
-            source.resource_business_codes(res_refs)
+                count_col = "machines" if metric == "machine_change_count" else "changed"
+                if agg is None or agg[count_col] > 0:
+                    op_refs.update(ref for ref, _, _ in source.supporting_operation_rows(key, metric))
+            source.resources.materialize_windows(["reference", key])
+            for side_key in ("reference", key):
+                if source.arrangement_available(side_key):
+                    op_refs.update(
+                        row["operation_ref"]
+                        for row in source.occupancy(side_key)[0]
+                        if row["operation_ref"] in source.operation_refs
+                    )
+            res_refs = {row["ref"] for row in source.resource_catalog} | set(source.occupied_machines)
+            if res_refs:
+                source.resource_business_codes(res_refs)
     if op_refs:
         source.operation_labels(op_refs)
 

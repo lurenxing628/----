@@ -147,12 +147,6 @@ class ReportPage:
         if self.sort not in allowed:
             reject("这个报表不支持按这一列排序。")
 
-    def _validate_pages(self, total: int) -> int:
-        pages = page_count(total, self.size)
-        if self.number > pages:
-            reject("页码超出当前范围，请重新选择有效页码。")
-        return pages
-
     def _sort_rows(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
         # 每一行都带着全部可排序列；缺值（None）排在最后。
         field = self.sort
@@ -169,15 +163,17 @@ class ReportPage:
 
     def order(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
         """校验页码有效并返回全量排序行，供导出直接消费，不切可见页、不组装分页信封。"""
-        self._validate_pages(len(rows))
+        if self.number > page_count(len(rows), self.size):
+            reject("页码超出当前范围，请重新选择有效页码。")
         return self._sort_rows(rows, key_getter=key_getter)
 
     def apply(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
-        pages = self._validate_pages(len(rows))
+        pages = page_count(len(rows), self.size)
+        number = min(self.number, pages)
         ordered = self._sort_rows(rows, key_getter=key_getter)
-        start = (self.number - 1) * self.size
+        start = (number - 1) * self.size
         return ordered[start : start + self.size], {
-            "number": self.number,
+            "number": number,
             "size": self.size,
             "total": len(rows),
             "pages": pages,

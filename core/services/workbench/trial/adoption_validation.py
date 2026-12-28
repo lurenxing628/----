@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Callable, Dict, NamedTuple, Tuple
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.errors import AppError
 from core.models.content import StoredJsonCorrupt
@@ -14,6 +15,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_adoption import CandidateAdoptionBlocked, adoption_business_rejection
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked, TrialAdoptionEvidence
+from core.services.workbench import messages
 from core.services.workbench.command_prefetch import DomainRevisionStamp
 from core.services.workbench.facts.candidate_projection import baseline_capture
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
@@ -22,7 +24,6 @@ from core.services.workbench.facts.trial_scenario_archive import (
     SavedTrialScenario,
     bind_scenario_without_resources,
     load_scenario_scalar_header,
-    scenario_issue_refs,
     with_scenario_resources,
 )
 from core.services.workbench.plan.official_persistence import (
@@ -31,6 +32,7 @@ from core.services.workbench.plan.official_persistence import (
     build_work_snapshot,
 )
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
+from core.shared.strict_json import canonical_json
 from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
@@ -141,7 +143,7 @@ def _check_trial_adoption(scenario_ref, loaded: _LoadedTrialAdoption) -> _Valida
     live = project_live(read)
     admission = scenario.head["admission"]
     baseline = admission["baseline"]
-    evaluation = _scenario_validator(admission, scenario.rows, live).evaluate()
+    evaluation = TrialValidator(admission, scenario.rows, live).evaluate()
     plan = verify_adoption_gates(
         admission, scenario.origin, scenario.rows, live, evaluation, saved_scenario=scenario.saved
     )
@@ -178,8 +180,34 @@ def validate_trial_adoption_preview(conn, scenario_ref, *, clock: Callable[[], d
         )
 
 
+def adoption_preview_digest(
+    scenario_ref: str,
+    *,
+    draft_ref: str,
+    scenario_task_count: int,
+    baseline: Mapping[str, Any],
+    task_count: int,
+    warnings: Sequence[Mapping[str, Any]],
+) -> str:
+    """Deterministic SHA-256 preview digest shared by saved-scenario adopt preview and commit."""
+    payload = {
+        "scenario_ref": scenario_ref,
+        "draft_ref": draft_ref,
+        "scenario_task_count": scenario_task_count,
+        "baseline": {"plan_ref": baseline["plan_ref"], "version": baseline["version"]},
+        "task_count": task_count,
+        "warnings": list(warnings),
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 def validate_trial_adoption(
-    conn, scenario_ref, *, clock: Callable[[], datetime]
+    conn,
+    scenario_ref,
+    *,
+    clock: Callable[[], datetime],
+    expected_snapshot: Optional[Mapping[str, Any]] = None,
+    expected_preview_digest: Optional[str] = None,
 ) -> Tuple[TrialAdoptionEvidence, DomainRevisionStamp]:
     """The checked adoption evidence of a saved scenario and the domain revision stamp of the read transaction its
     facts were read in. Its save-time resources are read only once every gate passed, at that same stamp
@@ -188,6 +216,19 @@ def validate_trial_adoption(
         with candidate_read_snapshot(conn):
             loaded = _read_trial_adoption(conn, scenario_ref, clock=clock)
         validated = _check_trial_adoption(scenario_ref, loaded)
+        if expected_snapshot is not None and validated.snapshot != expected_snapshot:
+            raise WorkbenchCommandRejected("stale_write", messages.STALE)
+        if expected_preview_digest is not None:
+            digest = adoption_preview_digest(
+                scenario_ref,
+                draft_ref=validated.scenario.head["draft_ref"],
+                scenario_task_count=len(validated.scenario.rows),
+                baseline=validated.baseline,
+                task_count=len(validated.plan.payload.schedule_rows),
+                warnings=validated.warnings,
+            )
+            if digest != expected_preview_digest:
+                raise WorkbenchCommandRejected("stale_write", messages.STALE)
         preflight = loaded.read["preflight_facts"]
         raw = preflight.read_at_stamp(lambda: WorkbenchTrialRepository(conn).scenario_resources_json(scenario_ref))
         try:
@@ -303,9 +344,3 @@ def _adoption_labels(scenario) -> AdoptionLabels:
             for ref in scenario.origin.participating_batch_refs
         },
     }
-
-
-def _scenario_validator(admission, rows, live):
-    """The draft's base issues name its draft tasks; the scenario's validator reads them under its own tasks."""
-    base_issues = scenario_issue_refs(admission["base_issues"], rows, from_key="draft_task_ref", to_key="task_ref")
-    return TrialValidator(dict(admission, base_issues=base_issues), rows, live)

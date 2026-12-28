@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from fractions import Fraction
-from typing import Any, ClassVar, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
 
 from core.infrastructure.kernel_session import default_kernel_session
 from core.infrastructure.wire_codec import (
@@ -275,6 +276,7 @@ def utilization_report(facts: Dict[str, Any]) -> Dict[str, Any]:
     groups = _resource_groups(facts["segments"])
     measured = _project_utilization(facts, groups)
     result: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in _KINDS}
+    exact_sort_keys: Dict[Tuple[str, str], Mapping[str, Any]] = {}
 
     def occupied_order(resource):
         cell = measured[resource][0]
@@ -283,50 +285,83 @@ def utilization_report(facts: Dict[str, Any]) -> Dict[str, Any]:
     for kind, key in sorted(groups, key=occupied_order):
         group = groups[kind, key]
         cell, issues = measured[kind, key]
+        measures, sort_keys = _utilization_measures(cell, issues)
         row = {
             kind + "_id": key,
             kind + "_name": group["label"],
             "task_count": group["task_count"],
-            **_utilization_measures(cell, issues),
+            **measures,
             "metric_version": METRIC_VERSION,
         }
         result[kind].append(row)
+        exact_sort_keys[(kind, key)] = sort_keys
     return {
         "metric_version": METRIC_VERSION,
         "metric_source": "planned",
         "machines": result["machine"],
         "operators": result["operator"],
+        "exact_sort_keys": MappingProxyType(exact_sort_keys),
         # 利用率报表只有“资源容量算不出来”这一种降级。
         "report_degraded": any(cell is None for cell, _issues in measured.values()),
     }
 
 
-def _utilization_measures(cell: Optional[OccCellRow], issues: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """一行的公开指标：时长在整数微秒上相减后各从精确有理数舍入一次成小时（保留 6 位）；占用率（6 位）与百分比（2 位）各自从
-    整数微秒的精确比值舍入一次；容量未知时全为空，计算说明列出日历问题；可用工时为 0 时占用率为空并说明。"""
+def _utilization_measures(
+    cell: Optional[OccCellRow], issues: List[Dict[str, Any]]
+) -> Tuple[Dict[str, Any], Mapping[str, Any]]:
+    """一行的公开指标与精确排序键一次从占用格取出：时长在整数微秒上相减后各从精确有理数舍入一次成小时（保留 6 位）；
+    占用率（6 位）与百分比（2 位）各自从整数微秒的精确比值舍入一次，排序键保留整数微秒与精确 ``Fraction`` 比例；
+    容量未知时全为空，计算说明列出日历问题；可用工时为 0 时保留真实时长、占用率为空并说明。"""
     if cell is None:
-        return {
-            "hours": None,
-            "capacity_hours": None,
-            "utilization": None,
-            "summed_load_hours": None,
-            "overlap_hours": None,
-            "outside_calendar_hours": None,
-            "utilization_percent": None,
-            "availability_note": "；".join(item["message"] for item in issues),
-        }
+        return (
+            {
+                "hours": None,
+                "capacity_hours": None,
+                "utilization": None,
+                "summed_load_hours": None,
+                "overlap_hours": None,
+                "outside_calendar_hours": None,
+                "utilization_percent": None,
+                "availability_note": "；".join(item["message"] for item in issues),
+            },
+            MappingProxyType(
+                {
+                    "hours": None,
+                    "capacity_hours": None,
+                    "utilization_percent": None,
+                    "summed_load_hours": None,
+                    "overlap_hours": None,
+                    "outside_calendar_hours": None,
+                }
+            ),
+        )
     capacity, occupied, load, span = cell.cap_us, cell.occupied_us, cell.load_us, cell.span_occupied_us
+    overlap = cell.avail_excess_us
+    outside = span - occupied
     measured = capacity > 0
-    return {
-        "hours": rounded_hours(occupied, ndigits=6),
-        "capacity_hours": rounded_hours(capacity, ndigits=6),
-        "utilization": float(round(Fraction(occupied, capacity), 6)) if measured else None,
-        "summed_load_hours": rounded_hours(load, ndigits=6),
-        "overlap_hours": rounded_hours(cell.avail_excess_us, ndigits=6),
-        "outside_calendar_hours": rounded_hours(span - occupied, ndigits=6),
-        "utilization_percent": float(round(Fraction(occupied * 100, capacity), 2)) if measured else None,
-        "availability_note": "" if measured else "此范围无可用工时",
-    }
+    percent_exact = Fraction(occupied * 100, capacity) if measured else None
+    return (
+        {
+            "hours": rounded_hours(occupied, ndigits=6),
+            "capacity_hours": rounded_hours(capacity, ndigits=6),
+            "utilization": float(round(Fraction(occupied, capacity), 6)) if measured else None,
+            "summed_load_hours": rounded_hours(load, ndigits=6),
+            "overlap_hours": rounded_hours(overlap, ndigits=6),
+            "outside_calendar_hours": rounded_hours(outside, ndigits=6),
+            "utilization_percent": float(round(percent_exact, 2)) if percent_exact is not None else None,
+            "availability_note": "" if measured else "此范围无可用工时",
+        },
+        MappingProxyType(
+            {
+                "hours": occupied,
+                "capacity_hours": capacity,
+                "utilization_percent": percent_exact,
+                "summed_load_hours": load,
+                "overlap_hours": overlap,
+                "outside_calendar_hours": outside,
+            }
+        ),
+    )
 
 
 def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
@@ -335,7 +370,7 @@ def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
     编号），出口从整数微秒一次舍入成两位小数的小时。"""
     downtime_rows = facts["downtime_rows"]
     if not downtime_rows:
-        return {"machines": []}
+        return {"machines": [], "exact_sort_keys": MappingProxyType({})}
     machine_index: Dict[str, int] = {}
     machines: List[Tuple[str, Any]] = []
     for row in downtime_rows:
@@ -346,7 +381,6 @@ def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
         ProjectRequest(
             output_mask=BIT_DOWNTIME_OVERLAP,
             mode=PROJECT_MODE_MACHINE_WINDOW_SUMMARY,
-            need_hit_details=False,
             max_intersections=0,
             machine_count=len(machines),
             operator_count=0,
@@ -366,6 +400,7 @@ def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
         )
     )
     items = []
+    exact_sort_keys: Dict[Tuple[str, str], Mapping[str, Any]] = {}
     for impact in sorted(
         response.machine_impacts, key=lambda impact: (-impact.merged_window_us, machines[impact.machine_idx][0])
     ):
@@ -380,4 +415,10 @@ def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
                 "schedule_overlap_count": impact.overlap_pair_count,
             }
         )
-    return {"machines": items}
+        exact_sort_keys[("machine", machine_id)] = MappingProxyType(
+            {
+                "downtime_hours": impact.merged_window_us,
+                "schedule_overlap_hours": impact.overlap_us,
+            }
+        )
+    return {"machines": items, "exact_sort_keys": MappingProxyType(exact_sort_keys)}

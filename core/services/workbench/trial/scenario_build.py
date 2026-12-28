@@ -13,10 +13,9 @@ from core.models.workbench_trial_scenario_archive import (
 )
 from core.services.workbench.facts.trial_origin import TrialOrigin
 from core.services.workbench.facts.trial_policy import load_draft, public_source_identity
-from core.services.workbench.facts.trial_scenario_archive import SavedTrialScenario, scenario_issue_refs
+from core.services.workbench.facts.trial_scenario_archive import SavedTrialScenario
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.services.workbench.run.schedule_row_constraints import MERGED_EXTERNAL_ACTUAL, WIP_CONTINUATION
-from core.shared.refs import new_ref
 from data.repositories.workbench_plan_impacts_repo import EncodedImpactRow, WorkbenchPlanImpactsRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
@@ -93,7 +92,7 @@ def load_live_draft(
     the caller point-read once in that snapshot (``WorkbenchActiveScopeRepository.latest_official_head``), the live
     closure's head and the live read's baseline; ``names`` when the reading names the rows' original side (the draft
     view, ``trial_policy.load_draft``)."""
-    full_header = {**header, **repo.draft_archives(draft_ref)}
+    full_header = {**header, "admission_json": repo.draft_admission_json(draft_ref)}
     head, rows, source = load_draft(repo, full_header, names=names)
     origin = TrialOrigin.saved(head["admission"], rows, source)
     with LivePreflightFacts.open(
@@ -106,25 +105,6 @@ def load_live_draft(
         read = read_live_context(facts, origin, baseline=latest, evaluated_at=evaluated_at)
         materialize_trial_checks(facts.capture, rows)
     return head, rows, read
-
-
-def _bind_scenario_rows(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """The scenario's own rows, each keeping the draft task and row it was saved from (``draft_task_ref``)."""
-    return [
-        {
-            "row_ref": new_ref(),
-            "task_ref": new_ref(),
-            "operation_ref": row["operation_ref"],
-            "ordinal": row["ordinal"],
-            "original": row["original"],
-            "current": row["current"],
-            "draft_row_ref": row["row_ref"],
-            "draft_task_ref": row["task_ref"],
-            "source_row_ref": row["source_row_ref"],
-            "source_task_ref": row["source_task_ref"],
-        }
-        for row in rows
-    ]
 
 
 def scenario_operation_effort(
@@ -205,7 +185,6 @@ def _adopt_archive_source(
         "validation": evaluation.validation,
         "unplanned_operations": unplanned,
         "scope_complete": not unplanned,
-        "validation_at_last_write": head["validation"],
         "operation_effort": operation_effort,
         "scenario_task_count": len(scenario_rows),
     }
@@ -220,26 +199,11 @@ def _adopt_archive_source(
 
 
 def evaluate_scenario_for_adopt(
-    head: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], live: Mapping[str, Any]
+    head: Mapping[str, Any], rows: Sequence[Dict[str, Any]], live: Mapping[str, Any]
 ) -> Tuple[List[Dict[str, Any]], TrialEvaluation]:
-    """Bind scenario task refs and run the single ``TrialValidator`` check of a scenario about to be saved, before any
-    adoption gating."""
-    scenario_rows, validator = _prepare_scenario_validator(head, rows, live)
-    return scenario_rows, validator.evaluate()
-
-
-def _prepare_scenario_validator(
-    head: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], live: Mapping[str, Any]
-) -> Tuple[List[Dict[str, Any]], TrialValidator]:
-    scenario_rows = _bind_scenario_rows(rows)
-    admission = head["admission"]
-    scenario_admission = dict(
-        admission,
-        base_issues=scenario_issue_refs(
-            admission["base_issues"], scenario_rows, from_key="draft_task_ref", to_key="task_ref"
-        ),
-    )
-    return scenario_rows, TrialValidator(scenario_admission, scenario_rows, live)
+    """Run the single ``TrialValidator`` check of a scenario about to be saved, before any adoption gating."""
+    scenario_rows = list(rows)
+    return scenario_rows, TrialValidator(head["admission"], scenario_rows, live).evaluate()
 
 
 def _scenario_archive_fields(

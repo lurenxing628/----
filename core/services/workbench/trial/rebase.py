@@ -21,7 +21,7 @@ from core.services.workbench.run.schedule_row_constraints import merged_external
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
-from .base import prepare_base
+from .base import prepare_base, trial_preview_digest
 from .constraints import original_interval
 from .evaluate import Adjustment, EditedRow, replay_adjustments
 from .execution_anchors import ExecutionAnchors
@@ -71,15 +71,18 @@ class PreparedDraft:
         return self.validator.evaluate(edited=self.edited)
 
     def write_snapshot(self) -> Dict[str, Any]:
-        """The full write-ticket snapshot creation and refresh both confirm once the base is rebuilt: the draft's
+        """The deterministic draft snapshot creation and refresh both include in ``preview_digest``: the draft's
         admitted input (base and scope, excluding draft display name), its derivation and each row's current arrangement
-        by source row. The head the ticket checks before the rebuild (revision, status and the newest official plan) is
-        its lightweight head."""
+        by source row."""
         return {
             "input": self.admission["input"],
             "derivation": self.admission["derivation"],
             "rows": [(row["source_row_ref"], row["current"]) for row in self.rows],
         }
+
+    def preview_digest(self, evaluation: TrialEvaluation) -> str:
+        """Deterministic SHA-256 preview digest for ``PreviewRegistry`` verification."""
+        return trial_preview_digest(self.write_snapshot(), self.rows, evaluation.validation)
 
 
 def _draft_from_name(base_kind: str, spec: RefreshDraftSpec) -> str:
@@ -104,9 +107,9 @@ def replay_net_edits(
     (an admitted external member's estimate is its cycle and always stands)."""
     # 净调已由来源读取筛出（``trial_policy``）；没有净调时不建新底稿索引，空结果照常由下面生成。
     new_by_op = {row["operation_ref"]: row for row in new_rows} if old_rows else {}
-    failed_groups: Set[Tuple[Any, Any, Any]] = set()
+    failed_groups: Set[Tuple[Any, Any]] = set()
     # 每条净调落成被拒理由，或它所属的合并外协组（不属于是 None）、准入好的调整与请求开工。
-    entries: List[Union[str, Tuple[Optional[Tuple[Any, Any, Any]], Adjustment, datetime]]] = []
+    entries: List[Union[str, Tuple[Optional[Tuple[Any, Any]], Adjustment, datetime]]] = []
     for old_row in old_rows:
         new_row = new_by_op.get(old_row["operation_ref"])
         group = merged_external_group_key(new_row["original"] if new_row is not None else old_row["original"])
@@ -255,7 +258,6 @@ def _issue_subject(batch_id: str, operation: Mapping[str, Any]) -> Dict[str, Any
         "batch_id": batch_id,
         "sequence": operation["seq"],
         "process_label": operation["op_type_name"],
-        "piece_id": operation["piece_id"],
     }
 
 
@@ -267,7 +269,7 @@ def issue_subjects(
 ) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """建稿、另起与按现场刷新预检的问题对象索引：预检不含 ``tasks`` / ``unplanned_operations``，只按问题引用
     投影 ``by_task_ref`` 与 ``by_operation_ref``，成员与公开任务/未安排工序同形
-    （``{batch_id, sequence, process_label, piece_id}``），不改写问题本身。"""
+    （``{batch_id, sequence, process_label}``），不改写问题本身。"""
     task_refs = {
         item[key]
         for item in issues

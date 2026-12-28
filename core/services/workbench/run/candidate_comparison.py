@@ -3,8 +3,7 @@
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-from core.models.workbench_run_analysis import operation_change
-from core.models.workbench_run_baseline import RunBaselineComparison, baseline_reason
+from core.models.workbench_run_baseline import baseline_reason, compare_operation_arrangements
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar, archived_calendar_tables
 from core.services.workbench.facts.candidate_store import CandidateStore
@@ -21,7 +20,7 @@ from core.services.workbench.facts.resource_pressure import DEFAULT_PRESSURE_THR
 from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
 from core.shared.local_datetime import LocalWindow
 
-from .candidate_baseline import COMPARISON_TIME_POLICY, candidate_interval, pair_in_time
+from .candidate_baseline import COMPARISON_TIME_POLICY, pair_in_time
 from .candidate_tradeoffs import candidate_tradeoffs
 from .decision_impact import impact_public_hours
 from .decision_resource_engine import KINDS, ResourceWindowInput, ResourceWindowMetrics
@@ -48,78 +47,39 @@ def analysis_source(
     return DecisionSource(store, run_ref, admitted_query=admitted)
 
 
-def comparison_rows(source, *, batch_refs=None):
-    """Apply the candidate baseline comparison rule (RunBaselineComparison) on compact permanent-identity rows; none
-    while the admission captured no official plan to compare against."""
+def _has_comparable_operation(source, *, scope=None, batch_refs=None) -> bool:
+    """Whether at least one operation arranged on both sides falls in ``batch_refs`` and ``scope``'s time window."""
     if not source.arrangement_available("reference"):
-        return []
-    old, new = source.operation_arrangements("reference"), source.operation_arrangements(source.selected_ref)
+        return False
+    old = source.operation_arrangements("reference")
+    new = source.operation_arrangements(source.selected_ref)
+    matched = set(old) & set(new)
+    if batch_refs is not None:
+        batches = set(batch_refs)
+        matched = {ref for ref in matched if source.operation_batch_ref(ref) in batches}
+    if not matched:
+        return False
+    if scope is None:
+        return True
+    start, end = source.window_bounds
     old_intervals = source.task_intervals("reference")
     new_intervals = source.task_intervals(source.selected_ref)
-    selected = source.operation_refs
-    closed_out = source.closed_out_operation_refs
-    refs = selected | set(old) | set(new)
-    if batch_refs is None:
-        ref_batches = ((ref, source.operation_batch_ref(ref)) for ref in sorted(refs))
-    else:
-        batches = set(batch_refs)
-        ref_batches = []
-        for ref in refs:
-            batch_ref = source.operation_batch_ref(ref)
-            if batch_ref in batches:
-                ref_batches.append((ref, batch_ref))
-        ref_batches.sort(key=lambda pair: pair[0])
-    result = []
-    for ref, batch_ref in ref_batches:
-        task, previous = new.get(ref), old.get(ref)
-        cand_span = new_intervals[task["row_ref"]] if task else None
-        base_span = old_intervals[previous["row_ref"]] if previous else None
-        # Execution annotations are not consumed by the arrangement metrics.
-        labels = {"batch_ref": batch_ref}
-        result.append(
-            RunBaselineComparison(
-                ref,
-                task["row_ref"] if task else None,
-                labels,
-                candidate_interval(task, cand_span) if task else None,
-                candidate_interval(previous, base_span) if previous else None,
-                ref in selected,
-                "scheduled"
-                if task
-                else None
-                if ref not in selected or ref in closed_out
-                else "skipped"
-                if ref in source.deferred_refs
-                else "unscheduled",
-                candidate_interval=cand_span,
-                baseline_interval=base_span,
-            ).to_dict()
+    return any(
+        pair_in_time(
+            new_intervals[new[ref]["row_ref"]],
+            old_intervals[old[ref]["row_ref"]],
+            start,
+            end,
+            candidate_segments=new[ref]["occupied_segments"],
+            baseline_segments=old[ref]["occupied_segments"],
         )
-    return result
+        for ref in matched
+    )
 
 
-def comparison_metadata(source, rows, scope=None):
+def comparison_metadata(source, scope=None, *, batch_refs=None):
     captured = source.baseline["version"] is not None
-    visible = rows
-    if scope is not None:
-        start, end = source.window_bounds
-        old_intervals = source.task_intervals("reference")
-        new_intervals = source.task_intervals(source.selected_ref)
-        visible = [
-            row
-            for row in visible
-            if pair_in_time(
-                new_intervals[row["candidate"]["row_ref"]] if row["candidate"] is not None else None,
-                old_intervals[row["baseline_segment"]["row_ref"]] if row["baseline_segment"] is not None else None,
-                start,
-                end,
-                candidate_segments=row["candidate"]["occupied_segments"] if row["candidate"] is not None else (),
-                baseline_segments=(
-                    row["baseline_segment"]["occupied_segments"] if row["baseline_segment"] is not None else ()
-                ),
-            )
-        ]
-    available = any(row["comparison_available"] for row in visible)
+    available = _has_comparable_operation(source, scope=scope, batch_refs=batch_refs)
     reason = None if available else baseline_reason("no_comparable_operations" if captured else "no_admission_baseline")
     run = source.run
     generation = {
@@ -141,15 +101,6 @@ def comparison_metadata(source, rows, scope=None):
         "reason": reason,
     }
     return generation, baseline
-
-
-def analysis_state(source):
-    return {
-        "read_contract_version": 1,
-        "run_ref": source.run["run_ref"],
-        "candidate_ref": source.selected_ref,
-        "official_sources": source.official_summary["source_states"],
-    }
 
 
 def delivery_rows(before, after, impacts, refs):
@@ -244,7 +195,6 @@ def _machine_changes(
                 "batch_id": labels["batch_label"],
                 "sequence": labels["sequence"],
                 "process_label": labels["process_label"],
-                "piece_id": labels["piece_id"],
             }
             for row in changed
             for labels in (operation_labels[row["operation_ref"]],)
@@ -281,11 +231,38 @@ class ComparisonReads:
     calendar_archive: Dict[str, Any]
     resource_catalog: List[Dict[str, Any]]
     resource_business_codes: Dict[str, str]
-    comparison_rows: List[Dict[str, Any]]
     changed_rows: List[Dict[str, Any]]
     machine_change_members: FrozenSet[str]
     machine_change_scope: str
     operation_labels: Dict[str, Dict[str, Any]]
+
+
+def _machine_changed_rows(source, members: FrozenSet[str]) -> List[Dict[str, Any]]:
+    if not source.arrangement_available("reference"):
+        return []
+    old = source.operation_arrangements("reference")
+    new = source.operation_arrangements(source.selected_ref)
+    old_intervals = source.task_intervals("reference")
+    new_intervals = source.task_intervals(source.selected_ref)
+    changed = []
+    for ref in sorted(members):
+        before, after = old.get(ref), new.get(ref)
+        if before is None or after is None:
+            continue
+        if compare_operation_arrangements(
+            before,
+            after,
+            before_interval=old_intervals[before["row_ref"]],
+            after_interval=new_intervals[after["row_ref"]],
+        )[1]:
+            changed.append(
+                {
+                    "operation_ref": ref,
+                    "batch_ref": source.operation_batch_ref(ref),
+                    "candidate": after,
+                }
+            )
+    return changed
 
 
 def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
@@ -311,13 +288,8 @@ def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
         source.analysis_tasks(key)
         source.side_occupancy(key)
         source.materialize_changeovers(key, batch_refs=frozenset(refs))
-    rows = comparison_rows(source, batch_refs=None if scope.batch_ref is None else refs)
     members, machine_change_scope = _machine_change_members(source, batch_ref=scope.batch_ref)
-    changed_rows = (
-        [row for row in rows if row["operation_ref"] in members and operation_change(row)[1]]
-        if source.arrangement_available("reference")
-        else []
-    )
+    changed_rows = _machine_changed_rows(source, members)
     op_label_refs = {row["operation_ref"] for row in changed_rows}
     occupancy_batch_refs = None if scope.batch_ref is None else refs
     for key in ("reference", source.selected_ref):
@@ -337,7 +309,6 @@ def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
         source.calendar_archive,
         catalog,
         resource_business_codes,
-        rows,
         changed_rows,
         members,
         machine_change_scope,
@@ -426,8 +397,7 @@ def _projection(source, scope, refs, reads: ComparisonReads):
     batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(
         before_delivery, after_delivery, reads.impacts, refs
     )
-    rows = reads.comparison_rows
-    generation, baseline = comparison_metadata(source, rows, scope)
+    generation, baseline = comparison_metadata(source, scope, batch_refs=None if scope.batch_ref is None else refs)
     old_changeovers, new_changeovers = (_changeovers(source, key, refs) for key in ("reference", source.selected_ref))
     old_cost, new_cost = _changeover_cost(old_changeovers), _changeover_cost(new_changeovers)
     resources, resource_common, resource_metrics, resource_windows = _resource_comparison(source, scope, refs, reads)
@@ -505,23 +475,11 @@ def _time_scope(source):
     return {"range_start": source.range_start, "range_end": source.range_end, **COMPARISON_TIME_POLICY}
 
 
-def read_candidate_comparison(conn, scope, *, require_scope, bind_snapshot):
-    """The candidate's comparison against its admission official plan. Once the candidate is found, ``require_scope``
-    rejects another read's token by the batch and any window the request names, before any archive loads; a window the
-    request leaves to its run's default is bound with the facts (``bind_snapshot``) once the archive resolves it."""
+def read_candidate_comparison(conn, scope):
+    """The candidate's comparison against its admission official plan."""
     store = CandidateStore(conn)
     with store.snapshot():
         run_ref = store.candidate_run(scope.candidate_ref)
-        requested = {
-            "kind": "dashboard-candidate-comparison",
-            "candidate_ref": scope.candidate_ref,
-            "batch_ref": scope.batch_ref,
-            **COMPARISON_TIME_POLICY,
-        }
-        if scope.window is None:
-            require_scope(requested, allowed_extra=("range_start", "range_end"))
-        else:
-            require_scope({**requested, "range_start": scope.range_start, "range_end": scope.range_end})
         source = analysis_source(store, run_ref, scope.candidate_ref, window=scope.window)
         if scope.batch_ref is None:
             refs = source.batch_refs
@@ -530,7 +488,6 @@ def read_candidate_comparison(conn, scope, *, require_scope, bind_snapshot):
             if scope.batch_ref not in source.batch_refs:
                 reject("entity_not_found", "所选批次不在本次排产范围。", 404)
             refs = [scope.batch_ref]
-        snapshot = bind_snapshot({**requested, **_time_scope(source)}, analysis_state(source))
         reads = read_comparison(source, scope, refs)
         source.seal()
-    return _projection(source, scope, refs, reads), snapshot
+    return _projection(source, scope, refs, reads)

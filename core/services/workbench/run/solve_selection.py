@@ -10,13 +10,14 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from core.models.enums import RunCandidateStrategyRole
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_preflight import issue
-from core.models.workbench_run_compute import CandidateRunInputError, ComputedCandidate
+from core.models.workbench_run_compute import CandidateRunInputError
 from core.models.workbench_terms import STRATEGY_CARD_REUSE_LABELS
 from core.services.workbench.facts.zero_duration import POINT_DURATION_NONZERO, POINT_DURATION_NONZERO_MESSAGE
 from core.shared.local_datetime import us_to_datetime
 
 from .candidate_payload_checks import empty_candidate_rejection, predecessor_blocked_by_fixed_successor
 from .card_business import prepare_baseline_fill_seeds
+from .compute_types import ComputedCandidate
 from .input_execution import UNPROVEN_RESOURCE_MESSAGE
 from .retained_seed_validation import HeldSeedLabel, format_held_time, held_problem
 from .solve_candidates import exact_components, failure_details
@@ -195,7 +196,7 @@ def strategy_cards(
         a_reason = None
     else:
         a_reason = _A_INFEASIBLE if conflicts else str(rejections[0])
-    rush = () if card_b.plan is None else card_b.plan.rush_batches
+    rush = card_b.rush_batches
     return {
         _INSERT_ONLY: {"available": a_available, "reason": a_reason, "conflicts": conflicts},
         _RUSH: {

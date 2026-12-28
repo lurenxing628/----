@@ -49,9 +49,6 @@ BATCH_MEMBERS = frozenset(
         "closed_out_batch_refs",
     )
 )
-_PREPARATION_ALLOCATION_MEMBERS = frozenset(
-    ("new_schedule", "retained", "execution", "completed", "external", "unplanned", "deferred", "unknown")
-)
 ARRANGEMENT_COLUMNS = (
     "row_ref",
     "operation_ref",
@@ -379,15 +376,15 @@ class Memberships:
         return self._resolved[key]
 
     @overload
-    def expand(self, value: Dict[str, Any], *, allocation_coverage: bool = False) -> Dict[str, Any]: ...
+    def expand(self, value: Dict[str, Any]) -> Dict[str, Any]: ...
 
     @overload
-    def expand(self, value: List[Any], *, allocation_coverage: bool = False) -> List[Any]: ...
+    def expand(self, value: List[Any]) -> List[Any]: ...
 
     @overload
-    def expand(self, value: Any, *, allocation_coverage: bool = False) -> Any: ...
+    def expand(self, value: Any) -> Any: ...
 
-    def expand(self, value: Any, *, allocation_coverage: bool = False) -> Any:
+    def expand(self, value: Any) -> Any:
         """Restore only the contract's named membership fields where consumed."""
         if type(value) is list:
             return [self.expand(item) for item in value]
@@ -395,15 +392,12 @@ class Memberships:
             return value
         result = {}
         for field, item in value.items():
-            if allocation_coverage and field in _PREPARATION_ALLOCATION_MEMBERS:
-                result[field] = self.refs(item, "operation")
-            elif field in OPERATION_MEMBERS and item is not None:
+            if field in OPERATION_MEMBERS and item is not None:
                 result[field] = self.refs(item, "operation")
             elif field in BATCH_MEMBERS and item is not None:
                 result[field] = self.refs(item, "batch")
             else:
-                coverage = field == "coverage" and type(item) is dict and set(item) <= _PREPARATION_ALLOCATION_MEMBERS
-                result[field] = self.expand(item, allocation_coverage=coverage)
+                result[field] = self.expand(item)
         return result
 
 
@@ -562,7 +556,7 @@ def decode_model(row, fields) -> Dict[str, Any]:
 def _head_candidates(head, admission, header):
     """Lifecycle and permanent manifest checks shared by both public shapes."""
     # 状态的值域及各状态下执行者与开始、结束时间是否齐全，由 WorkbenchRunJobs 的 CHECK 保证；
-    # 这里只解析保存的时刻并核对先后。
+    # 这里只解析保存的本地时刻，不强制先后（允许单机校时回拨）。
     state = head["state"]
     validate_job_clocks(head)
     if type(admission) is not dict or type(admission.get("scope_summary")) is not dict:

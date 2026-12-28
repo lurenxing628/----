@@ -1,7 +1,7 @@
 """The saved standard requirement, its actual allocation and coverage summaries."""
 
 from collections import defaultdict
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from core.models.enums import OperationQuantityBasis, OperationRequirementRole, OperationSetupState, SourceType
 from core.models.workbench_run_effort import hours_or_none
@@ -89,38 +89,36 @@ def _execution_fields(execution) -> Dict[str, Any]:
     }
 
 
-def build_external_group_labels(entries) -> Dict[Tuple[str, str, Optional[str]], str]:
-    """Map each real merged-external cycle key ``(batch_id, group_ref, piece_id)`` to a stable readable Chinese label
-    ordered by earliest sequence (then ``group_ref``) within each ``(batch_id, piece_id)``."""
-    first_seq: Dict[Tuple[str, str, Optional[str]], int] = {}
-    for batch_id, group_ref, piece_id, seq in entries:
+def build_external_group_labels(entries: Iterable[Tuple[str, Optional[str], int]]) -> Dict[Tuple[str, str], str]:
+    """Map each real merged-external cycle key ``(batch_id, group_ref)`` to a stable readable Chinese label
+    ordered by earliest sequence (then ``group_ref``) within each ``batch_id``."""
+    first_seq: Dict[Tuple[str, str], int] = {}
+    for batch_id, group_ref, seq in entries:
         if group_ref is None:
             continue
-        key = (batch_id, group_ref, piece_id)
+        key = (batch_id, group_ref)
         if key not in first_seq or seq < first_seq[key]:
             first_seq[key] = seq
-    by_scope: Dict[Tuple[str, Optional[str]], List[Tuple[int, str]]] = defaultdict(list)
-    for (batch_id, group_ref, piece_id), seq in first_seq.items():
-        by_scope[(batch_id, piece_id)].append((seq, group_ref))
-    labels: Dict[Tuple[str, str, Optional[str]], str] = {}
-    for (batch_id, piece_id), members in by_scope.items():
+    by_scope: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    for (batch_id, group_ref), seq in first_seq.items():
+        by_scope[batch_id].append((seq, group_ref))
+    labels: Dict[Tuple[str, str], str] = {}
+    for batch_id, members in by_scope.items():
         members.sort()
-        prefix = f"{batch_id} · 分件 {piece_id}" if piece_id is not None and piece_id != "" else batch_id
         for index, (_seq, group_ref) in enumerate(members, 1):
-            labels[(batch_id, group_ref, piece_id)] = f"{prefix} · 外协组 {index}"
+            labels[(batch_id, group_ref)] = f"{batch_id} · 外协组 {index}"
     return labels
 
 
 def resolve_external_group_label(
-    group_labels: Mapping[Tuple[str, str, Optional[str]], str],
+    group_labels: Mapping[Tuple[str, str], str],
     *,
     batch_id: str,
     group_ref: Optional[str],
-    piece_id: Optional[str],
 ) -> Optional[str]:
     if group_ref is None:
         return None
-    return group_labels[(batch_id, group_ref, piece_id)]
+    return group_labels[(batch_id, group_ref)]
 
 
 def project_operation_effort(
@@ -316,7 +314,7 @@ def preparation_metrics(rows, *, available=True):
     return _metrics(internal, _pending(internal), _by_allocation(internal), available=available)
 
 
-def preparation_summary(rows, *, available=True):
+def preparation_summary(rows, *, available=True, include_coverage: bool = True):
     """Each internal permanent operation belongs to one actual allocation group."""
     internal = _internal(rows)
     pending = _pending(internal)
@@ -329,13 +327,14 @@ def preparation_summary(rows, *, available=True):
             "count": len(selected),
             **{key: metric_summary(standard_rows, field, available=available) for field, key in _STANDARD_FIELDS},
         }
-    coverage = {name: [row["operation_ref"] for row in by_allocation[name]] for name in ALLOCATIONS}
-    return {
+    result = {
         "metrics": _metrics(internal, pending, by_allocation, available=available),
         "role_totals": roles,
-        "coverage": coverage,
         "demand": _demand(pending, available=available),
     }
+    if include_coverage:
+        result["coverage"] = {name: [row["operation_ref"] for row in by_allocation[name]] for name in ALLOCATIONS}
+    return result
 
 
 def preparation_demand(rows):

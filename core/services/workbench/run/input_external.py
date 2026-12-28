@@ -10,13 +10,12 @@ from core.models.workbench_run_compute import fail
 
 #: 合并外协组按已报实绩周期派生的未报工成员种子来源（``with_merged_actual_group_seeds``）。
 MERGED_EXECUTION_GROUP_SOURCE = "merged_execution_group"
-#: 一个合并外协周期的身份：(批次, 外协组, 分件)。
-GroupIdentity = Tuple[str, str, Optional[str]]
+#: 一个合并外协周期的身份：(批次, 外协组)。
+GroupIdentity = Tuple[str, str]
 
 
 def merged_group_identity(
     batch_id: str,
-    piece_id: Optional[str],
     *,
     merge_mode: Optional[str],
     group_id: Optional[str],
@@ -27,7 +26,7 @@ def merged_group_identity(
     """
     if merge_mode != MergeMode.MERGED.value:
         return None
-    return batch_id, cast(str, group_id), piece_id
+    return batch_id, cast(str, group_id)
 
 
 def merged_actual_group_intervals(group_identities, execution_seed_results):
@@ -95,7 +94,6 @@ def verified_external_contexts(checks, batches, operations) -> Dict[int, Mapping
             sequence=op.seq,
             supplier_id=op.supplier_id,
             batch_id=op.batch_id,
-            piece_id=op.piece_id,
         )
         if context is None:
             fail("external_context_invalid", problem, op_id=op.id)
@@ -106,14 +104,14 @@ def verified_external_contexts(checks, batches, operations) -> Dict[int, Mapping
 def _merged_groups(facts, op_ids, members):
     """工序编号为 ``op_ids`` 的这组工序里外协工序的外协组身份（按工序编号）。同一组工序在这份快照里只分组一次
     （``PreflightFactsView.external_groups``，按排好的工序编号查），未分组时才展开 ``members``：这组工序各自的
-    ``(工序编号, 来源, 批次号, 分件, 工序号)``。分组取这份快照里每道工序只核对一次的周期记录结论
+    ``(工序编号, 来源, 批次号, 工序号)``。分组取这份快照里每道工序只核对一次的周期记录结论
     （``PreflightFactsView.context_verdicts``），零件号只给外协工序从捕获的批次索引取；记录不成立的工序不进组。"""
     key = tuple(sorted(op_ids))
     groups = facts.external_groups.get(key)
     if groups is None:
         batches = facts.capture.index("Batches", "batch_id")
         groups = {}
-        for op_id, source, batch_id, piece_id, seq in members:
+        for op_id, source, batch_id, seq in members:
             if source != "external":
                 continue
             context, _problem = facts.context_verdicts.verdict(
@@ -121,9 +119,7 @@ def _merged_groups(facts, op_ids, members):
             )
             if context is None:
                 continue
-            identity = merged_group_identity(
-                batch_id, piece_id, merge_mode=context["merge_mode"], group_id=context["group_ref"]
-            )
+            identity = merged_group_identity(batch_id, merge_mode=context["merge_mode"], group_id=context["group_ref"])
             if identity is not None:
                 groups[op_id] = identity
         facts.external_groups[key] = groups
@@ -133,7 +129,7 @@ def _merged_groups(facts, op_ids, members):
 def execution_groups(facts, operations):
     """工序模型 ``operations`` 的外协组身份（``_merged_groups``）。"""
     return _merged_groups(
-        facts, (op.id for op in operations), ((op.id, op.source, op.batch_id, op.piece_id, op.seq) for op in operations)
+        facts, (op.id for op in operations), ((op.id, op.source, op.batch_id, op.seq) for op in operations)
     )
 
 
@@ -143,7 +139,7 @@ def execution_row_groups(facts, operations):
     return _merged_groups(
         facts,
         (op["id"] for op in operations),
-        ((op["id"], op["source"], op["batch_id"], op["piece_id"], op["seq"]) for op in operations),
+        ((op["id"], op["source"], op["batch_id"], op["seq"]) for op in operations),
     )
 
 
@@ -157,7 +153,7 @@ def _cycle_spans(groups, periods, actual_ids):
 
 
 def external_execution_cycles(groups, actual_group_intervals, actual_ids):
-    """Use proven actual periods with valid immutable batch/group/piece bindings."""
+    """Use proven actual periods with valid immutable batch/group bindings."""
     spans = _cycle_spans(groups, actual_group_intervals, actual_ids)
     return {op_id: cycle_wire(span) for op_id, span in spans.items()}
 

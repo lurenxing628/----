@@ -1,6 +1,7 @@
 """One candidate's full immutable admission comparison, independent of viewport."""
 
-from core.models.workbench_run_analysis import delivery_metrics, operation_metrics
+from core.models.workbench_run_analysis import delivery_metrics, metric
+from core.models.workbench_run_baseline import compare_operation_arrangements
 from core.models.workbench_run_candidate import reference
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import (
@@ -14,21 +15,44 @@ from core.services.workbench.facts.delivery_projection import known_delivery_bat
 
 from .candidate_comparison import (
     analysis_source,
-    analysis_state,
     comparison_metadata,
-    comparison_rows,
     delivery_rows,
 )
 
 
-def _operation_changes(source, rows):
-    """The candidate's operation changes against the admission plan (``operation_metrics``). Without a captured
-    official plan nothing is compared: each operation still in the plan is unknown, the decision matrix's state, and
-    neither a newly scheduled operation counts as adjusted nor a machine change as zero."""
-    if source.arrangement_available("reference"):
-        return operation_metrics(rows)
+def _operation_changes(source):
+    """The candidate's operation changes against the admission plan (``compare_operation_arrangements``). Without a
+    captured official plan nothing is compared: each operation still in the plan is unknown, the decision matrix's
+    state, and neither a newly scheduled operation counts as adjusted nor a machine change as zero."""
     scope = source.active_operation_refs
-    return (unavailable_operation_change_metrics(scope), {"operation_count": len(scope), "changed_operation_refs": []})
+    if not source.arrangement_available("reference"):
+        return (
+            unavailable_operation_change_metrics(scope),
+            {"operation_count": len(scope), "changed_operation_refs": []},
+        )
+    old = source.operation_arrangements("reference")
+    new = source.operation_arrangements(source.selected_ref)
+    old_intervals = source.task_intervals("reference")
+    new_intervals = source.task_intervals(source.selected_ref)
+    members = sorted(scope)
+    changed, machines = [], 0
+    for ref in members:
+        before, after = old.get(ref), new.get(ref)
+        change, machine = compare_operation_arrangements(
+            before,
+            after,
+            before_interval=old_intervals[before["row_ref"]] if before is not None else None,
+            after_interval=new_intervals[after["row_ref"]] if after is not None else None,
+        )
+        if change:
+            changed.append(ref)
+        if machine:
+            machines += 1
+    metrics = {
+        "changed_operation_count": metric(len(changed), len(changed), 0, len(members)),
+        "machine_change_count": metric(machines, machines, 0, len(members)),
+    }
+    return metrics, {"operation_count": len(members), "changed_operation_refs": changed}
 
 
 def _delivery_metric_deltas(sides, *, comparable):
@@ -47,26 +71,21 @@ def _delivery_metric_deltas(sides, *, comparable):
     }
 
 
-def read_candidate_analysis(conn, candidate_ref, *, bind_snapshot, require_scope):
-    """续读先按归属标量核范围（``require_scope``），另一读法的票不再装配决策来源与解码候选摘要。"""
+def read_candidate_analysis(conn, candidate_ref):
     reference(candidate_ref)
-    read_scope = {"kind": "run-candidate-full-analysis", "candidate_ref": candidate_ref}
     store = CandidateStore(conn)
     with store.snapshot():
         run_ref = store.candidate_run(candidate_ref)
-        require_scope(read_scope)
         source = analysis_source(store, run_ref, candidate_ref)
         source.preload_official()
-        snapshot = bind_snapshot(read_scope, analysis_state(source))
         refs = source.batch_refs
         before = source.delivery("reference")
         after = source.delivery_detail(candidate_ref)
         batches, _, _, comparable_by_ref = delivery_rows(
             before, after, source.impacts_by_batch_refs(candidate_ref, refs), refs
         )
-        rows = comparison_rows(source)
-        changes, operations = _operation_changes(source, rows)
-        _, baseline = comparison_metadata(source, rows)
+        changes, operations = _operation_changes(source)
+        _, baseline = comparison_metadata(source)
         # 两侧都是整轮受理批次：交付汇总就是各自归档时内核算好的那份（``side_delivery_summary``），不再发帧。
         old_summary, new_summary = (
             source.side_delivery_summary("reference"),
@@ -94,4 +113,4 @@ def read_candidate_analysis(conn, candidate_ref, *, bind_snapshot, require_scope
             "recommendation": None,
         },
     }
-    return data, snapshot
+    return data

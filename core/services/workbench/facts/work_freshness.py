@@ -25,7 +25,6 @@ BATCH_WORK_FIELDS = (*_CORE_BATCH_WORK_FIELDS, "due_date", "ready_date", "pinned
 OP_WORK_FIELDS = (
     "id",
     "batch_id",
-    "piece_id",
     "seq",
     "op_type_id",
     "source",
@@ -293,7 +292,6 @@ def disposition_semantics(
             "op_id": row["op_id"],
             "batch_ref": row["batch_ref"],
             "batch_id": row["batch_id"],
-            "piece_id": row["piece_id"],
             "sequence": row["sequence"],
             "status": row["status"],
             "issue_codes": tuple(item["code"] for item in row["issues"]),

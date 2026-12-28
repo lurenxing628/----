@@ -8,7 +8,7 @@ from core.services.workbench.facts.unified_process import (
 )
 from core.shared.pagination import page_dict
 
-from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
 
@@ -112,14 +112,13 @@ def load_process_details(
     conn,
     run_ref,
     *,
-    bind_snapshot,
     filters,
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
     size: int = 20,
 ) -> DecisionLoad:
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    source.require_finished()
     filters = resolve_process_filters(source, filters)
-    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
     _ = source.saved_process
-    return sealed_load(source, snapshot, process_details, filters, page=page, size=size)
+    return sealed_load(source, source.scope, process_details, filters, page=page, size=size)

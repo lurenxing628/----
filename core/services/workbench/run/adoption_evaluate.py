@@ -1,4 +1,4 @@
-"""候选采用与分件采用的一帧 ``CMD_EVALUATE``（ValidateOnly）：载荷准入第一步解析出的行组装一次、调一次内核，之后的
+"""候选采用的一帧 ``CMD_EVALUATE``（ValidateOnly）：载荷准入第一步解析出的行组装一次、调一次内核，之后的
 点见证、载荷汇总、占用重叠与逐行约束都读这一帧的判定（``AdoptionVerdicts``）。
 
 只编载荷准入第一步交出的结构合格行（``parse_schedule_rows``），其余行留给第二步照原样报错。每行在编码时一次定下
@@ -59,7 +59,7 @@ from core.services.workbench.facts.eval_frame import EvalCalendar, EvalFrame, qu
 from core.services.workbench.facts.zero_duration import PointEventError
 from core.shared.local_datetime import datetime_to_us
 
-from .candidate_payload_checks import check_candidate_payload, point_basis
+from .candidate_payload_checks import check_candidate_payload, replays_actual_point, require_point_row
 from .input_effort import slot_standard_us
 from .input_execution import ExecutionGuardState
 
@@ -389,12 +389,13 @@ def _point(
     end_us: int,
 ) -> Union[None, int, PointEventError]:
     """零时长行 ``row``（起止 ``[start_us, end_us]``）点见证的去处（``_Row.point``）：零工时依据先在 Python 核
-    （``point_basis``），原样重放已完工实绩的直接成立、不问内核，其余按本人日历问一条零工时的点。"""
+    （``require_point_row``），原样重放已完工实绩（``replays_actual_point``）的直接成立、不问内核，其余按本人日历
+    问一条零工时的点。"""
     try:
-        basis = point_basis(business, row, ops, dispositions)
+        require_point_row(business, row, ops, dispositions)
     except PointEventError as refusal:
         return refusal
-    return None if basis.replays_actual else queries.ask_work(urgent, row, start_us, end_us, 0)
+    return None if replays_actual_point(business, row) else queries.ask_work(urgent, row, start_us, end_us, 0)
 
 
 def _run(

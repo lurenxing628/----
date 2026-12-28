@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Optional
 
 from core.models.enums import RUN_RESOURCE_VIEW_VALUES
 from core.models.workbench_run_baseline import resource_identity_token
@@ -63,7 +63,6 @@ def build_operation_catalog_rows(facts, refs, disposition, *, standard_efforts) 
             "part_label": labels["part_label"],
             "sequence": labels["sequence"],
             "process_label": labels["process_label"],
-            "piece_id": labels["piece_id"],
             "quantity": labels["quantity"],
             "data_gaps": labels["data_gaps"],
             "saved_machine": saved_machine,
@@ -260,14 +259,28 @@ def _assemble_side_cohorts(
 
 
 def precompute_default_resource_cohorts(
-    archived_cal: ArchivedCalendar, context_resources, start: datetime, end: datetime, official_pack, candidate_packs
+    archived_cal: ArchivedCalendar,
+    context_resources,
+    start: datetime,
+    end: datetime,
+    official_pack,
+    candidate_packs,
+    *,
+    canonical_by_side: Optional[Mapping[str, str]] = None,
 ):
     """The official side's and each candidate's default-window cohorts on the admitted calendar ``archived_cal``;
-    deduplicated across same-side identical views and streamed through one shared ``measure_streamed`` pass."""
+    deduplicated across same-side identical views and shared canonical candidate arrangements, then streamed through
+    one shared ``measure_streamed`` pass."""
+    canonical = canonical_by_side or {}
+    canonical_packs = [
+        pack
+        for pack in candidate_packs
+        if pack["candidate_ref"] == canonical.get(pack["candidate_ref"], pack["candidate_ref"])
+    ]
     cand_res, off_res = {}, {}
     for view in RUN_RESOURCE_VIEW_VALUES:
         # 与读取侧 DecisionSource.resource_catalog 同一份目录：同次候选比较只含各候选，正式计划比较再加正式侧。
-        pools = [pack["resource_views"][view]["resources"] for pack in candidate_packs]
+        pools = [pack["resource_views"][view]["resources"] for pack in canonical_packs]
         cand_res[view] = resource_catalog(pools, context_resources)
         off_res[view] = resource_catalog(
             pools + [official_pack["resource_views"][view]["resources"]], context_resources
@@ -302,7 +315,7 @@ def precompute_default_resource_cohorts(
                 budget,
             ),
         )
-        for pack in candidate_packs
+        for pack in canonical_packs
     ]
     requests = []
     request_keys = []
@@ -323,10 +336,14 @@ def precompute_default_resource_cohorts(
     out_official = _assemble_side_cohorts(
         official_indexes, official_pack["available"], ("admission_official",), off_res, cand_res, rows_by_pair
     )
-    out_candidates = {
+    canonical_cohorts = {
         cand_ref: _assemble_side_cohorts(
             indexes, True, ("admission_official", "candidates"), off_res, cand_res, rows_by_pair
         )
         for cand_ref, indexes in candidate_indexes
+    }
+    out_candidates = {
+        pack["candidate_ref"]: canonical_cohorts[canonical.get(pack["candidate_ref"], pack["candidate_ref"])]
+        for pack in candidate_packs
     }
     return out_official, out_candidates

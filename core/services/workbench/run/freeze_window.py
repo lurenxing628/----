@@ -30,29 +30,6 @@ class FreezeWindowOutcome:
 NOT_HELD = FreezeWindowOutcome()
 
 
-def _prefix_op_ids_for_anchors(
-    operations: List[Any],
-    anchors: Dict[Optional[str], int],
-    *,
-    freezable_op_ids: AbstractSet[int],
-) -> List[int]:
-    """窗口里的工序加上它们在完整工序图 ``operations``（含已报工共同汇合点）上的前道，再排除已报工成员
-    （仅保留 ``freezable_op_ids``）。不分件的批次就是工序号不超过窗口里最大号的可冻结工序；分件批次里，
-    分件工序只跟同一件和共同工序走，经过已报工共同汇合点可达的另一件前道同样纳入前缀。"""
-    # BatchOperation.batch_id/seq are required (core/models/batch_operation.py; NOT NULL in schema).
-    top = max(anchors.values())
-    common_bound = max(
-        (op.seq for op in operations if op.piece_id is None and op.seq <= top),
-        default=0,
-    )
-    return [
-        int(op.id)
-        for op in operations
-        if op.id in freezable_op_ids
-        and op.seq <= (top if op.piece_id is None else max(common_bound, anchors.get(op.piece_id, 0)))
-    ]
-
-
 def build_freeze_window_seed(
     *,
     start_dt: datetime,
@@ -63,9 +40,8 @@ def build_freeze_window_seed(
 ) -> FreezeWindowOutcome:
     """从给定的基准排程行映射 ``plan_rows`` 中选出不重排时段要原样保留的原安排；零工时原安排直接由原行构造点事件见证。
 
-    ``operations`` 是未钉死、未结案批次的完整工序集合（保留已报工汇合点的拓扑传导），``freezable_op_ids`` 是其中
-    未报工、可成为冻结锚点和冻结种子的工序编号集合。缺槽或原安排不在可读区间里的未报工前驱会导致整批不冻结、
-    记进结果的 ``skipped_batch_ids``。
+    ``operations`` 是未钉死、未结案批次的完整工序集合，``freezable_op_ids`` 是其中未报工、可成为冻结锚点和冻结种子的
+    工序编号集合。缺槽或原安排不在可读区间里的未报工前驱会导致整批不冻结、记进结果的 ``skipped_batch_ids``。
     hold_window=(开始, 结束) 是这次实际生效的时段：和这段时间重叠的原安排保留，同批次排在前面的
     从 start_dt 起读到的原安排一起保留。没有上一版或不设时段由调用方（``input_runtime.retained_from_plan_rows``）
     直接判定，不进这里。
@@ -80,7 +56,7 @@ def build_freeze_window_seed(
     op_by_id: Dict[int, Any] = {}
     ops_by_batch: Dict[str, List[Any]] = {}
     eligible_rows: Dict[int, Mapping[str, Any]] = {}
-    anchors_by_batch: Dict[str, Dict[Optional[str], int]] = {}
+    anchors_by_batch: Dict[str, int] = {}
     for op in operations:
         op_id = op.id
         ops_by_batch.setdefault(op.batch_id, []).append(op)
@@ -94,23 +70,17 @@ def build_freeze_window_seed(
         if begin_us < win_high and (finish_us > read_low or begin_us == finish_us == read_low):
             eligible_rows[op_id] = row
             if finish_us > win_low or (begin_us == finish_us >= win_low):
-                pieces = anchors_by_batch.setdefault(op.batch_id, {})
-                piece = op.piece_id
-                prev_seq = pieces.get(piece)
+                prev_seq = anchors_by_batch.get(op.batch_id)
                 if prev_seq is None or op.seq > prev_seq:
-                    pieces[piece] = op.seq
+                    anchors_by_batch[op.batch_id] = op.seq
 
     if not eligible_rows:
         return FreezeWindowOutcome(hold_window=hold_window)
 
     frozen_op_ids: Set[int] = set()
     skipped_batch_ids: List[str] = []
-    for bid, anchors in anchors_by_batch.items():
-        prefix = _prefix_op_ids_for_anchors(
-            ops_by_batch[bid],
-            anchors,
-            freezable_op_ids=freezable_op_ids,
-        )
+    for bid, max_seq in anchors_by_batch.items():
+        prefix = [int(op.id) for op in ops_by_batch[bid] if op.id in freezable_op_ids and op.seq <= max_seq]
         if any(oid not in eligible_rows for oid in prefix):
             # 前道原安排不在冻结窗口里（窗口前还没报工，或者没排过）的批次整批不冻结、照常重排，
             # 由调用方事先提醒；窗口内读到的行本身没有坏，不整次拒绝。

@@ -9,7 +9,7 @@ from core.services.workbench.facts.preparation_projection import preparation_met
 from core.shared.pagination import page_dict
 
 from .decision_completion import compact_completion
-from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 from .decision_tradeoffs import detail_drill
 
@@ -129,13 +129,11 @@ def load_completion_batches(
     conn,
     run_ref,
     *,
-    bind_snapshot,
     filters,
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
     size: int = 20,
 ) -> DecisionLoad:
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
-    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
     completion_page = read_completion_page(source, filters, page=page, size=size)
-    return sealed_load(source, snapshot, completion_batches, filters, completion_page)
+    return sealed_load(source, source.scope, completion_batches, filters, completion_page)

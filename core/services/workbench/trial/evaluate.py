@@ -213,9 +213,9 @@ def _adjustment_rejection(adjustment: Adjustment, outcome: int) -> WorkbenchComm
     )
 
 
-def _reject_cascade(batch_id: str, piece_id: Optional[str], seq: int, op_type_name: str, reason: str) -> NoReturn:
+def _reject_cascade(batch_id: str, seq: int, op_type_name: str, reason: str) -> NoReturn:
     """顺延被这道后道工序（``reason`` 是它挡住顺延的原因）阻断：整次调整不写入。"""
-    label = successor_operation_label(batch_id, piece_id, seq, op_type_name)
+    label = successor_operation_label(batch_id, seq, op_type_name)
     reject(
         "cascade_blocked",
         f"{label}{reason.rstrip('。')}，不能自动顺延，本次调整没有写入。请先处理它，或不勾选“顺延后道工序”。",
@@ -418,7 +418,7 @@ class _Cascade:
         row, a started row pushed past its first actual start, else the row's own admission rejection."""
         if kind == CASCADE_BLOCK_UNARRANGED_STARTED:
             node = self.started[self.op_refs[idx]]
-            _reject_cascade(node.batch_id, node.piece_id, node.seq, node.op_type_name, "已实际开工")
+            _reject_cascade(node.batch_id, node.seq, node.op_type_name, "已实际开工")
         row, admission = self.rows[idx], self.admissions[idx]
         if kind == CASCADE_BLOCK_CALENDAR_UNPROVEN:
             message = str(_adjustment_rejection(cast(Adjustment, admission), ADJUST_CALENDAR_UNPROVEN))
@@ -428,7 +428,7 @@ class _Cascade:
             message = cast(str, admission)
         original = row["original"]
         op = original["operation"]
-        _reject_cascade(original["batch"]["batch_id"], op["piece_id"], op["seq"], op["op_type_name"], message)
+        _reject_cascade(original["batch"]["batch_id"], op["seq"], op["op_type_name"], message)
 
 
 def plan_edit(

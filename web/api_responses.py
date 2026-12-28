@@ -6,13 +6,13 @@ web 根辅助模块：依赖 Flask 与中立 JSON/错误合同，供 routes / bo
 from __future__ import annotations
 
 import uuid
-from typing import Any, Callable, Iterable, List, Mapping, Optional, Tuple
+from datetime import datetime
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 from flask import Response
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_json import canonical_json
-from web.public_token_registry import PUBLIC_TOKEN_LENGTH
 
 
 def encode_json_bytes(value) -> bytes:
@@ -86,59 +86,34 @@ def failure(code, message, status, *, fields=None, request_ref=None):
     )
 
 
-def _query_meta(snapshot):
-    return {
-        "request_ref": uuid.uuid4().hex,
-        "source": "production",
-        "time_basis": "factory_local",
-        **snapshot,
-    }
+def _as_of_text(as_of: Union[datetime, str]) -> str:
+    return as_of if isinstance(as_of, str) else as_of.isoformat(timespec="seconds")
 
 
-def _normalize_warnings(warnings):
-    return warnings if isinstance(warnings, list) else list(warnings)
+def _query_meta(as_of: Union[datetime, str], *, source_stamp: Optional[str] = None) -> Dict[str, str]:
+    meta = {"as_of": _as_of_text(as_of)}
+    if source_stamp is not None:
+        meta["source_stamp"] = source_stamp
+    return meta
 
 
-def query_payload(data, snapshot, warnings=()):
+def query_payload(data: Any, as_of: Union[datetime, str], *, source_stamp: Optional[str] = None) -> Dict[str, Any]:
     return {
         "ok": True,
-        "schema_version": 1,
         "data": data,
-        "meta": _query_meta(snapshot),
-        "warnings": _normalize_warnings(warnings),
+        "meta": _query_meta(as_of, source_stamp=source_stamp),
     }
 
 
-def query_envelope_tail(snapshot, warnings=()) -> bytes:
-    return (
-        b',"meta":'
-        + encode_json_bytes(_query_meta(snapshot))
-        + b',"ok":true,"schema_version":1,"warnings":'
-        + encode_json_bytes(_normalize_warnings(warnings))
-        + b"}"
-    )
+def query_envelope_tail(as_of: Union[datetime, str], *, source_stamp: Optional[str] = None) -> bytes:
+    return b',"meta":' + encode_json_bytes(_query_meta(as_of, source_stamp=source_stamp)) + b',"ok":true}'
 
 
-def query_envelope_chunks(data_chunks: Iterable[bytes], snapshot, warnings=()) -> Tuple[bytes, ...]:
+def query_envelope_chunks(
+    data_chunks: Iterable[bytes], as_of: Union[datetime, str], *, source_stamp: Optional[str] = None
+) -> Tuple[bytes, ...]:
     """Assemble canonical ``query_payload`` UTF-8 chunks without copying or re-encoding ``data_chunks``."""
-    return (b'{"data":', *data_chunks, query_envelope_tail(snapshot, warnings))
-
-
-def deferred_envelope_tail(as_of_text: str, warnings=()) -> Tuple[bytes, bytes, int]:
-    """Canonical ``query_payload`` tail split around an unissued ``PUBLIC_TOKEN_LENGTH``-byte ASCII ``snapshot_ref``."""
-    prefix = (
-        b',"meta":{"as_of":'
-        + encode_json_bytes(as_of_text)
-        + b',"request_ref":"'
-        + uuid.uuid4().hex.encode("ascii")
-        + b'","snapshot_ref":"'
-    )
-    suffix = (
-        b'","source":"production","time_basis":"factory_local"},"ok":true,"schema_version":1,"warnings":'
-        + encode_json_bytes(_normalize_warnings(warnings))
-        + b"}"
-    )
-    return prefix, suffix, len(prefix) + PUBLIC_TOKEN_LENGTH + len(suffix)
+    return (b'{"data":', *data_chunks, query_envelope_tail(as_of, source_stamp=source_stamp))
 
 
 def checked_query_response(parts: Tuple[bytes, ...], total: int) -> Response:
@@ -153,14 +128,14 @@ def checked_query_response(parts: Tuple[bytes, ...], total: int) -> Response:
 
 def query_success_chunks(
     data_chunks: Iterable[bytes],
-    snapshot,
-    warnings=(),
+    as_of: Union[datetime, str],
     *,
+    source_stamp: Optional[str] = None,
     byte_limit: Optional[int],
-    too_large_code="query_too_large",
-    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
+    too_large_code: str = "query_too_large",
+    too_large_message: str = "这次要读的数据超过上限，请缩小范围后重试。",
 ) -> Response:
-    parts = query_envelope_chunks(data_chunks, snapshot, warnings)
+    parts = query_envelope_chunks(data_chunks, as_of, source_stamp=source_stamp)
     total = sum(len(chunk) for chunk in parts)
     if byte_limit is not None and total > byte_limit:
         raise WorkbenchCommandRejected(too_large_code, too_large_message, 413)
@@ -169,71 +144,17 @@ def query_success_chunks(
 
 def query_success_bytes(
     data_bytes: bytes,
-    snapshot,
-    warnings=(),
+    as_of: Union[datetime, str],
     *,
+    source_stamp: Optional[str] = None,
     byte_limit: Optional[int],
-    too_large_code="query_too_large",
-    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
+    too_large_code: str = "query_too_large",
+    too_large_message: str = "这次要读的数据超过上限，请缩小范围后重试。",
 ) -> Response:
     return query_success_chunks(
         (data_bytes,),
-        snapshot,
-        warnings,
-        byte_limit=byte_limit,
-        too_large_code=too_large_code,
-        too_large_message=too_large_message,
-    )
-
-
-def query_success_issued_chunks(
-    data_chunks: Iterable[bytes],
-    *,
-    snapshot: Optional[Mapping[str, Any]],
-    as_of_text: str,
-    issue_snapshot: Callable[[], Mapping[str, Any]],
-    byte_limit: Optional[int],
-    warnings=(),
-    too_large_code="query_too_large",
-    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
-) -> Response:
-    """Measure the full HTTP envelope once and issue a fresh read token only after ``byte_limit`` passes."""
-    if snapshot is not None:
-        return query_success_chunks(
-            data_chunks,
-            snapshot,
-            warnings,
-            byte_limit=byte_limit,
-            too_large_code=too_large_code,
-            too_large_message=too_large_message,
-        )
-    chunks = tuple(data_chunks)
-    tail_prefix, tail_suffix, tail_len = deferred_envelope_tail(as_of_text, warnings)
-    total = len(b'{"data":') + sum(len(chunk) for chunk in chunks) + tail_len
-    if byte_limit is not None and total > byte_limit:
-        raise WorkbenchCommandRejected(too_large_code, too_large_message, 413)
-    issued = issue_snapshot()
-    parts = (b'{"data":', *chunks, tail_prefix, issued["snapshot_ref"].encode("ascii"), tail_suffix)
-    return checked_query_response(parts, total)
-
-
-def query_success_issued_bytes(
-    data_bytes: bytes,
-    *,
-    snapshot: Optional[Mapping[str, Any]],
-    as_of_text: str,
-    issue_snapshot: Callable[[], Mapping[str, Any]],
-    byte_limit: Optional[int],
-    warnings=(),
-    too_large_code="query_too_large",
-    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
-) -> Response:
-    return query_success_issued_chunks(
-        (data_bytes,),
-        snapshot=snapshot,
-        as_of_text=as_of_text,
-        issue_snapshot=issue_snapshot,
-        warnings=warnings,
+        as_of,
+        source_stamp=source_stamp,
         byte_limit=byte_limit,
         too_large_code=too_large_code,
         too_large_message=too_large_message,
@@ -241,16 +162,16 @@ def query_success_issued_bytes(
 
 
 def query_success(
-    data,
-    snapshot,
-    warnings=(),
+    data: Any,
+    as_of: Union[datetime, str],
     *,
-    byte_limit=None,
-    too_large_code="query_too_large",
-    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
-):
+    source_stamp: Optional[str] = None,
+    byte_limit: Optional[int] = None,
+    too_large_code: str = "query_too_large",
+    too_large_message: str = "这次要读的数据超过上限，请缩小范围后重试。",
+) -> Response:
     return json_response(
-        query_payload(data, snapshot, warnings),
+        query_payload(data, as_of, source_stamp=source_stamp),
         byte_limit=byte_limit,
         too_large_code=too_large_code,
         too_large_message=too_large_message,

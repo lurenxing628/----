@@ -74,6 +74,7 @@ from .decision_preparation_queries import (
     admit_preparation_filters,
     normalize_preparation_filters,
     preparation_export_items,
+    preparation_export_items_from_operations,
 )
 from .decision_process import normalize_process_filters, process_export_records, resolve_process_filters
 from .decision_process_export import process_csv, process_export_tables
@@ -82,7 +83,6 @@ from .decision_queries import (
     admit_detail_filters,
     decision_export_items,
     normalize_filters,
-    snapshot_detail_filters,
 )
 from .decision_recommendation_export import (
     materialize_recommendation_export,
@@ -109,7 +109,6 @@ from .decision_resources import (
     resource_export_document,
     selected_bucket_bounds,
 )
-from .decision_session import decision_snapshot_scope, known_decision_fields, known_process_filters
 from .decision_source import DecisionSource, admit_decision_query
 
 HEADERS = (
@@ -191,7 +190,6 @@ OPERATION_HEADERS = (
     "零件名称",
     "工序号",
     "工序名称",
-    "分件编号",
     "数量",
     "对比基准开始",
     "所选开始",
@@ -325,8 +323,8 @@ def batch_rows(items, *, baseline_available: bool):
             row["due_date"],
             DUE_STATE_LABELS[row["due_state"]],
             "无" if due_issue is None else DUE_ISSUE_LABELS[due_issue],
-            batch_arrangement(before, baseline_available)[0],
-            batch_arrangement(after, True)[0],
+            batch_arrangement(before, baseline_available),
+            batch_arrangement(after, True),
             batch_risk_label(before, baseline_available),
             batch_risk_label(after, True),
             batch_finish_label(before),
@@ -399,7 +397,6 @@ def operation_rows(items, *, resource_codes):
                 row["part_label"],
                 row["sequence"],
                 row["process_label"],
-                row["piece_id"],
                 row["quantity"],
                 before_start,
                 after_start,
@@ -446,15 +443,8 @@ def operation_rows(items, *, resource_codes):
         )
 
 
-def read_decision_export(
-    conn, run_ref, section, *, bind_snapshot, require_scope, filter_section=None, fmt="xlsx", **query
-):
-    """A cold export read of the snapshot its token names. Once the run is found (else 404), before its read model or
-    archive loads, ``require_scope`` (``ReadBinding.require_scope_fields``) rejects another read's token by the fields
-    and filters the export fixes: a summary binds no filters, a detail tab its requested filters (a process tab's
-    ``known_process_filters``). The snapshot admits the filters, binds the token and takes out what the export writes
-    (the detail tabs' comparison and preparation rows, the coverage operations' labels and what the overview,
-    recommendation, process, changeover and resource tables measure); those tables are projected after it closes."""
+def read_decision_export(conn, run_ref, section, *, filter_section=None, fmt="xlsx", **query):
+    """Read the immutable archived run export tables in one read snapshot; project outside the snapshot."""
     details = ("batches", "operations", "resources", "resource-days", "preparation", "changeovers", "process")
     detail_section = filter_section or (section if section in details else None)
     filters = {
@@ -504,18 +494,8 @@ def read_decision_export(
     )
     store = CandidateStore(conn)
     with store.snapshot():
-        store.run(run_ref)
-        scope_filters = (
-            None
-            if active_filters is None
-            else known_process_filters(active_filters)
-            if detail_section == "process"
-            else snapshot_detail_filters(active_filters)
-            if detail_section in ("batches", "operations")
-            else active_filters
-        )
-        require_scope(known_decision_fields("run-decision", run_ref, admitted_query), scope_filters)
         source = DecisionSource(store, run_ref, admitted_query=admitted_query)
+        source.require_finished()
         needs_full_official = section in ("overview", "all", "recommendation") or (
             fmt == "xlsx" and section in ("resources", "resource-days")
         )
@@ -549,19 +529,6 @@ def read_decision_export(
             )
         elif needs_full_official:
             source.preload_official()
-        bound_filters = (
-            None
-            if active_filters is None
-            else snapshot_detail_filters(active_filters)
-            if detail_section in ("batches", "operations")
-            else active_filters
-        )
-        snapshot = bind_snapshot(
-            decision_snapshot_scope(source)
-            if bound_filters is None
-            else decision_snapshot_scope(source, filters=bound_filters),
-            source.state(),
-        )
         # 推荐导出先整侧读各方的交付，总览或摘要随后要的共同排齐批次交付行取自同一份解码，不先窄读再整行重解。
         if section in ("recommendation", "all"):
             materialize_recommendation_export(source)
@@ -579,6 +546,7 @@ def read_decision_export(
         details = {}
         # 所选页签筛选里每个所选对象准入时交出的那一行（没选为 None），写「比较范围」附页时取它的名称。
         admitted = {}
+        operations_filters = None
         for name in ("batches", "operations"):
             if section not in (name, "all"):
                 continue
@@ -592,6 +560,8 @@ def read_decision_export(
                     filters=MappingProxyType(normalize_filters(name, batch_ref=batch)),
                     resource=None,
                 )
+            if name == "operations":
+                operations_filters = current_admitted.filters
             details["export_" + name] = decision_export_items(source, current_admitted)
         machine_ref = filters.get("machine_ref") if detail_section in ("preparation", "changeovers") else None
         preparation_filters = {
@@ -602,11 +572,32 @@ def read_decision_export(
             if section in (name, "all")
         }
         if "preparation" in preparation_filters:
-            details["export_preparation"] = preparation_export_items(source, preparation_filters["preparation"])
+            prep_filters = preparation_filters["preparation"]
+            if (
+                operations_filters is not None
+                and prep_filters is not None
+                and operations_filters["resource_ref"] is None
+                and operations_filters["change_kind"] == "all"
+                and operations_filters["sort"] == "sequence"
+                and operations_filters["order"] == "asc"
+                and prep_filters["machine_ref"] is None
+                and prep_filters["allocation_state"] == "all"
+                and prep_filters["work_scope"] == "all"
+                and prep_filters["sort"] == "sequence"
+                and prep_filters["order"] == "asc"
+                and operations_filters["batch_ref"] == prep_filters["batch_ref"]
+            ):
+                details["export_preparation"] = preparation_export_items_from_operations(
+                    source, details["export_operations"]
+                )
+            else:
+                details["export_preparation"] = preparation_export_items(source, prep_filters)
         if "changeovers" in preparation_filters:
             source.changeovers.materialize_export(preparation_filters["changeovers"])
         if section in ("resources", "resource-days", "all"):
             source.resources.materialize_windows(["reference", source.selected_ref])
+        elif admitted_resource is not None and admitted_resource.bucket_window is not None:
+            source.resources.materialize_windows([source.selected_ref])
         coverage, coverage_wanted_refs = (
             coverage_operation_refs(source)
             if fmt == "xlsx" and section in ("resources", "resource-days", "all")
@@ -637,6 +628,8 @@ def read_decision_export(
             include_resources=section in ("resources", "resource-days", "all"),
             extra_refs=filter_resource_refs,
         )
+        # 封口前物化 scope（含 baseline 与 admission_official 下的 official_summary），避免投影阶段再查库。
+        _ = source.scope
         source.seal()
     # 单格时段导出的时段在读快照外按已读出的归档日历展开（与资源明细 ``resource_details`` 同一处），先于其余投影核对。
     selected_bounds = None
@@ -695,7 +688,7 @@ def read_decision_export(
             **batch_names,
         }
     )
-    return data, snapshot
+    return data
 
 
 def _filter_batch_names(source, section, filters):
@@ -843,9 +836,9 @@ def _export_context(source):
     }
 
 
-def write_run_decision_export(data, snapshot, fmt, section="overview"):
+def write_run_decision_export(data, as_of: str, fmt, section="overview"):
     if fmt == "csv" and section in ("recommendation", "process"):
-        csv_table = recommendation_csv(data, snapshot) if section == "recommendation" else process_csv(data, snapshot)
+        csv_table = recommendation_csv(data, as_of) if section == "recommendation" else process_csv(data, as_of)
         return SpooledFileDownload(
             "排产方案对比.csv", "text/csv; charset=utf-8", csv_stream(*csv_table), len(csv_table[1])
         )
@@ -886,9 +879,9 @@ def write_run_decision_export(data, snapshot, fmt, section="overview"):
             changeover_rows(data["export_changeovers"], resource_codes=resource_codes),
         )
     if section in ("recommendation", "all"):
-        tables.update(recommendation_export_tables(data, snapshot))
+        tables.update(recommendation_export_tables(data, as_of))
     if section in ("process", "all"):
-        tables.update(process_export_tables(data, snapshot))
+        tables.update(process_export_tables(data, as_of))
     if fmt == "csv":
         headers, rows = next(iter(tables.values()))
         if section in _SINGLE_DETAIL_SECTIONS:
@@ -898,7 +891,7 @@ def write_run_decision_export(data, snapshot, fmt, section="overview"):
             rows = (prefix + row for row in rows)
         stream, count = spooled_csv_stream_with_count(headers, _csv_values(rows))
     else:
-        stream, count = _xlsx(data, snapshot, tables)
+        stream, count = _xlsx(data, as_of, tables)
     mime = (
         "text/csv; charset=utf-8"
         if fmt == "csv"
@@ -941,7 +934,7 @@ def append_sheet_row(
     sheet.append(cells)
 
 
-def _xlsx(data, snapshot, tables):
+def _xlsx(data, as_of: str, tables):
     import openpyxl
 
     wb = openpyxl.Workbook(write_only=True)
@@ -959,7 +952,7 @@ def _xlsx(data, snapshot, tables):
         for row in definition_rows(data):
             append_sheet_row(sheet, row)
         sheet = wb.create_sheet("比较范围")
-        for row in scope_rows(data, snapshot):
+        for row in scope_rows(data, as_of):
             append_sheet_row(sheet, row)
         for ws in wb.worksheets:
             preserve_carriage_returns(ws)

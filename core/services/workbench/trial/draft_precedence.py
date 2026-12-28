@@ -146,6 +146,6 @@ class DraftPrecedence:
 
 def _node_issue(node: Any, code: str, template: str, related: Optional[str]) -> Dict[str, Any]:
     """A started unarranged operation's precedence issue: ``template`` names it by ``{label}``."""
-    label = successor_operation_label(node.batch_id, node.piece_id, node.seq, node.op_type_name)
+    label = successor_operation_label(node.batch_id, node.seq, node.op_type_name)
     found = issue(code, template.format(label=label), related_task_ref=related, operation_ref=node.operation_ref)
     return {**found, "batch_id": node.batch_id}

@@ -2,7 +2,6 @@
 
 from core.models.enums import SourceType
 from core.models.schedule_arrangement import SchedulePointEvidence, is_point_work
-from core.models.target_quantity import target_quantity
 
 #: 有原定额的工序不是零工时工序：零工时复核（``require_point_work``）与求解发布拒绝（``run/solve_selection``）共用的码与文案。
 POINT_DURATION_NONZERO = "point_duration_nonzero"
@@ -15,22 +14,19 @@ class PointEventError(ValueError):
         self.code = code
 
 
-def point_work_quantity(piece_id, batch_quantity, execution):
-    """The point work's target from its execution record, proven against the original single-piece target (never
-    the enclosing batch quantity).
+def point_work_quantity(batch_quantity, execution):
+    """The point work's target from its execution record, proven against the enclosing batch target.
 
-    Every caller hands over admitted identities: ``piece_id`` is an archived or admitted operation's, of a batch of
-    ``batch_quantity``, and ``execution`` the record of that operation's permanent ref: written with it from one
+    Every caller hands over admitted identities: ``batch_quantity`` is the batch's positive count (``Batches.quantity``
+    by CHECK, an admitted draft or run archive by the same domain, or the official plan's ``Schedule.batch_quantity``
+    as written from it), and ``execution`` the record of that operation's permanent ref: written with it from one
     source (a disposition's own ``execution``, or a draft row's saved point work), or, for a trial row's current
     completed point, the record its check reads of the work its draft admitted (``TrialOrigin.admitted_work``). What
-    this proves across sources is that the record's target and counting basis are the operation's; whether the work
-    is internal is the caller's own point judgment. ``batch_quantity`` is a positive count wherever the batch comes
-    from: ``Batches.quantity`` by CHECK, an admitted draft or run archive by the same domain, the official plan's
-    ``Schedule.batch_quantity`` as written from it."""
-    basis, quantity = target_quantity(piece_id, batch_quantity)
+    this proves across sources is that the record's target matches the batch quantity; whether the work is internal is
+    the caller's own point judgment."""
     target = execution["target_quantity"]
-    if type(target) is not int or target != quantity or execution["target_basis"] != basis:
-        raise PointEventError("quantity_unknown", "零工时工序的数量或计数方式与原报工记录不一致，不能核对。")
+    if type(target) is not int or target != batch_quantity:
+        raise PointEventError("quantity_unknown", "零工时工序的数量与原报工记录不一致，不能核对。")
     return target
 
 

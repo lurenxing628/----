@@ -135,6 +135,9 @@ def _has_reachable_internal_candidate(
         codes = {item["code"] for item in row["issues"]}
         return row["status"] == "skipped" and bool(codes & _EXPANDABLE_SKIP_CODES) and codes <= allowed
 
+    if not any(not external[i] and not fixed[i] and candidate(row) for i, row in enumerate(rows)):
+        return False
+
     node_of: List[int] = []
     nodes: List[List[int]] = []
     group_node: Dict[Hashable, int] = {}
@@ -228,10 +231,12 @@ def chain_rows(
     ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
     cycles: Collection[int],
     seed_op_ids: AbstractSet[int],
+    evaluate_capacity: bool,
 ) -> List[PfChainRow]:
-    """排产检查任务行的链路行（``pf_chain``），按任务行顺序；只要有内核要按日历正向推进的自制行（含零工时点，
-    ``pf_ops`` 是与任务行逐行对齐的工序表行，固定完工取处置、合并外协派生周期 ``cycles`` 与保留种子 ``seed_op_ids``），
-    无论是否算产能概览，帧都从排产起点按日历推算。暂停余段的余段数量与放行时刻直接取它的处置（``ledger_changes_by_op``）。"""
+    """排产检查任务行的链路行（``pf_chain``），按任务行顺序；仅在要算产能概览或存在带前道的固定/暂停后道且存在内核要按
+    日历正向推进的自制行（含零工时点，``pf_ops`` 是与任务行逐行对齐的工序表行，固定完工取处置、合并外协派生周期 ``cycles``
+    与保留种子 ``seed_op_ids``）时，才让帧从排产起点按日历推算（续用检查无固定后道时免读 5 张日历表）。暂停余段的余段数量
+    与放行时刻直接取它的处置（``ledger_changes_by_op``）。"""
     ready_check = settings["ready_check"]
     ready_by_batch = _batch_ready_days(checks, ready_check, ready_dates_by_batch.items())
     result = []
@@ -270,11 +275,23 @@ def chain_rows(
                 material_day=_epoch_day(material),
             )
         )
-    if _has_reachable_internal_candidate(
+    fixed = _evaluate_fixed(rows, ledger_changes_by_op=ledger_changes_by_op, cycles=cycles, seed_op_ids=seed_op_ids)
+    has_fixed_start = evaluate_capacity or any(
+        bool(pf_op.predecessors)
+        and (
+            fixed[i]
+            or (
+                (changes := ledger_changes_by_op.get(row["op_id"])) is not None
+                and changes["disposition_kind"] == "paused"
+            )
+        )
+        for i, (pf_op, row) in enumerate(zip(pf_ops, rows))
+    )
+    if has_fixed_start and _has_reachable_internal_candidate(
         pf_ops,
         rows,
         external=[row["source"] == "external" for row in rows],
-        fixed=_evaluate_fixed(rows, ledger_changes_by_op=ledger_changes_by_op, cycles=cycles, seed_op_ids=seed_op_ids),
+        fixed=fixed,
         auto_assign=settings["missing_resource_policy"] == "auto_assign",
     ):
         frame.forward_from(datetime_to_us(start))

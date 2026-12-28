@@ -142,8 +142,9 @@ def _build_task_dto(
     efforts: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     is_point = bool(row["is_point_event"])
+    paused_remainder = is_paused_remainder_row(row)
     start_iso = us_to_iso(row["start_us"])
-    effort = efforts.get(row["operation_ref"]) if efforts is not None and is_paused_remainder_row(row) else None
+    effort = efforts.get(row["operation_ref"]) if efforts is not None and paused_remainder else None
     task = {
         "task_ref": row["task_ref"],
         "operation_ref": row["operation_ref"],
@@ -152,13 +153,12 @@ def _build_task_dto(
         "sequence": row["seq"],
         "process_label": row["op_type_name"],
         "source": row["source"],
-        "piece_id": row["piece_id"],
         "quantity": row["quantity"],
         "remaining_quantity": row["remaining_quantity"],
         "batch_quantity": row["batch_quantity"],
         "quantity_basis": row["quantity_basis"],
-        "quantity_reason": row["quantity_reason"],
         "retention_reason": row["retention_reason"],
+        "is_paused_remainder": paused_remainder,
         "slot_quantity": None if effort is None else effort["slot_quantity"],
         "required_standard_hours": None if effort is None else hours_or_none(effort["required_standard_us"]),
         # 槽位与外协供应商名称取本行冻结的名称（试调采用的保留安排为建稿名、新槽为保存名）；同一资源在别的段上可以另有名称。

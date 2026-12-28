@@ -1,27 +1,28 @@
 """One command session for adopting a validated plan into the official schedule.
 
 An adoption reads its facts in a short read transaction, validates them and prepares the whole official plan with no
-transaction open (``prefetch``), and only writes it under BEGIN IMMEDIATE (``write``), in the shared two-attempt
-protocol of ``WorkbenchCommandService.execute_prepared_prefetched``.
+transaction open (``prefetch``), and only writes it under BEGIN IMMEDIATE (``write``), with single-layer bounded
+``SQLITE_BUSY`` backoff and zero coarse process locks.
 """
 
-import threading
+import sqlite3
+import time
 from datetime import datetime
 from typing import Any, Callable, Dict, Protocol, Sequence, Tuple, Type, TypeVar
 
+from core.infrastructure.database import is_sqlite_lock
 from core.models.schedule_arrangement import ValidatedSchedulePayload
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench import messages
 from core.services.workbench.command_prefetch import DomainRevisionStamp, run_with_stamp_retry
-from core.services.workbench.commands import (
-    AdmittedTicket,
-    WorkbenchCommandService,
-    admit_command_intent,
-)
+from core.services.workbench.commands import WorkbenchCommandService
 
-_ADOPTION_LOCK = threading.Lock()
+_BUSY_MAX_RETRIES = 6
 _PreparedT = TypeVar("_PreparedT")
+
+
+def _noop_confirm(_prepared: Any) -> None:
+    return None
 
 
 class AdoptionEvidence(Protocol):
@@ -29,9 +30,6 @@ class AdoptionEvidence(Protocol):
 
     @property
     def baseline(self) -> Dict[str, Any]: ...
-
-    @property
-    def snapshot(self) -> Dict[str, Any]: ...
 
     @property
     def payload(self) -> ValidatedSchedulePayload: ...
@@ -42,15 +40,12 @@ class AdoptionCommandHost:
     _blocked_error: Type[WorkbenchCommandRejected]
     _disabled_code: str
     _outer_message: str
-    _busy_message: str
 
-    def __init__(self, conn, *, integration_enabled, context_factory, context_admitter, clock: Callable[[], datetime]):
+    def __init__(self, conn, *, integration_enabled, clock: Callable[[], datetime]):
         self.conn = conn
         self.clock = clock
         # 只有配置明确开通（``True``）才接通采用；路由原样交来配置值，未配置或其他值都按未开通。
         self.integration_enabled = integration_enabled is True
-        self.context_factory = context_factory
-        self.context_admitter = context_admitter
         self.commands = WorkbenchCommandService(conn)
 
     def _outer(self):
@@ -68,68 +63,42 @@ class AdoptionCommandHost:
         self._enabled()
         return run_with_stamp_retry(lambda: validate(self.conn, context_ref, clock=self.clock))
 
-    def _preview_result(self, context_ref, evidence: AdoptionEvidence, *, warnings: Sequence[Dict[str, Any]]):
+    def _preview_result(self, evidence: AdoptionEvidence, *, warnings: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         issues = list(warnings)
         return {
             "baseline": {"plan_ref": evidence.baseline["plan_ref"], "version": evidence.baseline["version"]},
             "task_count": len(evidence.payload.schedule_rows),
             "validation": {"status": "warning" if issues else "valid", "can_adopt": True, "issues": issues},
-            "write_context": self.context_factory(context_ref, [self._action], evidence.snapshot),
+            "capabilities": {self._action: True},
+            "blocked_reasons": [],
         }
 
     def _execute_adoption(
         self,
-        context_ref,
-        write_token,
-        request_key,
-        intent,
         *,
-        prefetch: Callable[[Any], Tuple[_PreparedT, DomainRevisionStamp]],
+        receipt_ref: str,
+        prefetch: Callable[[], Tuple[_PreparedT, DomainRevisionStamp]],
         write: Callable[[_PreparedT], WorkbenchCommandOutcome],
-    ):
-        """``prefetch(ticket)`` reads the adoption's facts in a short read transaction (sampling ``self.clock`` once
-        after its first read), then with no transaction open validates them, confirms ``ticket``'s snapshot and prepares
-        the official plan and its history digests, returning ``(prepared, stamp)``. ``write(prepared)`` only
-        writes, under the write lock that re-checks the ticket is still live."""
-        prepared_intent = admit_command_intent(action=self._action, context_ref=context_ref, normalized_input=intent)
-        # A committed intent replays even while the scheduler refuses new work or the ticket expired.
-        replayed = self.commands.replay_prepared(request_key=request_key, intent=prepared_intent)
-        if replayed is not None:
-            return replayed
-
-        def admit_ticket():
-            ticket = self.context_admitter(write_token, context_ref, self._action)
-            self._enabled()
-            return ticket
-
-        admitted = self.commands.admit_ticket_or_replay(
-            request_key=request_key, intent=prepared_intent, admit_ticket=admit_ticket
-        )
-        if not isinstance(admitted, AdmittedTicket):
-            return admitted
-
-        def confirm_in_lock(ticket):
-            ticket.confirm_live()
-
-        # Short adoption requests share one mutex; never wait behind a long run.
-        # BEGIN IMMEDIATE still serializes writers on independent connections, and the commit looks the receipt up
-        # again under it before confirming the ticket.
-        with _ADOPTION_LOCK:
-            if not RUN_SCHEDULE_LOCK.acquire(blocking=False):
-                # A concurrent request with the same request_key may have committed just before a worker took
-                # RUN_SCHEDULE_LOCK: it replays rather than reporting the scheduler busy.
-                replayed = self.commands.replay_prepared(request_key=request_key, intent=prepared_intent)
-                if replayed is not None:
-                    return replayed
-                raise WorkbenchCommandRejected("scheduling_busy", self._busy_message)
+        confirm_in_lock: Callable[[_PreparedT], None] = _noop_confirm,
+    ) -> Dict[str, Any]:
+        """Run unlocked ``prefetch()`` and commit via ``BEGIN IMMEDIATE`` with bounded ``SQLITE_BUSY`` backoff."""
+        self._enabled()
+        attempt = 0
+        while True:
             try:
-                return self.commands.execute_prepared_prefetched(
-                    request_key=request_key,
-                    intent=prepared_intent,
-                    admitted_ticket=admitted,
+                return self.commands.execute_prefetched(
+                    action=self._action,
                     prefetch=prefetch,
                     confirm_in_lock=confirm_in_lock,
                     mutate=write,
+                    receipt_ref=receipt_ref,
                 )
-            finally:
-                RUN_SCHEDULE_LOCK.release()
+            except WorkbenchCommandRejected as exc:
+                cause = exc.__cause__
+                if (
+                    not (isinstance(cause, sqlite3.OperationalError) and is_sqlite_lock(cause))
+                    or attempt >= _BUSY_MAX_RETRIES
+                ):
+                    raise
+                attempt += 1
+                time.sleep(min(0.5, 0.05 * attempt))

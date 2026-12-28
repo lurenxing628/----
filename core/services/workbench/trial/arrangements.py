@@ -355,9 +355,6 @@ def trial_resource_codes(
             anchor_arr = anchor["arrangement"]
             referenced.add(anchor_arr["machine_ref"])
             referenced.add(anchor_arr["operator_ref"])
-        for report in original["execution"]["reports"]:
-            referenced.add(report["actual_machine_ref"])
-            referenced.add(report["actual_operator_ref"])
         if isinstance(source, OfficialTrialSource) and settles_seed_segments(original):
             for _, _, seg_machine_ref, seg_operator_ref in source.published.seed_segments(row["operation_ref"]):
                 referenced.add(seg_machine_ref)

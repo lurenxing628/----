@@ -6,8 +6,6 @@ SEPARATORS = ",，、;；\r\n"
 
 
 def decode_code_list(value, field):
-    if type(value) is not str:
-        raise ValidationError("请填写工种编号，多个编号可用顿号分开，例如 OT1、OT2。", field=field)
     codes, index = [], 0
     while True:
         code, index = _read_code(value, index, field)

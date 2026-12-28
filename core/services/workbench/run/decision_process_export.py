@@ -149,7 +149,7 @@ _UNIFIED_TABLE_FIELDS = (
             "排齐批次成员数",
         ),
     ),
-    ("范围成员", ("评价范围编号", "成员类型", "成员顺序", "批次号", "工序号", "工序名称", "分件编号")),
+    ("范围成员", ("评价范围编号", "成员类型", "成员顺序", "批次号", "工序号", "工序名称")),
 )
 UNIFIED_PROCESS_CSV_HEADERS = (
     COMMON_HEADERS
@@ -259,7 +259,6 @@ def _unified_records(saved):
                     "批次号": labels["batch_label"],
                     "工序号": labels["sequence"],
                     "工序名称": labels["process_label"],
-                    "分件编号": labels["piece_id"],
                 }
             )
         for index, member in enumerate(scope["complete_batch_refs"], 1):
@@ -271,7 +270,6 @@ def _unified_records(saved):
                     "批次号": batch_labels[member],
                     "工序号": None,
                     "工序名称": None,
-                    "分件编号": None,
                 }
             )
     return records

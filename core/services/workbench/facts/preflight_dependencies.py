@@ -87,26 +87,13 @@ def predecessor_excluded_issue(previous_ref: str, previous_sequence: int) -> Dic
     )
 
 
-def exclude_predecessors(row, predecessors):
-    row["predecessor_refs"] = [previous["operation_ref"] for previous in predecessors]
-    if row["status"] == "protected":
-        return
-    for previous in predecessors:
-        if not predecessor_satisfied(previous):
-            if row["status"] != "blocked":
-                row["status"] = "skipped"
-            row["issues"].append(predecessor_excluded_issue(previous["operation_ref"], previous["sequence"]))
-
-
 def link_chain(chain):
     previous = None
-    for row in sorted(chain, key=lambda item: item["sequence"]):
-        if previous:
-            exclude_predecessors(row, [previous])
+    for row in sorted(chain, key=lambda item: (item["sequence"], item["op_id"])):
+        if previous is not None:
+            row["predecessor_refs"] = [previous["operation_ref"]]
+            if row["status"] != "protected" and not predecessor_satisfied(previous):
+                if row["status"] != "blocked":
+                    row["status"] = "skipped"
+                row["issues"].append(predecessor_excluded_issue(previous["operation_ref"], previous["sequence"]))
         previous = row
-
-
-def link_predecessors(rows, piece_scope) -> None:
-    by_id = {row["op_id"]: row for row in rows}
-    for work in sorted(piece_scope.operations, key=lambda item: (item.sequence, item.op_id)):
-        exclude_predecessors(by_id[work.op_id], [by_id[key] for key in work.predecessor_op_ids])

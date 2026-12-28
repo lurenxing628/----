@@ -315,7 +315,7 @@ class TrialOrigin:
                 "batch_ref": row["original"]["batch_ref"],
                 "arranged": True,
                 "source_deferred": row["operation_ref"] in self.source_deferred,
-                "execution": row["original"]["execution"],
+                "execution": execution[row["operation_ref"]],
             }
             for row in rows
         }

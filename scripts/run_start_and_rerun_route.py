@@ -474,13 +474,12 @@ def _seed_and_schedule(base_url: str, wait_seconds: int) -> Dict[str, Any]:
     if preflight["blockers"]:
         raise RuntimeError(f"Route demo preflight reported blockers: {preflight['blockers']}")
     preview = client.post(BASE + "/scheduling/runs/preview", {"input_ref": preflight["input_ref"]})["data"]
-    if preview["write_context"]["capabilities"]["scheduling.run"] is not True:
-        raise RuntimeError(f"Route demo run preview denied: {preview['write_context']['blocked_reasons']}")
+    if preview["capabilities"]["scheduling.run"] is not True:
+        raise RuntimeError(f"Route demo run preview denied: {preview['blocked_reasons']}")
     accepted = client.post(
         BASE + "/scheduling/runs",
         {
             "input_ref": preflight["input_ref"],
-            "write_token": preview["write_context"]["write_token"],
             "request_key": client.request_key(),
         },
         status=202,
@@ -504,9 +503,9 @@ def _seed_and_schedule(base_url: str, wait_seconds: int) -> Dict[str, Any]:
     adopt_preview = client.post(BASE + "/scheduling/candidates/" + candidate_ref + "/adopt-preview", {})["data"]
     if adopt_preview["validation"]["can_adopt"] is not True:
         raise RuntimeError(f"Candidate {candidate_ref} failed adopt-preview: {adopt_preview['validation']}")
-    receipt = client.command(
+    receipt = client.command_preview(
         BASE + "/scheduling/candidates/" + candidate_ref + "/adopt",
-        adopt_preview["write_context"],
+        adopt_preview["preview_ref"],
         {"reason": "ROUTEDEMO 隔离库样例重跑", "declared_operator": "route_demo"},
     )
     official_plan = receipt["data"]["official_plan"]

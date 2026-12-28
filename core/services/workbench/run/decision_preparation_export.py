@@ -73,7 +73,6 @@ PREPARATION_HEADERS = (
         "零件名称",
         "工序号",
         "工序名称",
-        "分件编号",
     )
     + tuple(side + label for side in ("对比基准", "所选") for label, _field in EFFORT_FIELDS)
     + (
@@ -207,7 +206,6 @@ def preparation_rows(items, *, resource_codes):
                     "part_label",
                     "sequence",
                     "process_label",
-                    "piece_id",
                 )
             ]
             + (

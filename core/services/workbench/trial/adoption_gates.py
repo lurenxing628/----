@@ -29,7 +29,7 @@ from core.services.workbench.facts.trial_scenario_archive import saved_effective
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.version_archive import withdrawn_batch_refs
 from core.services.workbench.facts.work_freshness import execution_semantics
-from core.services.workbench.run.input import SelectedScope, prepare_business_input, selected_rows
+from core.services.workbench.run.input import prepare_business_input, select_scope
 from core.services.workbench.run.input_effort import slot_quantity
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
 
@@ -192,12 +192,11 @@ def _prepare_trial_adoption_plan(*, rows, origin, live, evaluation) -> VerifiedA
         )
     active_rows = [row for row in rows if row["operation_ref"] in origin.participating_refs]
     try:
-        raw_batches, operations = selected_rows(facts, evaluation.run_input.settings["batch_refs"])
         prepared = prepare_business_input(
             evaluation.run_input,
             projections,
             facts=facts,
-            selection=SelectedScope(raw_batches, operations, evaluation.piece_scope),
+            selection=select_scope(facts, evaluation.run_input.settings["batch_refs"]),
             evaluated_at=live["evaluated_at"],
             config_snapshot=facts.configuration(),
             baseline_version=live["baseline"]["version"],

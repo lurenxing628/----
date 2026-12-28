@@ -1,8 +1,8 @@
-"""在计算快照外、写事务之前一次准备好排产结果：候选身份、序列化、决策读模型、影响账单与历史摘要；回执与历史条目随
-终态时刻一起编码（``terminal.prepare_run_terminal``），写事务内只插入。"""
+"""在计算快照外、写事务之前一次准备好排产结果：候选身份、序列化、决策读模型与影响账单；回执随终态时刻一起编码
+（``terminal.prepare_run_terminal``），写事务内只插入。"""
 
 from dataclasses import replace
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 from core.models.enums import OperationEffortBasis, RunCandidateStrategyRole
 from core.models.scheduler_public_errors import summarize_unscheduled_reasons
@@ -11,7 +11,6 @@ from core.models.workbench_run_receipt import PersistedReceipt
 from core.services.workbench.facts.decision_read_model import build_decision_read_models
 from core.services.workbench.facts.retention import retention_reason
 from core.services.workbench.facts.run_impacts import RunOperationChanges, build_published_run_impact_rows
-from core.services.workbench.history_entries.writer import prepare_run_entry_digests
 from core.shared.refs import new_ref
 from data.repositories.workbench_plan_impacts_repo import encode_impact_rows
 from data.repositories.workbench_run_repo import encode_decision_read_models
@@ -171,34 +170,44 @@ def prepare_run_result(computation, *, run, capture, admission, facts, dispositi
     candidates, receipt, process = _prepare_result_artifacts(computation, facts.operation_refs, batch_refs=batch_refs)
     packets = {}
     hard_reasons_by_input = {}
+    unplanned_by_key: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    canonical_by_payload: Dict[int, str] = {}
+    canonical_by_side: Dict[str, str] = {}
     for computed, candidate in zip(computation.candidates, candidates):
+        cand_ref = candidate["candidate_ref"]
         candidate.update(run_ref=run["run_ref"], task_count=len(candidate["tasks"]))
         payload, card_input = computed.payload, computed.business
-        has_unscheduled = any(
-            row["op_id"] not in payload.scheduled_op_ids and row["op_id"] not in card_input.closed_out_op_ids
-            for row in card_input.dispositions
-        )
-        if not has_unscheduled:
-            unplanned_summary = {"has_window_truncation": False, "items": []}
-        else:
-            input_key = id(card_input)
-            if input_key not in hard_reasons_by_input:
-                hard_reasons_by_input[input_key] = diagnose_skipped_window_hard_reasons(card_input)
-            unplanned_summary = summarize_unscheduled_reasons(
-                candidate["artifact"]["summary"]["failure_details"],
-                disposition.values(),
-                missing_resource_policy=card_input.settings["missing_resource_policy"],
-                scheduled_op_ids=payload.scheduled_op_ids,
-                closed_out_op_ids=card_input.closed_out_op_ids,
-                hard_reason_by_op=hard_reasons_by_input[input_key],
-                group_by_op_id=card_input.topology.group_by_op_id,
+        canonical_ref = canonical_by_payload.setdefault(id(payload), cand_ref)
+        canonical_by_side[cand_ref] = canonical_ref
+        summary_key = (id(card_input), id(payload))
+        if summary_key not in unplanned_by_key:
+            has_unscheduled = any(
+                row["op_id"] not in payload.scheduled_op_ids and row["op_id"] not in card_input.closed_out_op_ids
+                for row in card_input.dispositions
             )
+            if not has_unscheduled:
+                unplanned_by_key[summary_key] = {"has_window_truncation": False, "items": []}
+            else:
+                input_key = id(card_input)
+                if input_key not in hard_reasons_by_input:
+                    hard_reasons_by_input[input_key] = diagnose_skipped_window_hard_reasons(card_input)
+                unplanned_by_key[summary_key] = summarize_unscheduled_reasons(
+                    candidate["artifact"]["summary"]["failure_details"],
+                    disposition.values(),
+                    missing_resource_policy=card_input.settings["missing_resource_policy"],
+                    scheduled_op_ids=payload.scheduled_op_ids,
+                    closed_out_op_ids=card_input.closed_out_op_ids,
+                    hard_reason_by_op=hard_reasons_by_input[input_key],
+                    group_by_op_id=card_input.topology.group_by_op_id,
+                )
+        unplanned_summary = unplanned_by_key[summary_key]
         intervals = {task["row_ref"]: (task["start_time"], task["end_time"]) for task in candidate["tasks"]}
-        packets[candidate["candidate_ref"]] = {
+        packets[cand_ref] = {
             "raw_tasks": candidate["tasks"],
             "intervals": intervals,
             "scheduled_op_ids": payload.scheduled_op_ids,
             "unplanned_reason_summary": unplanned_summary,
+            "canonical_ref": canonical_ref,
         }
     models = build_decision_read_models(
         run,
@@ -212,18 +221,18 @@ def prepare_run_result(computation, *, run, capture, admission, facts, dispositi
         disposition=disposition,
         original_infeasible_batch_refs=computation.original_infeasible_batch_refs,
     )
-    changes = RunOperationChanges(models["operation_catalog"], models["side_operations"])
+    changes = RunOperationChanges(
+        models["operation_catalog"], models["side_operations"], canonical_by_side=canonical_by_side
+    )
     # 换设备工序数要等读模型算出各侧工序才有：先回填回执与表头的选择结果，再一次编码。
     receipt = _with_rush_machine_changes(receipt, changes)
     models["run_model"]["header"]["selection"] = receipt.selection
     encoded_impacts = tuple(
         encode_impact_rows(build_published_run_impact_rows(models["impact_context"], changes=changes))
     )
-    selected_ref = receipt.selection["selected_candidate_ref"]
-    selected_cand = next(row for row in candidates if row["candidate_ref"] == selected_ref)
-    entry_digests = prepare_run_entry_digests(
-        run["run_ref"], capture, facts, receipt, selected_cand, selected_cand["tasks"]
-    )
     return PreparedRunResult(
-        encode_candidate_rows(candidates), receipt, encode_decision_read_models(models), entry_digests, encoded_impacts
+        encode_candidate_rows(candidates),
+        receipt,
+        encode_decision_read_models(run["run_ref"], admission, models),
+        encoded_impacts,
     )

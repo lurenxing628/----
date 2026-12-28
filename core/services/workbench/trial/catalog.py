@@ -1,37 +1,28 @@
 """Readonly directory summaries never choose a default/latest draft or candidate."""
 
-from core.models.content import content_text
-from core.models.workbench_action_values import StagedWriteSnapshot
-from core.models.workbench_trial import DISCARD, draft_head_snapshot, public_trial_base, reject
+from core.models.workbench_trial import DISCARD, public_trial_base, reject
 from core.models.workbench_trial_catalog import MAX_CATALOG_ROWS, SCENARIO_STATUS, TrialCatalogScope
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.facts.source_revisions import TRIAL_CATALOG_SOURCE_KEYS, read_source_revisions
 from core.shared.pagination import page_count
 from data.repositories.workbench_trial_catalog_repo import WorkbenchTrialCatalogRepository
 
 
 class WorkbenchTrialCatalogService:
-    def __init__(self, conn, *, context_factory):
+    def __init__(self, conn):
         self.conn = conn
-        self.context_factory = context_factory
 
-    def catalog(self, scope: TrialCatalogScope, *, bind_snapshot, continuation: bool = False):
+    def catalog(self, scope: TrialCatalogScope):
         read_scope = scope.scope()
         with candidate_read_snapshot(self.conn):
-            revisions = read_source_revisions(self.conn, TRIAL_CATALOG_SOURCE_KEYS)
-            content = content_text(revisions)
-            snapshot = bind_snapshot(read_scope, content) if continuation else None
             rows, page = _bounded_page(WorkbenchTrialCatalogRepository(self.conn), scope)
-            if snapshot is None:
-                snapshot = bind_snapshot(read_scope, content)
-        items = [_summary(row, scope.collection, context_factory=self.context_factory) for row in rows]
+        items = [_summary(row, scope.collection) for row in rows]
         return {
             "items": items,
             "page": page,
             "scope": read_scope,
             "state": "available" if items else "empty",
             "selection": None,
-        }, snapshot
+        }
 
 
 def _bounded_page(repo, scope):
@@ -61,7 +52,7 @@ def _source_label(row):
     return "正式计划 v" + str(row["base_version"])
 
 
-def _summary(row, collection, *, context_factory):
+def _summary(row, collection):
     # 来源种类、行数、三个永久编号与展示文本由 WorkbenchTrialDrafts、WorkbenchTrialScenarios 的准入与表结构定型。
     base_kind, base_ref = row["base_kind"], row["base_ref"]
     source = _source_label(row)
@@ -96,13 +87,11 @@ def _summary(row, collection, *, context_factory):
         result["revision"] = row["revision"]
         result["scenario_count"] = row["scenario_count"]
         result["latest_saved_at"] = row["latest_saved_at"]
-        if status == "editing":
-            head = draft_head_snapshot({"draft_ref": ref, "revision": row["revision"], "status": status})
-            result["discard_write_context"] = context_factory(
-                ref,
-                [DISCARD],
-                StagedWriteSnapshot(head_snapshot=head, full_snapshot=head),
-            )
+        can_discard = status == "editing"
+        result["capabilities"] = {DISCARD: can_discard}
+        result["blocked_reasons"] = (
+            [] if can_discard else [{"code": "draft_closed", "message": "该草稿已放弃，只能查看不能修改。"}]
+        )
     else:
         result["source_draft_ref"] = row["draft_ref"]
     return result

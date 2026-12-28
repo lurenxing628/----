@@ -453,11 +453,10 @@ def draft_constraint_issues(
     row_protections: Mapping[str, List[Dict[str, Any]]],
     topology: DraftPredecessorTopology,
     base_issues: Sequence[Dict[str, Any]],
-    piece_issues: Sequence[Dict[str, Any]],
 ) -> Tuple[Tuple[Dict[str, Any], ...], occupancy_constraints.DraftOccupancy, Dict[str, str]]:
     """A trial draft's constraint issues over its live rows (``TrialValidator.row_identities.active_rows``), each
-    reported once: every row's issues and the precedence issues are deduplicated by content with ``base_issues`` and
-    ``piece_issues`` in their order; the occupancy issues come out of the kernel already unique and share no code with
+    reported once: every row's issues and the precedence issues are deduplicated by content with ``base_issues`` in
+    their order; the occupancy issues come out of the kernel already unique and share no code with
     the rest. More occupancy issues than ``MAX_OCCUPANCY_ISSUES`` reject the whole check rather than truncate it.
 
     ``edited`` are this edit's precomputed rows; an unedited planned row's work is the check's
@@ -508,7 +507,6 @@ def draft_constraint_issues(
     )
     occupancy_issues = occupancy.issues(response)
     unique = {
-        content_text(item): item
-        for item in chain(base_issues, check.issues(response), predecessors.issues(response), piece_issues)
+        content_text(item): item for item in chain(base_issues, check.issues(response), predecessors.issues(response))
     }
     return (*unique.values(), *occupancy_issues), occupancy.occupancy, check.material_ready_days

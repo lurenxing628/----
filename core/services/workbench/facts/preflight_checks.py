@@ -23,7 +23,6 @@ from core.models.resource_capabilities import (
     machine_type_index,
     supports_source,
 )
-from core.models.target_quantity import target_quantity
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import issue
 from core.services.material.stage_availability import MaterialReadiness, MaterialRelease
@@ -78,14 +77,14 @@ class ExternalContextVerdicts:
         return verdict
 
     def merged_members(self, operations, batch_part_nos):
-        """单次遍历构建合并外协段成员结论（``(batch_id, group_ref, piece_id)`` -> ``{supplier_id, problem}``），
+        """单次遍历构建合并外协段成员结论（``(batch_id, group_ref)`` -> ``{supplier_id, problem}``），
         按批次真实 ``part_no`` 核对并写入 ``verdict`` 缓存供后续 ``supplier_verdict`` 直接命中。"""
         groups, invalid = {}, set()
         for op in operations:
             row = self.external_contexts.get(op["id"])
             if row is None or row["merge_mode"] != "merged":
                 continue
-            key = (op["batch_id"], row["group_ref"], op["piece_id"])
+            key = (op["batch_id"], row["group_ref"])
             if self.verdict(op["id"], part_no=batch_part_nos[op["batch_id"]], sequence=op["seq"])[1] is not None:
                 invalid.add(key)
                 continue
@@ -101,14 +100,14 @@ class ExternalContextVerdicts:
                 check["problem"] = "合并外协段有成员的周期记录不完整，请先核对整个批次。"
         return groups
 
-    def supplier_verdict(self, members, op_id, *, part_no, sequence, supplier_id, batch_id, piece_id) -> ContextVerdict:
+    def supplier_verdict(self, members, op_id, *, part_no, sequence, supplier_id, batch_id) -> ContextVerdict:
         """在记录本身的结论（``verdict``）上再核对合并外协段的供应商。``members`` 是同一份记录按组建一次的合并外协
         成员索引（``merged_members``）。"""
         result = self.verdict(op_id, part_no=part_no, sequence=sequence)
         if result[1] is not None:
             return result
         context = result[0]
-        problem = merged_supplier_problem(context, supplier_id, members.get((batch_id, context["group_ref"], piece_id)))
+        problem = merged_supplier_problem(context, supplier_id, members.get((batch_id, context["group_ref"])))
         return (None, problem) if problem is not None else result
 
 
@@ -177,8 +176,8 @@ class PreflightChecks:
                 if op[key] is None:
                     gaps.append(issue("hours_missing", label + "未填写；填 0 和不填不是一回事。请到基础资料补填。"))
             if op["setup_us"] is not None and op["unit_us"] is not None:
-                quantity = target_quantity(op["piece_id"], batch["quantity"])[1]
-                if self._quantity_work_us(op, quantity) > DEMAND_US_MAX:
+                quantity = batch["quantity"]
+                if self.internal_work_us(op, quantity) > DEMAND_US_MAX:
                     gaps.append(
                         issue(
                             "hours_exceeded",
@@ -193,13 +192,10 @@ class PreflightChecks:
     def internal_work_us(self, op, batch_quantity: int) -> int:
         """工时已填的自制工序 ``op``（批次数量 ``batch_quantity``）按目标数量的标准工时（排产唯一公式
         ``standard_demand_us``）：资料检查、保留种子复核与链路行占槽共用，同一组工时与目标数量只算一次。"""
-        return self._quantity_work_us(op, target_quantity(op["piece_id"], batch_quantity)[1])
-
-    def _quantity_work_us(self, op, quantity: int) -> int:
-        key = (op["setup_us"], op["unit_us"], quantity)
+        key = (op["setup_us"], op["unit_us"], batch_quantity)
         work_us = self._work_us.get(key)
         if work_us is None:
-            work_us = self._work_us[key] = standard_demand_us(op["setup_us"], op["unit_us"], quantity)
+            work_us = self._work_us[key] = standard_demand_us(op["setup_us"], op["unit_us"], batch_quantity)
         return work_us
 
     def iso_date(self, text: Optional[str]) -> Optional[date]:
@@ -221,7 +217,6 @@ class PreflightChecks:
             batch["part_no"],
             op["seq"],
             op["batch_id"],
-            op["piece_id"],
             op["supplier_id"],
             op["op_type_id"],
             op["ext_us"],
@@ -241,7 +236,6 @@ class PreflightChecks:
             sequence=op["seq"],
             supplier_id=op["supplier_id"],
             batch_id=op["batch_id"],
-            piece_id=op["piece_id"],
         )
         if problem:
             gaps.append(issue("external_context_invalid", problem))
@@ -254,13 +248,13 @@ class PreflightChecks:
         self._external_fields_cache[key] = result
         return result
 
-    def external_context(self, op_id, *, part_no, sequence, supplier_id, batch_id, piece_id) -> ContextVerdict:
+    def external_context(self, op_id, *, part_no, sequence, supplier_id, batch_id) -> ContextVerdict:
         """一道外协工序的冻结周期记录核对（``ContextVerdict``）。
 
         即这份快照的 ``context_verdicts.supplier_verdict``（成员索引取 ``external_members``）。结论由工序编号与传入的
-        零件号、工序号、供应商、批次、分件决定，按它们在这份快照里只核对一次：排产检查逐行核对的结论就是受理组装排产输入
+        零件号、工序号、供应商、批次决定，按它们在这份快照里只核对一次：排产检查逐行核对的结论就是受理组装排产输入
         （``input_external.verified_external_contexts``）拿到的冻结记录；试调草稿的原始行与现场行不同时各有各的结论。"""
-        key = (op_id, part_no, sequence, supplier_id, batch_id, piece_id)
+        key = (op_id, part_no, sequence, supplier_id, batch_id)
         verdict = self._external_verdicts.get(key)
         if verdict is None:
             verdict = self._external_verdicts[key] = self.context_verdicts.supplier_verdict(
@@ -270,7 +264,6 @@ class PreflightChecks:
                 sequence=sequence,
                 supplier_id=supplier_id,
                 batch_id=batch_id,
-                piece_id=piece_id,
             )
         return verdict
 

@@ -2,11 +2,11 @@
 
 from copy import deepcopy
 from datetime import datetime
-from typing import Any, Dict, List, Optional, overload
+from typing import Any, Dict, List, Optional, Tuple, overload
 
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_preflight import preflight_window
-from core.models.workbench_run_receipt import FailedReceipt, PersistedReceipt
+from core.models.workbench_run_receipt import PersistedReceipt
 from core.shared.local_datetime import datetime_to_us
 
 from .archived_calendar import CALENDAR_TABLES, ArchivedCalendar, captured_calendar_tables
@@ -53,11 +53,11 @@ from .delay_diagnosis_sources import (
     register_run_candidate_delay,
     register_run_official_delay,
     run_delivery_and_diagnosis_frame,
-    run_process_relations,
 )
 from .delivery_projection import DeliveryRequest
+from .gantt_graph import frozen_process_relations
 from .preflight_dependencies import material_deferred_reasons
-from .preparation_projection import ALLOCATIONS, preparation_summary
+from .preparation_projection import preparation_summary
 from .resource_intervals import KINDS, resource_cohort
 from .run_history_projection import scope_summary
 from .run_impacts import RunImpactAdmission
@@ -101,13 +101,13 @@ class _Members:
         return {"membership_kind": kind, "membership_index": sets[values]}
 
     @overload
-    def encode(self, value: Dict[str, Any], parent: Optional[str] = None) -> Dict[str, Any]: ...
+    def encode(self, value: Dict[str, Any]) -> Dict[str, Any]: ...
     @overload
-    def encode(self, value: List[Any], parent: Optional[str] = None) -> List[Any]: ...
+    def encode(self, value: List[Any]) -> List[Any]: ...
     @overload
-    def encode(self, value: Any, parent: Optional[str] = None) -> Any: ...
+    def encode(self, value: Any) -> Any: ...
 
-    def encode(self, value: Any, parent: Optional[str] = None) -> Any:
+    def encode(self, value: Any) -> Any:
         if type(value) is list:
             return [self.encode(item) for item in value]
         if type(value) is not dict:
@@ -116,12 +116,12 @@ class _Members:
         for field, item in value.items():
             if field in _MEMBERLESS_FIELDS:
                 result[field] = item
-            elif type(item) is list and (field in OPERATION_MEMBERS or parent == "coverage" and field in ALLOCATIONS):
+            elif type(item) is list and field in OPERATION_MEMBERS:
                 result[field] = self.member(item, "operation")
             elif type(item) is list and field in BATCH_MEMBERS:
                 result[field] = self.member(item, "batch")
             else:
-                result[field] = self.encode(item, field)
+                result[field] = self.encode(item)
         return result
 
 
@@ -389,12 +389,11 @@ def _official_projection(run, facts, disposition, official, refs, batch_refs, cl
     return (
         {
             "identity": official["identity"],
-            "source_states": official["source_states"],
             "operation_refs": sorted({row["operation_ref"] for row in tasks}),
             "deferred_operation_refs": sorted(official_deferred),
             "core_metrics": values,
             "coverage": coverage,
-            "preparation": preparation_summary(prepared, available=available),
+            "preparation": preparation_summary(prepared, available=available, include_coverage=False),
             "completion": completion,
             "delivery": delivery,
             "resource_views": _resource_views(selected, tasks, selected_occ, occ_tasks, occ_intervals),
@@ -490,17 +489,6 @@ def _persisted_header(receipt: PersistedReceipt, candidates):
         "error": None,
         "candidates": manifest,
         "selection": receipt.selection,
-    }
-
-
-def failure_header(receipt: FailedReceipt):
-    """A failed or interrupted run's header; the rest of its read model stays as admitted."""
-    return {
-        "state": receipt.state,
-        "result_persisted": False,
-        "error": receipt.error,
-        "candidates": [],
-        "selection": None,
     }
 
 
@@ -607,12 +595,23 @@ def _build_candidate_bundle(
     raw_model = {
         "candidate_ref": ref,
         "summary": summary,
-        "preparation": preparation_summary(prepared),
+        "preparation": preparation_summary(prepared, include_coverage=False),
         "completion": completion,
         "arrangements": _arrangements(tasks, cand_actual_occ),
         "occupancy": occupancy,
     }
     return pack, raw_model, cand_side_batches, cand_side_ops
+
+
+def _remap_row_refs(value: Any, row_ref_map: Dict[str, str]) -> Any:
+    """Remap canonical candidate ``row_ref``s inside a stored delay diagnosis to a sibling candidate's own ``row_ref``s."""
+    if type(value) is str:
+        return row_ref_map.get(value, value)
+    if type(value) is list:
+        return [_remap_row_refs(item, row_ref_map) for item in value]
+    if type(value) is dict:
+        return {k: _remap_row_refs(v, row_ref_map) for k, v in value.items()}
+    return value
 
 
 def build_decision_read_models(
@@ -709,57 +708,67 @@ def build_decision_read_models(
     key_by_ref = facts.archived_capture.entity_keys_by_ref
     defer_reason_by_op_id = material_deferred_reasons(disposition.values(), run_input.settings)
     anchor_us = datetime_to_us(run_input.dates.start)
-    relations_cache = run_process_relations(facts)
+    relations = frozen_process_relations(facts.tables["BatchOperations"], facts.operation_refs)
     efforts_by_cand: Dict[str, Dict[str, Any]] = {}
+    canonical_by_side: Dict[str, str] = {}
+    canonical_delivery: Dict[str, Tuple[List[int], int]] = {}
+    canonical_rows_by_op: Dict[str, Dict[str, str]] = {}
     for candidate in candidates:
         cand_ref = candidate["candidate_ref"]
         packet = prepared_candidates[cand_ref]
+        canonical_ref = packet.get("canonical_ref") or cand_ref
+        canonical_by_side[cand_ref] = canonical_ref
         tasks, segments_by_row = project_candidate_bundle_tasks(
             packet["raw_tasks"], facts, packet["intervals"], cand_history_refs
         )
-        indices = admit_decision_delivery(
-            request,
-            facts,
-            tasks,
-            batch_refs,
-            deferred_refs=deferred,
-            incomplete_batch_ids=frozenset(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]),
-            intervals=packet["intervals"],
-            closed_out=closed_out,
-            actual_refs=actual_refs,
-        )
         cand_efforts = {item["operation_ref"]: item for item in receipt.operation_effort["by_candidate"][cand_ref]}
         efforts_by_cand[cand_ref] = cand_efforts
-        register_run_candidate_delay(
-            diag_request,
-            facts=facts,
-            settings=run_input.settings,
-            anchor_us=anchor_us,
-            tasks=tasks,
-            intervals=packet["intervals"],
-            segments_by_row=segments_by_row,
-            batch_indices=dict(zip(batch_refs, indices)),
-            disposition=disposition,
-            deferred_refs=deferred,
-            actual_refs=actual_refs,
-            closed_out_refs=closed_out_refs,
-            closed_out_actuals_by_batch=closed_out_actuals_by_batch,
-            occupied_by_op=cand_occupied_by_op,
-            efforts_by_op=cand_efforts,
-            relations_cache=relations_cache,
-            key_by_ref=key_by_ref,
-            defer_reason_by_op_id=defer_reason_by_op_id,
-        )
-        admitted.append((candidate, packet, tasks, segments_by_row, indices, request.summary(indices)))
+        if canonical_ref not in canonical_delivery:
+            indices = admit_decision_delivery(
+                request,
+                facts,
+                tasks,
+                batch_refs,
+                deferred_refs=deferred,
+                incomplete_batch_ids=frozenset(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]),
+                intervals=packet["intervals"],
+                closed_out=closed_out,
+                actual_refs=actual_refs,
+            )
+            register_run_candidate_delay(
+                diag_request,
+                facts=facts,
+                settings=run_input.settings,
+                anchor_us=anchor_us,
+                tasks=tasks,
+                intervals=packet["intervals"],
+                segments_by_row=segments_by_row,
+                batch_indices=dict(zip(batch_refs, indices)),
+                disposition=disposition,
+                deferred_refs=deferred,
+                actual_refs=actual_refs,
+                closed_out_refs=closed_out_refs,
+                closed_out_actuals_by_batch=closed_out_actuals_by_batch,
+                occupied_by_op=cand_occupied_by_op,
+                efforts_by_op=cand_efforts,
+                relations=relations,
+                key_by_ref=key_by_ref,
+                defer_reason_by_op_id=defer_reason_by_op_id,
+            )
+            group = request.summary(indices)
+            canonical_delivery[canonical_ref] = (indices, group)
+            canonical_rows_by_op[canonical_ref] = {task["operation_ref"]: task["row_ref"] for task in tasks}
+        else:
+            indices, group = canonical_delivery[canonical_ref]
+        admitted.append((candidate, packet, tasks, segments_by_row, indices, group))
     impacts = RunImpactAdmission(
         request,
         facts,
         batch_refs=batch_refs,
         official_available=off_avail,
         official_rows=official["delivery"],
-        official_tasks=off_tasks,
-        official_intervals=off_intervals,
         candidate_indices={candidate["candidate_ref"]: indices for candidate, _, _, _, indices, _group in admitted},
+        canonical_by_side=canonical_by_side,
     )
     delivery, diagnosis = run_delivery_and_diagnosis_frame(
         request, diag_request, calendar_encoder=archived_cal.calendar_encoder()
@@ -768,10 +777,20 @@ def build_decision_read_models(
     candidate_packs, raw_candidate_models = [], []
     for candidate, packet, tasks, segments_by_row, indices, group in admitted:
         cand_ref = candidate["candidate_ref"]
+        canonical_ref = canonical_by_side[cand_ref]
+        row_ref_map: Optional[Dict[str, str]] = None
+        if cand_ref != canonical_ref:
+            canon_rows = canonical_rows_by_op[canonical_ref]
+            row_ref_map = {
+                canon_rows[task["operation_ref"]]: task["row_ref"]
+                for task in tasks
+                if task["operation_ref"] in canon_rows
+            }
         cand_delivery_rows = []
         for idx in indices:
             row = delivery.row(idx)
-            row["delay_diagnosis"] = diagnosis.stored(idx)
+            stored_diag = diagnosis.stored(idx)
+            row["delay_diagnosis"] = _remap_row_refs(stored_diag, row_ref_map) if row_ref_map else stored_diag
             cand_delivery_rows.append(row)
         pack, raw_model, c_batches, c_ops = _build_candidate_bundle(
             candidate,
@@ -815,7 +834,13 @@ def build_decision_read_models(
         },
     }
     off_cohorts, cand_cohorts_by_ref = precompute_default_resource_cohorts(
-        archived_cal, context["resources"], start, end, off_pack, candidate_packs
+        archived_cal,
+        context["resources"],
+        start,
+        end,
+        off_pack,
+        candidate_packs,
+        canonical_by_side=canonical_by_side,
     )
 
     updated_official = {**official, "default_resource_cohorts": members.encode(off_cohorts)}

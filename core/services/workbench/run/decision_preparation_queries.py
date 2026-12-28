@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.models.content import read_stored_json
+from core.models.duration import HOUR_US
 from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION
 from core.models.workbench_run_candidate import reference, reject
 from core.services.workbench.facts.arrangement_segments import arrangement_resource_refs
@@ -14,7 +15,7 @@ from core.shared.pagination import page_dict
 
 from .decision_impact import drill_target
 from .decision_queries import public_decision_effort, saved_batch_options
-from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
 PREPARATION_SORTS = ("sequence", "batch_id", "after_setup_hours", "after_required_hours", "setup_delta_hours")
@@ -132,7 +133,6 @@ def _materialize_prep_row(source, row, window_bounds, *, include_drill: bool):
                 "part_label",
                 "sequence",
                 "process_label",
-                "piece_id",
             )
         },
         "batch_id": cat["batch_label"],
@@ -218,25 +218,11 @@ def _requirement_resource_refs(items) -> Set[str]:
     return refs
 
 
-def _collect_preparation_resource_refs(section, options, selected_machine, items, summary):
-    refs = _option_resource_refs(options, selected_machine)
-    if section == "preparation":
-        refs |= _requirement_resource_refs(items)
-    else:
-        for item in items:
-            refs.add(item["machine_ref"])
-        for side_key in ("before", "after"):
-            for issue in summary[side_key]["issues"]:
-                if issue["code"] == "arrangement_conflict":
-                    refs.add(issue["machine_ref"])
-    return refs
-
-
 @dataclass(frozen=True)
 class PreparationPage:
-    """One preparation or changeover page read inside the snapshot: its filter options and, for requirements, the
-    page's rows materialized from their saved comparison rows; changeover events are sliced after the snapshot from
-    both sides' saved sequences the read step took out."""
+    """One preparation or changeover page read inside the snapshot: its filter options, prefetched resource business
+    codes and, for requirements, the page's rows materialized from their saved comparison rows; changeover events are
+    sliced after the snapshot from both sides' saved sequences the read step took out."""
 
     selected_machine: Optional[Dict[str, Any]]
     page: int
@@ -244,6 +230,7 @@ class PreparationPage:
     options: Dict[str, Any]
     #: The requirement page's rows and their filtered total; None on the changeover tab.
     requirements: Optional[Tuple[List[Dict[str, Any]], int]]
+    resource_business_codes: Dict[str, str]
 
 
 def read_preparation_page(
@@ -276,8 +263,8 @@ def read_preparation_page(
         # Every changeover event and arrangement conflict runs on a machine of the options (``occupied_machines``).
         for key in ("reference", source.selected_ref):
             source.materialize_changeovers(key)
-    source.resource_business_codes(refs)
-    return PreparationPage(selected_machine, page, size, options, requirements)
+    resource_business_codes = source.resource_business_codes(refs)
+    return PreparationPage(selected_machine, page, size, options, requirements, resource_business_codes)
 
 
 def preparation_details(source, filters, prepared: PreparationPage):
@@ -291,7 +278,6 @@ def preparation_details(source, filters, prepared: PreparationPage):
         projection = source.preparation
         items, total = prepared.requirements
     summary = projection.public_summary()
-    resource_refs = _collect_preparation_resource_refs(section, options, selected_machine, items, summary)
     return {
         "run_ref": source.run["run_ref"],
         "scope": source.scope,
@@ -304,8 +290,90 @@ def preparation_details(source, filters, prepared: PreparationPage):
         "page": page_dict(page, size, total, has_more=offset + size < total),
         "summary": summary,
         "metric_version": METRIC_VERSION if section == "preparation" else CHANGEOVER_METRIC_VERSION,
-        "resource_business_codes": source.resource_business_codes(resource_refs),
+        "resource_business_codes": prepared.resource_business_codes,
     }
+
+
+def _hours_to_exact_us(hours: Optional[float]) -> Optional[int]:
+    return None if hours is None else round(hours * HOUR_US)
+
+
+def preparation_export_items_from_operations(source, op_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Derive preparation export rows directly from already-decoded ``export_operations`` items when both sheets cover
+    the exact same operation set in identical order, avoiding a second SQL query and 5x JSON decode per operation."""
+    formal = source.comparison_mode == "admission_official"
+    unarranged_refs = [
+        row["operation_ref"] for row in op_items if row["after"] is None or (not formal and row["before"] is None)
+    ]
+    labels_by_ref = source.operation_labels(unarranged_refs) if unarranged_refs else {}
+    result = []
+    for row in op_items:
+        ref = row["operation_ref"]
+        before_seg, after_seg = row["before"], row["after"]
+        before_effort, after_effort = row["runtime_effort"]["before"], row["runtime_effort"]["after"]
+        saved_machine = labels_by_ref[ref]["saved_machine"] if ref in labels_by_ref else None
+        if before_seg is not None:
+            before_machine, before_basis = before_seg["machine"], "saved_arrangement"
+            before_arr = {field: before_seg[field] for field in _PREP_ARR_FIELDS}
+        else:
+            before_machine = None if formal else saved_machine
+            before_basis = "admission_requirement" if before_machine is not None else None
+            before_arr = None
+        if after_seg is not None:
+            after_machine, after_basis = after_seg["machine"], "saved_arrangement"
+            after_arr = {field: after_seg[field] for field in _PREP_ARR_FIELDS}
+        else:
+            after_machine = saved_machine
+            after_basis = "admission_requirement" if after_machine is not None else None
+            after_arr = None
+        deltas = {
+            name + "_hours": public_preparation_delta(
+                preparation_delta(
+                    {
+                        "value": _hours_to_exact_us(after_effort[name + "_hours"]),
+                        "total_count": 1,
+                        "covered_operation_refs": [ref],
+                    },
+                    {
+                        "value": _hours_to_exact_us(before_effort[name + "_hours"]),
+                        "total_count": 1,
+                        "covered_operation_refs": [ref],
+                    },
+                )
+            )
+            for name in _PREP_HOURS
+        }
+        result.append(
+            {
+                **{
+                    field: row[field]
+                    for field in (
+                        "operation_ref",
+                        "batch_ref",
+                        "batch_label",
+                        "part_label",
+                        "sequence",
+                        "process_label",
+                    )
+                },
+                "batch_id": row["batch_label"],
+                "before": {
+                    **before_effort,
+                    "machine": before_machine,
+                    "machine_basis": before_basis,
+                    "arrangement": before_arr,
+                },
+                "after": {
+                    **after_effort,
+                    "machine": after_machine,
+                    "machine_basis": after_basis,
+                    "arrangement": after_arr,
+                },
+                "deltas": deltas,
+                "data_gaps": row["data_gaps"],
+            }
+        )
+    return result
 
 
 def preparation_export_items(source, filters):
@@ -326,7 +394,6 @@ def load_preparation_details(
     conn,
     run_ref,
     *,
-    bind_snapshot,
     filters,
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
@@ -336,6 +403,5 @@ def load_preparation_details(
     selected_machine = admit_preparation_filters(
         source, filters, preload_full_official=filters["section"] == "preparation"
     )
-    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
     prepared = read_preparation_page(source, filters, selected_machine=selected_machine, page=page, size=size)
-    return sealed_load(source, snapshot, preparation_details, filters, prepared)
+    return sealed_load(source, source.scope, preparation_details, filters, prepared)

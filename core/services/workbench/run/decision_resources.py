@@ -18,7 +18,7 @@ from core.shared.strict_parse import finite_float
 
 from .decision_queries import parse_page
 from .decision_resource_engine import KINDS
-from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
 SORTS = (
@@ -575,7 +575,6 @@ def load_resource_details(
     conn,
     run_ref,
     *,
-    bind_snapshot,
     admitted_filters: AdmittedResourceFilters,
     admitted_query: AdmittedDecisionQuery,
     focus_window: Optional[Tuple[datetime, datetime]],
@@ -594,11 +593,10 @@ def load_resource_details(
         admitted_filters.filters, resolved_focus, heatmap_page=heatmap_page, heatmap_size=heatmap_size
     )
     selected_resource = admit_resource_target(source, admitted_filters, preload_full_official=True)
-    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
     materialize_resource_details(source, filters, selected_resource)
     return sealed_load(
         source,
-        snapshot,
+        source.scope,
         resource_details,
         filters,
         view,

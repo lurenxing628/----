@@ -1,4 +1,4 @@
-"""Versioned immutable Singleflight + pure encoded-byte LRU + bounded global snapshot slots for workbench reads."""
+"""Pure encoded-byte LRU and bounded global snapshot slots for versioned workbench reads."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from typing import (
     Dict,
     Generic,
     Hashable,
-    List,
     NamedTuple,
     Optional,
     Protocol,
@@ -27,7 +26,6 @@ from typing import OrderedDict as OrderedDictType
 
 from flask import Flask
 
-from core.errors import AppError, BusinessError, ValidationError
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_json import canonical_json
 from web.runtime_host import REQUEST_LIFECYCLE_EXTENSION
@@ -36,16 +34,15 @@ if TYPE_CHECKING:
     from web.bootstrap.workbench_request_lifecycle_state import WorkbenchRequestLifecycle
     from web.routes.workbench.read_budget import ReadBudget
 
-DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_BYTES = 96 * 1024 * 1024
 DEFAULT_MAX_ENTRY_BYTES = 24 * 1024 * 1024
 DEFAULT_MAX_ENTRIES = 2048
-DEFAULT_MAX_SNAPSHOT_SLOTS = 8
+DEFAULT_MAX_SNAPSHOT_SLOTS = 24
 
 _CACHE_EXTENSION = "aps_workbench_read_cache"
 _MOUNT_LOCK = threading.Lock()
 _MISSING = object()
 _CACHED_VALUE_TOKEN = object()
-_SUPERSEDED_MESSAGE = "筛选条件已更新，前一次读取已取消。"
 
 _STORAGE_ENCODED_BYTES = "encoded_bytes"
 _STORAGE_STRUCTURED_SNAPSHOT = "structured_snapshot"
@@ -96,15 +93,6 @@ def _bounded_key_byte_count(value: Any, *, limit: int) -> int:
     return 32
 
 
-class PrivateRequestAbort(Exception):
-    """Signal a request-private abort (e.g. stale snapshot token) without poisoning same-wave waiters: they retry under
-    the binding the leader published and the key it read."""
-
-    def __init__(self, exc: BaseException) -> None:
-        super().__init__()
-        self.exc = exc
-
-
 @dataclass(frozen=True)
 class CachedValue(Generic[_ValT]):
     """Typed cache residency descriptor. Construct only via ``encoded_bytes``, ``structured_snapshot``, or ``wave_only``."""
@@ -150,7 +138,6 @@ class CachedValue(Generic[_ValT]):
         cls,
         payload: _ValT,
         *,
-        store_key: Optional[Hashable] = None,
         run_defaults: Optional[Tuple[Optional[str], ...]] = None,
         version_key: Optional[Hashable] = None,
     ) -> CachedValue[_ValT]:
@@ -162,7 +149,6 @@ class CachedValue(Generic[_ValT]):
         return cls(
             payload=payload,
             storage=_STORAGE_STRUCTURED_SNAPSHOT,
-            store_key=store_key,
             run_defaults=run_defaults,
             version_key=version_key,
             _token=_CACHED_VALUE_TOKEN,
@@ -170,7 +156,7 @@ class CachedValue(Generic[_ValT]):
 
     @classmethod
     def wave_only(cls, payload: _ValT) -> CachedValue[_ValT]:
-        """Share only across the current Singleflight wave; never stored in byte pool or snapshot slots."""
+        """Return only to the current caller; never stored in the byte pool or snapshot slots."""
         return cls(
             payload=payload,
             storage=_STORAGE_WAVE_ONLY,
@@ -180,7 +166,7 @@ class CachedValue(Generic[_ValT]):
 
 @dataclass(frozen=True)
 class CachedRejection:
-    """Immutable deterministic business rejection shared only across the same Singleflight wave."""
+    """Immutable deterministic business rejection stored on a cached snapshot entry without retaining tracebacks."""
 
     code: str
     message: str
@@ -213,35 +199,6 @@ class CachedRejection:
         )
 
 
-def _make_error_factory(exc: BaseException) -> Callable[[], BaseException]:
-    """Capture an immutable failure payload so every same-wave waiter raises a fresh exception without stacking tracebacks."""
-    if isinstance(exc, WorkbenchCommandRejected):
-        return CachedRejection.from_exception(exc).to_exception
-    if isinstance(exc, ValidationError):
-        message = exc.message
-        field_name = exc.field
-        return lambda: ValidationError(message, field=field_name)
-    if isinstance(exc, BusinessError):
-        code = exc.code
-        message = exc.message
-        return lambda: BusinessError(code=code, message=message)
-    if isinstance(exc, AppError):
-        code = exc.code
-        message = exc.message
-        return lambda: AppError(code=code, message=message)
-    exc_type = type(exc)
-    args = exc.args
-    message = str(exc)
-
-    def _build_generic() -> BaseException:
-        try:
-            return exc_type(*args)
-        except TypeError:
-            return RuntimeError(message)
-
-    return _build_generic
-
-
 class _CacheItem(NamedTuple):
     payload: Any
     size_bytes: int
@@ -260,20 +217,8 @@ class _PreparedStore(NamedTuple):
     run_defaults: Optional[Tuple[Optional[str], ...]] = None
 
 
-class _Flight:
-    __slots__ = ("event", "value", "error_factory", "aborted", "binding_fact", "actual_key")
-
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.value: Any = None
-        self.error_factory: Optional[Callable[[], BaseException]] = None
-        self.aborted: bool = False
-        self.binding_fact: Any = None
-        self.actual_key: Optional[Hashable] = None
-
-
 class WorkbenchReadCache:
-    """Singleflight deduplication over a pure encoded-byte LRU and bounded global structured snapshot slots."""
+    """Pure encoded-byte LRU and bounded global structured snapshot slots for versioned workbench reads."""
 
     def __init__(
         self,
@@ -292,7 +237,6 @@ class WorkbenchReadCache:
         self._snapshots: OrderedDictType[Hashable, _SnapshotItem] = OrderedDict()
         self._run_defaults: Dict[Hashable, Tuple[Optional[str], ...]] = {}
         self._version_entry_counts: Dict[Hashable, int] = {}
-        self._inflight: Dict[Hashable, _Flight] = {}
         self._total_bytes = 0
         self._sealed = False
 
@@ -358,13 +302,22 @@ class WorkbenchReadCache:
             self._put_prepared_locked(prepared)
             return True
 
-    def _get_lru_locked(self, key: Hashable) -> Any:
+    def _get_lru_locked(
+        self,
+        key: Hashable,
+        *,
+        accept_hit: Optional[Callable[[Any], bool]] = None,
+    ) -> Any:
         item = self._entries.get(key)
         if item is not None:
+            if accept_hit is not None and not accept_hit(item.payload):
+                return _MISSING
             self._entries.move_to_end(key)
             return item.payload
         snap = self._snapshots.get(key)
         if snap is not None:
+            if accept_hit is not None and not accept_hit(snap.payload):
+                return _MISSING
             self._snapshots.move_to_end(key)
             return snap.payload
         return _MISSING
@@ -433,32 +386,6 @@ class WorkbenchReadCache:
         self._entries[key] = item
         self._total_bytes += item.size_bytes
 
-    def _finish_flights(
-        self,
-        claimed: List[Tuple[Hashable, _Flight]],
-        *,
-        value: Any = _MISSING,
-        error_factory: Optional[Callable[[], BaseException]] = None,
-        aborted: bool = False,
-        binding_fact: Any = None,
-        actual_key: Optional[Hashable],
-        prepared_store: Optional[_PreparedStore] = None,
-    ) -> None:
-        with self._lock:
-            if prepared_store is not None:
-                self._put_prepared_locked(prepared_store)
-            for key, flight in claimed:
-                flight.binding_fact = binding_fact
-                flight.actual_key = actual_key
-                if aborted:
-                    flight.aborted = True
-                elif value is not _MISSING:
-                    flight.value = value
-                else:
-                    flight.error_factory = error_factory
-                del self._inflight[key]
-                flight.event.set()
-
     def get_or_compute(
         self,
         probe_key: Hashable,
@@ -466,167 +393,38 @@ class WorkbenchReadCache:
         slot_budget: ReadBudget,
         open_snapshot: Callable[[], ContextManager[_CtxT]],
         read_actual_key: Callable[[_CtxT], Hashable],
-        load: Callable[[_CtxT, Callable[[Any], Any]], _LoadedT],
+        load: Callable[[_CtxT], _LoadedT],
         project: Callable[[_LoadedT], _RawT],
         encode: Callable[[_RawT], CachedValue[_ValT]],
-        admit_binding: Optional[Callable[[Any], Any]] = None,
-        lane: Optional[str] = None,
-        lane_seq: Optional[int] = None,
+        accept_hit: Optional[Callable[[_ValT], bool]] = None,
     ) -> _ValT:
         """``load`` reads and materializes its facts inside ``open_snapshot()``; ``project`` turns them into the
         response with the snapshot closed but the read slot held; ``encode`` runs after the slot is released."""
-        if lane:
-            if lane_seq is None:
-                effective_seq: Optional[int] = slot_budget.register_lane(lane)
-            else:
-                effective_seq = lane_seq
-                if slot_budget.is_lane_superseded(lane, effective_seq):
-                    raise WorkbenchCommandRejected("request_superseded", _SUPERSEDED_MESSAGE, 499)
-        else:
-            effective_seq = None
-        while True:
+        with self._lock:
+            hit = self._get_lru_locked(probe_key, accept_hit=accept_hit)
+            if hit is not _MISSING:
+                return hit
+
+        with slot_budget.slot():
+            with open_snapshot() as ctx:
+                actual_key = read_actual_key(ctx)
+                if actual_key != probe_key:
+                    with self._lock:
+                        hit = self._get_lru_locked(actual_key, accept_hit=accept_hit)
+                        if hit is not _MISSING:
+                            return hit
+                loaded = load(ctx)
+            raw_result = project(loaded)
+            del loaded
+
+        cached = encode(raw_result)
+        del raw_result
+        resolved_store_key = actual_key if cached.store_key is None else cached.store_key
+        prepared_store = self._prepare_entry(resolved_store_key, cached)
+        if prepared_store is not None:
             with self._lock:
-                hit = self._get_lru_locked(probe_key)
-                if hit is not _MISSING:
-                    return hit
-                existing = self._inflight.get(probe_key)
-                if existing is None:
-                    probe_flight = _Flight()
-                    self._inflight[probe_key] = probe_flight
-                    is_leader = True
-                else:
-                    probe_flight = existing
-                    is_leader = False
-
-            if not is_leader:
-                probe_flight.event.wait()
-                if admit_binding is not None and probe_flight.binding_fact is not None:
-                    admit_binding(probe_flight.binding_fact)
-                if probe_flight.aborted:
-                    if lane and slot_budget.is_lane_superseded(lane, effective_seq):
-                        raise WorkbenchCommandRejected("request_superseded", _SUPERSEDED_MESSAGE, 499)
-                    if probe_flight.actual_key is not None:
-                        probe_key = probe_flight.actual_key
-                    continue
-                if probe_flight.error_factory is not None:
-                    raise probe_flight.error_factory()
-                return probe_flight.value
-
-            claimed: List[Tuple[Hashable, _Flight]] = [(probe_key, probe_flight)]
-            actual_key: Hashable = probe_key
-            wait_flight: Optional[_Flight] = None
-            lru_hit: Any = _MISSING
-            loaded: Any = _MISSING
-            raw_result: Any = _MISSING
-            published_binding: Any = None
-
-            def publish_binding(fact: Any) -> Any:
-                nonlocal published_binding
-                published_binding = fact
-                if admit_binding is None:
-                    return None
-                try:
-                    return admit_binding(fact)
-                except WorkbenchCommandRejected as exc:
-                    raise PrivateRequestAbort(exc) from None
-
-            try:
-                slot_cm = slot_budget.slot(lane=lane, lane_seq=effective_seq) if lane else slot_budget.slot()
-                try:
-                    with slot_cm:
-                        with open_snapshot() as ctx:
-                            actual_key = read_actual_key(ctx)
-                            if actual_key != probe_key:
-                                with self._lock:
-                                    hit = self._get_lru_locked(actual_key)
-                                    if hit is not _MISSING:
-                                        lru_hit = hit
-                                    else:
-                                        other = self._inflight.get(actual_key)
-                                        if other is not None:
-                                            wait_flight = other
-                                        else:
-                                            actual_flight = _Flight()
-                                            self._inflight[actual_key] = actual_flight
-                                            claimed.append((actual_key, actual_flight))
-                            if lru_hit is _MISSING and wait_flight is None:
-                                loaded = load(ctx, publish_binding)
-                        if loaded is not _MISSING:
-                            raw_result = project(loaded)
-                            loaded = _MISSING
-                except WorkbenchCommandRejected as exc:
-                    if exc.code == "request_superseded":
-                        raise PrivateRequestAbort(exc) from None
-                    raise
-
-                if lru_hit is not _MISSING:
-                    self._finish_flights(claimed, value=lru_hit, actual_key=actual_key)
-                    return lru_hit
-
-                if wait_flight is not None:
-                    wait_flight.event.wait()
-                    next_key = wait_flight.actual_key if wait_flight.actual_key is not None else actual_key
-                    if wait_flight.aborted:
-                        self._finish_flights(
-                            claimed,
-                            aborted=True,
-                            binding_fact=wait_flight.binding_fact,
-                            actual_key=next_key,
-                        )
-                    elif wait_flight.error_factory is not None:
-                        self._finish_flights(
-                            claimed,
-                            error_factory=wait_flight.error_factory,
-                            binding_fact=wait_flight.binding_fact,
-                            actual_key=wait_flight.actual_key,
-                        )
-                    else:
-                        self._finish_flights(
-                            claimed,
-                            value=wait_flight.value,
-                            binding_fact=wait_flight.binding_fact,
-                            actual_key=wait_flight.actual_key,
-                        )
-                else:
-                    cached = encode(raw_result)
-                    raw_result = _MISSING
-                    resolved_store_key = actual_key if cached.store_key is None else cached.store_key
-                    prepared_store = self._prepare_entry(resolved_store_key, cached)
-                    self._finish_flights(
-                        claimed,
-                        value=cached.payload,
-                        binding_fact=published_binding,
-                        actual_key=actual_key,
-                        prepared_store=prepared_store,
-                    )
-                    return cached.payload
-            except PrivateRequestAbort as abort:
-                self._finish_flights(
-                    claimed,
-                    aborted=True,
-                    binding_fact=published_binding,
-                    actual_key=actual_key,
-                )
-                raise abort.exc from None
-            except BaseException as exc:
-                self._finish_flights(
-                    claimed,
-                    error_factory=_make_error_factory(exc),
-                    binding_fact=published_binding,
-                    actual_key=actual_key,
-                )
-                raise
-
-            if admit_binding is not None and wait_flight.binding_fact is not None:
-                admit_binding(wait_flight.binding_fact)
-            if wait_flight.aborted:
-                if lane and slot_budget.is_lane_superseded(lane, effective_seq):
-                    raise WorkbenchCommandRejected("request_superseded", _SUPERSEDED_MESSAGE, 499)
-                probe_key = wait_flight.actual_key if wait_flight.actual_key is not None else actual_key
-                continue
-            if wait_flight.error_factory is not None:
-                raise wait_flight.error_factory()
-            return wait_flight.value
+                self._put_prepared_locked(prepared_store)
+        return cached.payload
 
 
 class OfficialVersionDeliveryCache:
@@ -642,6 +440,21 @@ class OfficialVersionDeliveryCache:
 
     def put_official_delivery(self, version: int, data: bytes) -> None:
         self._cache.put_encoded_bytes(("official_version_delivery", int(version)), data)
+
+
+class TrialHistoryEntryCache:
+    """Byte-pool adapter for immutable trial-history metric entries; zero core->web import, zero snapshot slots."""
+
+    __slots__ = ("_cache",)
+
+    def __init__(self, cache: WorkbenchReadCache) -> None:
+        self._cache = cache
+
+    def get_trial_entry(self, key: Hashable) -> Optional[bytes]:
+        return self._cache.get_cached(key)
+
+    def put_trial_entry(self, key: Hashable, data: bytes) -> None:
+        self._cache.put_encoded_bytes(key, data)
 
 
 def get_read_cache(app: Flask) -> WorkbenchReadCache:

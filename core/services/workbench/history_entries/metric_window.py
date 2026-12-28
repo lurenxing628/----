@@ -22,10 +22,6 @@ def source_start(packet: HistoryPacket) -> datetime:
     return packet.origin.source.dates.start
 
 
-def history_window_bounds(packet: HistoryPacket) -> LocalWindow:
-    return fixed_history_window(source_start(packet), 7)
-
-
 def resolve_history_window(
     bounds: LocalWindow,
     *,

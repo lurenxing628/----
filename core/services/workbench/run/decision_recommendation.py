@@ -1,10 +1,14 @@
 """Fixed saved recommendation with current-reference business tradeoffs."""
 
+from typing import AbstractSet, Dict, List, Tuple
+
 from core.models.content import read_stored_json
 from core.services.workbench.facts.decision_read_models import us_bounds
+from core.services.workbench.facts.preparation_projection import PREPARATION_METRICS, preparation_delta
 from core.services.workbench.facts.resource_pressure import DEFAULT_PRESSURE_THRESHOLD
 
 from .decision_completion import compact_completion
+from .decision_source import PREPARATION_DRILL_PAGE_SIZE, PreparationTarget
 from .decision_tradeoffs import (
     aggregate_tradeoffs,
     batch_support,
@@ -19,6 +23,8 @@ from .decision_tradeoffs import (
 )
 
 RECOMMENDATION_VERSION = "decision-recommendation-v1"
+#: Preparation delta states that list concrete contributing operations (single switch point for AGY-D26/D27).
+_DRILLABLE_PREPARATION_STATES = ("comparable", "different_coverage")
 
 
 def supporting_delivery_batch_refs(batch_deltas, direction, metric):
@@ -46,11 +52,86 @@ def supporting_delivery_batch_refs(batch_deltas, direction, metric):
     return result
 
 
+def _page_for_position(position: int) -> int:
+    return (position - 1) // PREPARATION_DRILL_PAGE_SIZE + 1
+
+
+def build_preparation_targets(source, candidate_ref: str) -> Dict[str, Tuple[PreparationTarget, ...]]:
+    """Resolve and freeze preparation drill targets for ``candidate_ref`` before ``seal()``:
+    top-3 remaining operations for unplanned/deferred counts (independent of baseline availability or self-comparison)
+    plus top-3 same-direction net microsecond contributors per drillable preparation metric from archived
+    ``covered_operation_refs`` and full-partition ``ROW_NUMBER()`` page positions."""
+    remaining = source.completion.scope(candidate_ref)
+    unplanned_refs = tuple(remaining["unplanned_operation_refs"][:3])
+    deferred_refs = tuple(remaining["deferred_operation_refs"][:3])
+    remaining_needed = set(unplanned_refs) | set(deferred_refs)
+
+    active_metrics: List[Tuple[str, str, int, AbstractSet[str], AbstractSet[str]]] = []
+    metric_needed = set()
+    if source.baseline["state"] == "available" and source.computation_key(candidate_ref) != source.computation_key(
+        "reference"
+    ):
+        before_metrics = source.preparation.metrics("reference")
+        after_metrics = source.preparation.metrics(candidate_ref)
+        for metric_key, _label, field, _group, _common in PREPARATION_METRICS:
+            before_m, after_m = before_metrics[metric_key], after_metrics[metric_key]
+            delta = preparation_delta(after_m, before_m)
+            if delta["state"] not in _DRILLABLE_PREPARATION_STATES or delta["value"] == 0:
+                continue
+            before_members = frozenset(before_m["covered_operation_refs"])
+            after_members = frozenset(after_m["covered_operation_refs"])
+            active_metrics.append((metric_key, field, delta["value"], before_members, after_members))
+            metric_needed.update(before_members)
+            metric_needed.update(after_members)
+
+    needed = sorted(metric_needed | remaining_needed)
+    if not needed:
+        return {}
+    rows = source.repo.preparation_target_rows(
+        source.run["run_ref"],
+        candidate_ref,
+        needed,
+        ref_side_key=source.side_key("reference") if active_metrics else None,
+    )
+
+    def _target(ref: str, side: str) -> PreparationTarget:
+        row = rows[ref]
+        return PreparationTarget(
+            operation_ref=ref,
+            batch_ref=row["batch_ref"],
+            side=side,
+            allocation_state=row["allocation_state"],
+            page=_page_for_position(row["position"]),
+        )
+
+    targets: Dict[str, Tuple[PreparationTarget, ...]] = {}
+    for metric_key, field, total_diff, before_members, after_members in active_metrics:
+        positive = total_diff > 0
+        side = "selected" if positive else "reference"
+        before_key, after_key = "before_" + field, "after_" + field
+        contribs = []
+        for ref in before_members | after_members:
+            row = rows[ref]
+            before_us = row[before_key] if ref in before_members else 0
+            after_us = row[after_key] if ref in after_members else 0
+            diff = after_us - before_us
+            if diff != 0 and (diff > 0) == positive:
+                contribs.append((diff, ref))
+        contribs.sort(key=lambda item: (-abs(item[0]), item[1]))
+        targets[metric_key] = tuple(_target(ref, side) for _diff, ref in contribs[:3])
+    for count_key, refs in (
+        ("unplanned_operation_count", unplanned_refs),
+        ("deferred_operation_count", deferred_refs),
+    ):
+        if refs:
+            targets[count_key] = tuple(_target(ref, "selected") for ref in refs)
+    return targets
+
+
 class RecommendationSupport:
     def __init__(self, source, candidate_ref):
         self.source, self.key = source, candidate_ref
         self._batches = None
-        self._effort_support = None
         self._measured_kinds = set()
 
     def _side(self, side):
@@ -117,52 +198,45 @@ class RecommendationSupport:
             )
         return result
 
+    def _preparation_supports(self, metric_key: str, *, work_scope: str):
+        source, key = self.source, self.key
+        targets = source.preparation_targets(key).get(metric_key, ())
+        if not targets:
+            return []
+        op_labels = source.operation_labels([target.operation_ref for target in targets])
+        return [
+            detail_support(
+                source,
+                key,
+                "preparation",
+                target.operation_ref,
+                "preparation",
+                {
+                    "batch_ref": target.batch_ref,
+                    "allocation_state": target.allocation_state,
+                    "work_scope": work_scope,
+                    "sort": "sequence",
+                    "order": "asc",
+                    "page": target.page,
+                    "size": PREPARATION_DRILL_PAGE_SIZE,
+                },
+                label=format_operation_label(op_labels[target.operation_ref]),
+                side=target.side,
+            )
+            for target in targets
+        ]
+
     def entries(self, definition, delta):
         source, key = self.source, self.key
         name, group = definition["key"], definition["group"]
         if name in ("unplanned_operation_count", "deferred_operation_count"):
-            remaining = source.completion.scope(key)
-            allocation = "unplanned" if name == "unplanned_operation_count" else "deferred"
-            refs = remaining[allocation + "_operation_refs"][:3]
-            op_labels = source.operation_labels(refs)
-            values = [
-                detail_support(
-                    source,
-                    key,
-                    "preparation",
-                    ref,
-                    "preparation",
-                    {
-                        "work_scope": "remaining",
-                        "allocation_state": allocation,
-                        "batch_ref": source.operation_batch_ref(ref),
-                    },
-                    label=format_operation_label(op_labels[ref]),
-                )
-                for ref in refs
-            ]
+            values = self._preparation_supports(name, work_scope="remaining")
         elif group == "delivery":
             values = self.batches(delta["direction"], name)
         elif group == "stability":
             values = [] if delta["selected_value"] == 0 else self.operations(name)
         elif definition["source"] == "runtime_operation_effort":
-            if self._effort_support is None:
-                remaining = source.completion.scope(key)
-                refs = (remaining["unplanned_operation_refs"] + remaining["deferred_operation_refs"])[:3]
-                op_labels = source.operation_labels(refs)
-                self._effort_support = [
-                    detail_support(
-                        source,
-                        key,
-                        "preparation",
-                        ref,
-                        "preparation",
-                        {"work_scope": "remaining", "batch_ref": source.operation_batch_ref(ref)},
-                        label=format_operation_label(op_labels[ref]),
-                    )
-                    for ref in refs
-                ]
-            values = self._effort_support
+            values = self._preparation_supports(name, work_scope="all")
         elif definition["source"] == "archived_changeover_events":
             values = changeover_supports(
                 source, key, definition, delta, self._changeover_events, self._changeover_bounds

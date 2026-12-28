@@ -12,7 +12,11 @@ from core.services.workbench.facts.arrangement_segments import (
 )
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline, invalid_baseline
 from core.services.workbench.facts.candidate_projection import baseline_capture
-from core.services.workbench.facts.candidate_read_source import CandidateReadSource, saved_candidate_catalog
+from core.services.workbench.facts.candidate_read_source import (
+    CandidateReadSource,
+    load_saved_candidate,
+    saved_candidate_catalog,
+)
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import (
     operation_labels,
@@ -21,8 +25,6 @@ from core.services.workbench.facts.candidate_tasks import (
 )
 from core.services.workbench.facts.zero_duration import point_event_dto
 from core.shared.local_datetime import row_interval
-
-from .candidates import load_scoped_candidate
 
 
 def candidate_interval(task, interval):
@@ -155,17 +157,13 @@ class WorkbenchRunCandidateBaselineQueryService:
     def __init__(self, conn):
         self.store = CandidateStore(conn)
 
-    def baseline(self, scope, *, bind_snapshot, continuation: bool):
-        """与候选工作区同一读序（``load_scoped_candidate``）：续读先按归属标量核票，错范围或另一候选的票不再读回执与运行
-        归档；首读直接读完整候选行后签票。对照的基线是运行受理时归档的正式计划，受理后不可改，票据只绑候选与它的运行。"""
+    def baseline(self, scope):
         store = self.store
         with store.snapshot():
-            saved, candidate, snapshot = load_scoped_candidate(
-                store, scope, bind_snapshot=bind_snapshot, continuation=continuation
-            )
+            saved, candidate = load_saved_candidate(store, scope.candidate_ref)
             source = CandidateReadSource.of(saved, candidate, validate_candidate_tasks(store, candidate, saved.facts))
             admission, refs, raw_by_ref = self._source(source)
-            return self._baseline(source, admission, refs, raw_by_ref, scope), snapshot
+            return self._baseline(source, admission, refs, raw_by_ref, scope)
 
     @staticmethod
     def _source(source):

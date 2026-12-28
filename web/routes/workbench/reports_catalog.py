@@ -1,9 +1,9 @@
-"""Four catalog downloads with explicit semantics and snapshot validation."""
+"""Four catalog downloads with explicit semantics and stateless source-stamp validation."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 from flask import current_app, g, request
 
@@ -29,7 +29,7 @@ from core.services.workbench.report.exports import export_table, metadata
 from core.services.workbench.report.facts import WorkbenchReportFacts, project_report_facts
 from core.services.workbench.report.queries import report_export_cohort, report_workspace
 from core.services.workbench.report.review_projection import project_export_rows
-from web.api_responses import encode_json_bytes, query_success_issued_bytes
+from web.api_responses import encode_json_bytes, query_success_bytes
 from web.read_cache import (
     CachedValue,
     OfficialVersionDeliveryCache,
@@ -38,9 +38,16 @@ from web.read_cache import (
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
-from .read_context import DeferredReadSnapshot, page_integer, rebind_read_snapshot
 from .report_request import arguments, download_response
 from .request_json import single_value_arguments
+from .request_params import (
+    current_snapshot_time,
+    format_source_stamp,
+    page_integer,
+    parse_as_of,
+    parse_source_stamp,
+    verify_source_stamp,
+)
 
 
 @dataclass(frozen=True)
@@ -54,7 +61,6 @@ class ReportAnalyticsFactsSnapshot:
     resource_directory: Mapping[str, Any]
     choices: Mapping[str, Any]
     export_row_count: Optional[int]
-    fingerprint: str
     revisions: Mapping[str, int]
 
     def with_scope(self, scope: Any) -> Dict[str, Any]:
@@ -67,7 +73,6 @@ class ReportAnalyticsFactsSnapshot:
             "resource_directory": self.resource_directory,
             "choices": self.choices,
             "export_row_count": self.export_row_count,
-            "fingerprint": self.fingerprint,
             "revisions": self.revisions,
         }
 
@@ -78,7 +83,7 @@ class OverdueCatalogFactsSnapshot:
 
     scope: ReportCatalogScope
     plan: Mapping[str, Any]
-    fingerprint: Mapping[str, Any]
+    revisions: Mapping[str, int]
     raw: Any
     official_by_batch_ref: Mapping[str, Any]
 
@@ -86,7 +91,7 @@ class OverdueCatalogFactsSnapshot:
         return {
             "scope": scope,
             "plan": self.plan,
-            "fingerprint": self.fingerprint,
+            "revisions": self.revisions,
             "raw": self.raw,
             "official_by_batch_ref": self.official_by_batch_ref,
         }
@@ -98,14 +103,14 @@ class ResourceCatalogFactsSnapshot:
 
     scope: ReportCatalogScope
     plan: Mapping[str, Any]
-    fingerprint: Mapping[str, Any]
+    revisions: Mapping[str, int]
     projected: Tuple[Any, ...]
 
     def with_scope(self, scope: ReportCatalogScope) -> Dict[str, Any]:
         return {
             "scope": scope,
             "plan": self.plan,
-            "fingerprint": self.fingerprint,
+            "revisions": self.revisions,
             "projected": self.projected,
         }
 
@@ -116,11 +121,11 @@ ReportCatalogFactsSnapshot = Union[OverdueCatalogFactsSnapshot, ResourceCatalogF
 def cached_report_facts(
     reader: WorkbenchReportFacts,
     scope,
-    snap: DeferredReadSnapshot,
     *,
     include_choices: bool,
+    expected_stamp: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """按来源修订与队列维度缓存时间无关的 ``project_report_facts`` 产物，槽外核验当前请求旧票。"""
+    """按来源修订与队列维度缓存时间无关的 ``project_report_facts`` 产物，并按需核对 ``source_stamp``。"""
     cache = get_read_cache(current_app)
     cohort_key = (
         scope.source,
@@ -134,36 +139,21 @@ def cached_report_facts(
         scope.query.strip().casefold(),
     )
     probe_revs = read_source_revisions(reader.conn, REPORT_SOURCE_KEYS)
+    if expected_stamp is not None:
+        verify_source_stamp(probe_revs, REPORT_SOURCE_KEYS, expected_stamp)
     probe_rev_tuple = tuple(probe_revs[key] for key in REPORT_SOURCE_KEYS)
     probe_key = ("report_analytics_facts", probe_rev_tuple, scope.plan_ref, cohort_key, include_choices)
-
-    token = snap.token
-    admit_binding: Optional[Callable[[Tuple[str, str]], None]] = None
-    if token is not None:
-
-        def _admit_binding(binding_fact: Tuple[str, str]) -> None:
-            resolved_plan_ref, fingerprint = binding_fact
-            rebind_read_snapshot(
-                scope.with_plan_ref(resolved_plan_ref).scope(),
-                fingerprint,
-                token,
-                binding=snap.binding,
-            )
-
-        admit_binding = _admit_binding
 
     def read_actual_key(snapshot) -> Tuple[Any, ...]:
         actual_rev_tuple = tuple(snapshot.revisions[key] for key in REPORT_SOURCE_KEYS)
         return ("report_analytics_facts", actual_rev_tuple, scope.plan_ref, cohort_key, include_choices)
 
-    def load(snapshot, publish_binding: Callable[[Tuple[str, str]], None]):
-        def _bind(bound_scope: Dict[str, Any], fingerprint: str) -> None:
-            publish_binding((bound_scope["plan_ref"], fingerprint))
-
+    def load(snapshot):
+        if expected_stamp is not None:
+            verify_source_stamp(snapshot.revisions, REPORT_SOURCE_KEYS, expected_stamp)
         return reader.read(
             snapshot.plan_context,
             scope,
-            bind_snapshot=_bind,
             include_choices=include_choices,
             revisions=snapshot.revisions,
         )
@@ -178,7 +168,6 @@ def cached_report_facts(
             resource_directory=raw["resource_directory"],
             choices=raw["choices"],
             export_row_count=raw["export_row_count"],
-            fingerprint=raw["fingerprint"],
             revisions=raw["revisions"],
         )
 
@@ -190,54 +179,40 @@ def cached_report_facts(
         load=load,
         project=project,
         encode=CachedValue.structured_snapshot,
-        admit_binding=admit_binding,
     )
+    if expected_stamp is not None:
+        verify_source_stamp(facts_snapshot.revisions, REPORT_SOURCE_KEYS, expected_stamp)
     resolved_scope = scope.with_plan_ref(facts_snapshot.plan["plan_ref"])
-    snap.bind(resolved_scope.scope(), facts_snapshot.fingerprint)
     return facts_snapshot.with_scope(resolved_scope)
 
 
 def _cached_catalog_facts(
     reader: WorkbenchReportFacts,
     scope: ReportCatalogScope,
-    snap: DeferredReadSnapshot,
+    *,
+    expected_stamp: Optional[str] = None,
 ) -> Dict[str, Any]:
     kind = scope.kind
     source_keys = CATALOG_SOURCE_KEYS[kind]
     cache = get_read_cache(current_app)
     probe_revs = read_source_revisions(reader.conn, source_keys)
+    if expected_stamp is not None:
+        verify_source_stamp(probe_revs, source_keys, expected_stamp)
     probe_rev_tuple = tuple(probe_revs[key] for key in source_keys)
     window_key = (scope.window_date_from, scope.window_date_to)
     probe_key = ("report_catalog", kind, probe_rev_tuple, scope.plan_ref, window_key)
-
-    token = snap.token
-    admit_binding: Optional[Callable[[Tuple[ReportCatalogScope, Dict[str, Any]]], None]] = None
-    if token is not None:
-
-        def _admit_binding(binding_fact: Tuple[ReportCatalogScope, Dict[str, Any]]) -> None:
-            published_scope, fingerprint = binding_fact
-            assert published_scope.plan_ref is not None
-            resolved = scope.with_resolved(
-                plan_ref=published_scope.plan_ref,
-                window_days=published_scope.window_days if scope.window_days is None else None,
-            )
-            rebind_read_snapshot(resolved.scope(), fingerprint, token, binding=snap.binding)
-
-        admit_binding = _admit_binding
 
     def read_actual_key(snapshot) -> Tuple[Any, ...]:
         actual_rev_tuple = tuple(snapshot.revisions[key] for key in source_keys)
         return ("report_catalog", kind, actual_rev_tuple, scope.plan_ref, window_key)
 
-    def load(snapshot, publish_binding: Callable[[Tuple[ReportCatalogScope, Dict[str, Any]]], None]):
-        def _bind(bound_scope: ReportCatalogScope, fingerprint: Dict[str, Any]) -> None:
-            publish_binding((bound_scope, fingerprint))
-
+    def load(snapshot):
+        if expected_stamp is not None:
+            verify_source_stamp(snapshot.revisions, source_keys, expected_stamp)
         return catalog_facts(
             reader,
             snapshot.plan_context,
             scope,
-            bind_snapshot=_bind,
             revisions=snapshot.revisions,
             delivery_cache=OfficialVersionDeliveryCache(cache),
         )
@@ -248,14 +223,14 @@ def _cached_catalog_facts(
             return OverdueCatalogFactsSnapshot(
                 scope=raw["scope"],
                 plan=raw["plan"],
-                fingerprint=raw["fingerprint"],
+                revisions=raw["revisions"],
                 raw=raw["raw"],
                 official_by_batch_ref=raw["official_by_batch_ref"],
             )
         return ResourceCatalogFactsSnapshot(
             scope=raw["scope"],
             plan=raw["plan"],
-            fingerprint=raw["fingerprint"],
+            revisions=raw["revisions"],
             projected=raw["projected"],
         )
 
@@ -267,20 +242,20 @@ def _cached_catalog_facts(
         load=load,
         project=project_catalog,
         encode=CachedValue.structured_snapshot,
-        admit_binding=admit_binding,
     )
+    if expected_stamp is not None:
+        verify_source_stamp(cached_snapshot.revisions, source_keys, expected_stamp)
     cached_scope = cached_snapshot.scope
     assert cached_scope.plan_ref is not None
     resolved_scope = scope.with_resolved(
         plan_ref=cached_scope.plan_ref,
         window_days=cached_scope.window_days if scope.window_days is None else None,
     )
-    snap.bind(resolved_scope.scope(), cached_snapshot.fingerprint)
     return cached_snapshot.with_scope(resolved_scope)
 
 
 def _official(export):
-    scope, topic, page, token = arguments(export)
+    scope, topic, page, as_of, source_stamp = arguments(export)
     if topic != DEFAULT_REPORT_TOPIC:
         raise WorkbenchCommandRejected(
             "invalid_input", "正式执行复盘只能按工序完成专题查看，请选择工序完成专题后重试。", 400
@@ -290,32 +265,35 @@ def _official(export):
             "invalid_input", "正式执行复盘只提供 XLSX 格式；需要 CSV 请用五个专题的范围导出。", 400
         )
     reader = WorkbenchReportFacts(g.db, current_app.logger)
-    snap = DeferredReadSnapshot(token)
-    facts = cached_report_facts(reader, scope, snap, include_choices=False)
     if not export:
-        data = report_workspace(facts, snap.as_of, topic, page, include_analytics=False)
-        return query_success_issued_bytes(
+        now = current_snapshot_time()
+        as_of_text = now.isoformat(timespec="seconds")
+        facts = cached_report_facts(reader, scope, include_choices=False)
+        stamp = format_source_stamp(facts["revisions"], REPORT_SOURCE_KEYS)
+        data = report_workspace(facts, now, topic, page, include_analytics=False)
+        return query_success_bytes(
             encode_json_bytes(data),
-            snapshot=snap.rebound,
-            as_of_text=snap.as_of_text,
-            issue_snapshot=snap.issue,
+            as_of_text,
+            source_stamp=stamp,
             byte_limit=None,
         )
-    data, ordered, row_count = report_export_cohort(facts, snap.as_of, topic, page, include_summary=False)
+    assert as_of is not None and source_stamp is not None
+    as_of_text = as_of.isoformat(timespec="seconds")
+    facts = cached_report_facts(reader, scope, include_choices=False, expected_stamp=source_stamp)
+    data, ordered, row_count = report_export_cohort(facts, as_of, topic, page, include_summary=False)
     if not ordered:
         raise WorkbenchCommandRejected(
             "empty_export", "当前范围里没有可导出的正式工序，请放宽筛选范围后重新点「导出 XLSX」。", 422
         )
-    snapshot = snap.export_snapshot()
     selected = project_export_rows(ordered, facts["rows"])
     # 读事务和读额度都已释放：XLSX 只用已读出的结果生成，不再占着读锁。
     file = ReportExport(
         filename="正式执行复盘.xlsx",
         content_type=ReportEngine.XLSX_CONTENT_TYPE,
-        data=export_execution_review_xlsx(selected, summary_rows=metadata(data, snapshot)),
+        data=export_execution_review_xlsx(selected, summary_rows=metadata(data, as_of_text)),
         estimated_rows=row_count,
     )
-    return download_response(file, snapshot)
+    return download_response(file, as_of_text)
 
 
 def _catalog_page(kind):
@@ -342,10 +320,9 @@ def _catalog(kind, export=False):
         "size",
         "sort",
         "direction",
-        "snapshot_ref",
     }
     if export:
-        allowed.add("format")
+        allowed.update(("format", "as_of", "source_stamp"))
     single_value_arguments(
         allowed,
         message="这张报表不支持这些筛选条件，请刷新页面后重新选择。",
@@ -359,37 +336,40 @@ def _catalog(kind, export=False):
         },
     )
     page = _catalog_page(kind)
-    token = request.args.get("snapshot_ref")
+    reader = WorkbenchReportFacts(g.db, current_app.logger)
     if export:
-        if not token:
-            raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
         format_name = request.args.get("format", "xlsx")
         if format_name not in ("csv", "xlsx"):
             raise WorkbenchCommandRejected("invalid_input", "只能导出 CSV 或 XLSX，请重新选择格式。", 400)
-    snap = DeferredReadSnapshot(token)
-    reader = WorkbenchReportFacts(g.db, current_app.logger)
-    facts = _cached_catalog_facts(reader, scope, snap)
-    if export:
-        data, ordered, row_count = catalog_export_cohort(facts, page, as_of=snap.as_of)
-        snapshot = snap.export_snapshot()
+        as_of, as_of_text = parse_as_of(request.args.get("as_of"))
+        source_stamp = parse_source_stamp(
+            request.args.get("source_stamp"),
+            missing_message=messages.STALE,
+            missing_status=400,
+        )
+        facts = _cached_catalog_facts(reader, scope, expected_stamp=source_stamp)
+        data, ordered, row_count = catalog_export_cohort(facts, page, as_of=as_of)
         # 读事务和读额度都已释放：文件只用已读出的结果生成。
         file = (
-            export_catalog_xlsx(data, ordered, snapshot, row_count)
+            export_catalog_xlsx(data, ordered, as_of_text, row_count)
             if format_name == "xlsx"
-            else export_table(data, ordered, snapshot, format_name, row_count)
+            else export_table(data, ordered, as_of_text, format_name, row_count)
         )
-        return download_response(file, snapshot)
-    data = catalog_workspace(facts, page, as_of=snap.as_of)
+        return download_response(file, as_of_text)
+    now = current_snapshot_time()
+    as_of_text = now.isoformat(timespec="seconds")
+    facts = _cached_catalog_facts(reader, scope)
+    stamp = format_source_stamp(facts["revisions"], CATALOG_SOURCE_KEYS[kind])
+    data = catalog_workspace(facts, page, as_of=now)
     data["exports"] = {
         "url": "/api/workbench/v1/reports/" + kind + "/export",
         "formats": ["csv", "xlsx"],
         "scope": "all_filtered_rows",
     }
-    return query_success_issued_bytes(
+    return query_success_bytes(
         encode_json_bytes(data),
-        snapshot=snap.rebound,
-        as_of_text=snap.as_of_text,
-        issue_snapshot=snap.issue,
+        as_of_text,
+        source_stamp=stamp,
         byte_limit=None,
     )
 

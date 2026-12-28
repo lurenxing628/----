@@ -7,11 +7,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_SOLVE_OPERATIONS, MAX_WINDOW_BATCHES, too_many_batches
-from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.models.workbench_preflight import AdmittedRunInput, admit_preflight_input, hold_window, issue, reject
 from core.services.execution.ledger_reader import AdmittedExecutionProjections, project_loaded_fact_map
 from core.services.workbench.command_prefetch import run_with_stamp_retry
-from core.services.workbench.facts.piece_scope import batch_piece_work, piece_adoption_scope
 from core.services.workbench.facts.plan_closeout import (
     EXITED_BATCH_CODE,
     EXITED_BATCH_MESSAGE,
@@ -21,7 +19,7 @@ from core.services.workbench.facts.plan_closeout import (
     format_split_merged_cycle_message,
     official_scope,
 )
-from core.services.workbench.facts.preflight_dependencies import exclude_predecessors, link_chain
+from core.services.workbench.facts.preflight_dependencies import link_chain
 from core.services.workbench.facts.production_capture import scope_at_version
 from core.services.workbench.facts.run_input_rows import (
     continuation_preserved_issue,
@@ -29,7 +27,7 @@ from core.services.workbench.facts.run_input_rows import (
 )
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 
-from .input import SelectedScope, selected_rows
+from .input import SelectedScope, select_scope
 from .input_config import run_options
 from .input_external import cycle_wire, execution_row_groups, preflight_external_cycles
 from .input_runtime import RetainedArrangements
@@ -76,15 +74,14 @@ class PreparedPreflight:
     #: 本次检查点查到的最新正式版本号（没有正式计划时为 None），预检、受理与归档共用这一个。
     baseline_version: Optional[int]
     official_scope: OfficialScopeResult
-    #: 这次检查筛出的所选批次、它们的工序与整份分件前后关系，受理的业务准备直接用这一份。检查因分件关系或批次
-    #: 缺工艺已带阻断时不进入受理，这时不交出分件前后关系（``piece_scope`` 为 None）。
+    #: 这次检查筛出的所选批次与它们的工序，受理的业务准备直接用这一份。
     selection: SelectedScope
     #: 本次预检与同次受理共用的墙钟时刻，用于判断在制工序预计完工是否过期。
     evaluated_at: datetime
     held_arrangements: RetainedArrangements
-    #: 续用与首检共用的预检结论：已补齐权威分类标题的阻断、提醒、日历评估标记与有效批次切分。
+    #: 续用与首检共用的预检结论：已补齐权威分类标题的阻断、附注（采用提醒由公开出口按最终阻断状态生成）、日历评估标记与有效批次切分。
     blockers: Tuple[Dict[str, Any], ...]
-    warnings: Tuple[Dict[str, Any], ...]
+    notes: Tuple[Dict[str, Any], ...]
     calendar_check: str
     selected_batch_refs: Tuple[str, ...]
     chassis_batch_refs: Tuple[str, ...]
@@ -114,7 +111,6 @@ def task_row(operation_ref, batch, op, projection):
         "batch_ref": batch["ref"],
         "batch_id": batch["batch_id"],
         "sequence": op["seq"],
-        "piece_id": op["piece_id"],
         "label": op["op_type_name"],
         "source": op["source"],
         "status": "eligible",
@@ -178,30 +174,6 @@ def classify(
     return status, reasons, seed_facts
 
 
-def batch_dependencies(batch, operations, rows, *, piece_selection):
-    """链接这批工序的前后关系，返回 (阻断原因, 这批在整份分件前后关系里的工序)。
-
-    ``piece_selection`` 表示所选范围里有分件工序：受理按整份范围的分件前后关系排（``SelectedScope.piece_scope``），
-    非空批次统一经 ``batch_piece_work`` 按阶段序建出前后关系并链接，整份范围再经 ``piece_adoption_scope``
-    按 ``op_id`` 排序一次。"""
-    if not piece_selection or not operations:
-        link_chain(rows)
-        return [], ()
-    try:
-        works = batch_piece_work(batch["batch_id"], operations, batch["quantity"])
-    except PieceAdoptionBlocked as exc:
-        problem = issue(exc.code, str(exc), batch_ref=batch["ref"])
-        for row in rows:
-            if row["status"] != "protected":
-                row["status"] = "blocked"
-            row["issues"].append(problem)
-        return [problem], ()
-    by_id = {row["op_id"]: row for row in rows}
-    for work in works:
-        exclude_predecessors(by_id[work.op_id], [by_id[key] for key in work.predecessor_op_ids])
-    return [], works
-
-
 @dataclass(frozen=True)
 class LoadedPreflight:
     """一次排产检查在读事务里读完的事实（``PreflightService.load``）与它们所为的范围；``evaluate_preflight`` 不开事务
@@ -214,8 +186,7 @@ class LoadedPreflight:
     continued: bool
     selected_batch_refs: Tuple[str, ...]
     chassis_batch_refs: Tuple[str, ...]
-    batches: list
-    operations: list
+    selection: SelectedScope
     #: 读事务里点查到的最新正式计划头（``WorkbenchActiveScopeRepository.latest_official_head``）的版本号，没有正式计划
     #: 时为 None。
     baseline_version: Optional[int]
@@ -279,10 +250,12 @@ class PreflightService:
             run_input = replace(run_input, settings={**settings, "batch_refs": effective_batch_refs})
         facts.bind_scope(scope_at_version(self.conn, head, batch_refs=effective_batch_refs))
         facts.materialize_preflight()
-        batches, operations = selected_rows(facts, effective_batch_refs)
+        selection = select_scope(facts, effective_batch_refs)
         chassis = facts.active_chassis_scope(latest_version or 0)
         closeout_by_batch = closeout_scope(
-            facts.tables["BatchOperations"], {row["batch_id"] for row in batches}, chassis.batch_ids
+            facts.tables["BatchOperations"],
+            {row["batch_id"] for row in selection.raw_batches},
+            chassis.batch_ids,
         )
         closure = materialize_closure(facts, closeout_by_batch)
         return LoadedPreflight(
@@ -291,8 +264,7 @@ class PreflightService:
             expected_scope is not None,
             selected_batch_refs,
             chassis_batch_refs,
-            batches,
-            operations,
+            selection,
             latest_version,
             closeout_by_batch,
             closure,
@@ -312,7 +284,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     options = run_options(settings, config)
     settings = {**settings, "search_depth_tier": options["search_depth_tier"]}
     run_input = replace(run_input, settings=settings)
-    batches, operations = loaded.batches, loaded.operations
+    batches, operations = loaded.selection.raw_batches, loaded.selection.operations
     selected_ids = {row["batch_id"] for row in batches}
     version = loaded.baseline_version or 0
     chassis = facts.active_chassis_scope(version)
@@ -374,8 +346,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         for batch in batches
         if batch["batch_id"] in exited
     ]
-    rows, no_route, unready, stage_reasons, dependency_reasons, piece_works = ([], [], [], [], [], [])
-    piece_selection = any(op["piece_id"] is not None for op in operations)
+    rows, no_route, unready, stage_reasons = ([], [], [], [])
     ready_dates: Dict[str, Optional[str]] = {}
     seed_facts_by_op: Dict[int, SeedCheckFacts] = {}
     for batch in batches:
@@ -442,16 +413,8 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
             if external_cycle is not None:
                 row["external_execution_cycle"] = cycle_wire(external_cycle)
             batch_rows.append(row)
-        reasons, works = batch_dependencies(batch, ops, batch_rows, piece_selection=piece_selection)
-        dependency_reasons.extend(reasons)
-        piece_works.extend(works)
+        link_chain(batch_rows)
         rows.extend(batch_rows)
-    # 各批的分件前后关系只取决于本批，整份范围就是各批合在一起；有批次建不出或没有工序时检查已带阻断。
-    selection = SelectedScope(
-        batches,
-        operations,
-        piece_adoption_scope(piece_works) if piece_selection and not dependency_reasons and not no_route else None,
-    )
     since = occupancy_since(
         dates.start,
         internal_reservation_starts(
@@ -512,14 +475,12 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
             frame=verdict.frame,
             catalogs=checks.catalogs,
         )
-    blockers, warnings, calendar_check = preflight_verdict(
-        settings,
+    blockers, presented_notes, calendar_check = preflight_verdict(
         rows,
         no_route,
         closeout_reasons
         + split_reasons
         + stage_reasons
-        + dependency_reasons
         + held
         + held_overlap_reasons
         + protected_seed_reasons
@@ -538,11 +499,11 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         evaluation_rows=tuple(rows),
         baseline_version=loaded.baseline_version,
         official_scope=scope,
-        selection=selection,
+        selection=loaded.selection,
         evaluated_at=evaluated_at,
         held_arrangements=held_obj,
         blockers=blockers,
-        warnings=warnings,
+        notes=presented_notes,
         calendar_check=calendar_check,
         selected_batch_refs=loaded.selected_batch_refs,
         chassis_batch_refs=loaded.chassis_batch_refs,

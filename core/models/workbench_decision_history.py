@@ -34,9 +34,8 @@ QUERY_FIELDS = (
     "size",
     "condition_page",
     "condition_size",
-    "snapshot_ref",
 )
-_ENTRY = re.compile(r"(?:run:[0-9a-f]{48}|adoption:[0-9a-f]{32})\Z")
+_ENTRY = re.compile(r"(?:run:[0-9a-f]{48}|plan:[0-9a-f]{48})\Z")
 
 
 def reject_history(message, code="invalid_input", status=422) -> NoReturn:
@@ -49,8 +48,8 @@ def validate_history_entry_ref(value):
     return value
 
 
-def _integer(value, name, *, strict_json: bool, allowed=None, maximum=1000000):
-    if not strict_json and type(value) is str and re.fullmatch(r"[1-9][0-9]{0,6}", value):
+def _integer(value, name, *, allowed=None, maximum=1000000):
+    if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,6}", value):
         value = int(value)
     if type(value) is not int or not 1 <= value <= maximum or allowed is not None and value not in allowed:
         reject_history(name + "无效，请重新选择。")
@@ -104,8 +103,8 @@ def _metric_keys(value):
     return list(values)
 
 
-def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], Optional[LocalWindow]]:
-    """Accept API strings or strict JSON navigation values, returning a pure-JSON query dict and parsed LocalWindow."""
+def admit_history_query(values) -> Tuple[Dict[str, Any], Optional[LocalWindow]]:
+    """Accept API query strings or integer values, returning a pure-JSON query dict and parsed LocalWindow."""
     if not keys_conform(values, (), QUERY_FIELDS):
         reject_history("筛选条件有误，请重新选择。")
     timeline, comparison = values.get("timeline", "run"), values.get("comparison", "observed")
@@ -124,9 +123,6 @@ def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], O
     selected = values.get("selected_entry_ref")
     if selected is not None:
         validate_history_entry_ref(selected)
-    snapshot = values.get("snapshot_ref")
-    if snapshot is not None and (type(snapshot) is not str or not snapshot or len(snapshot) > 512):
-        reject_history("数据已更新，请刷新后重试。")
     date_from, date_to = _date_range(values)
     raw_start, raw_end = values.get("range_start"), values.get("range_end")
     window = _resource_range(raw_start, raw_end)
@@ -141,28 +137,13 @@ def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], O
         "selected_entry_ref": selected,
         "range_start": range_start,
         "range_end": range_end,
-        "resource_window_days": _integer(
-            values.get("resource_window_days", 7), "统计天数", strict_json=strict_json, maximum=366
-        ),
+        "resource_window_days": _integer(values.get("resource_window_days", 7), "统计天数", maximum=366),
         "state": state,
         "sort": sort,
         "order": order,
-        "page": _integer(values.get("page", 1), "页码", strict_json=strict_json),
-        "size": _integer(values.get("size", 20), "每页条数", strict_json=strict_json, allowed=(20, 50)),
-        "condition_page": _integer(values.get("condition_page", 1), "条件页码", strict_json=strict_json),
-        "condition_size": _integer(
-            values.get("condition_size", 20), "每页条件数", strict_json=strict_json, allowed=(20, 50)
-        ),
-        "snapshot_ref": snapshot,
+        "page": _integer(values.get("page", 1), "页码"),
+        "size": _integer(values.get("size", 20), "每页条数", allowed=(20, 50)),
+        "condition_page": _integer(values.get("condition_page", 1), "条件页码"),
+        "condition_size": _integer(values.get("condition_size", 20), "每页条件数", allowed=(20, 50)),
     }
     return query, window
-
-
-def history_snapshot_scope(query):
-    """Pagination changes the view; the selected source and filters bind the read."""
-    excluded = ("page", "size", "condition_page", "condition_size", "snapshot_ref")
-    return {
-        "source": "production",
-        "kind": "decision-history",
-        **{key: value for key, value in query.items() if key not in excluded},
-    }

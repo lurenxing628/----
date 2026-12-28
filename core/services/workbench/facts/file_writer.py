@@ -150,11 +150,12 @@ def _headers(ws, template, descriptor):
     from openpyxl.styles import Font
 
     columns = descriptor["columns"]
-    cells, notes = [], cell_notes(descriptor)
+    notes = cell_notes(descriptor) if template else None
+    cells = []
     for index, item in enumerate(columns):
         cell = WriteOnlyCell(ws, value=item["label"])
         cell.font = Font(bold=True)
-        if template:
+        if notes is not None:
             cell.comment = Comment(notes[index], "APS")
         cells.append(cell)
     return cells

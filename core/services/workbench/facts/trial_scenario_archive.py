@@ -104,42 +104,6 @@ def saved_effective_members(saved, rows, origin):
     return active_rows, active_refs, origin.effective_refs(active_refs, changed_unarranged)
 
 
-_TASK_KEYS = ("task_ref", "related_task_ref")
-
-
-def _names_task(issues) -> bool:
-    """Whether some issue row names a task: only then is the trial rows' ref mapping built."""
-    return any(key in item for item in issues for key in _TASK_KEYS)
-
-
-def _renamed_task_refs(item, mapping):
-    """The task refs of one issue row that ``mapping`` renames (a ref outside the mapping stays)."""
-    return {key: mapping[item[key]] for key in _TASK_KEYS if item.get(key) in mapping}
-
-
-def scenario_issue_refs(issues, rows, *, from_key: str, to_key: str):
-    """Issue rows with their task refs renamed from each row's ``from_key`` to its ``to_key`` (``draft_task_ref`` to
-    the scenario ``task_ref``, or back); ``issues`` themselves when none names a task. Issue rows are shared with the
-    draft admission and per-task lists, so a row whose refs change is rebuilt; the others stay the same rows."""
-    if not _names_task(issues):
-        return issues
-    mapping = {row[from_key]: row[to_key] for row in rows}
-    result = []
-    for item in issues:
-        renamed = _renamed_task_refs(item, mapping)
-        result.append(dict(item, **renamed) if renamed else item)
-    return result
-
-
-def rename_issue_task_refs(issues, rows, *, from_key: str, to_key: str) -> None:
-    """Rename, in place, the task refs of issue rows the caller owns (a rejection's own public rows), the same rule as
-    ``scenario_issue_refs``."""
-    if _names_task(issues):
-        mapping = {row[from_key]: row[to_key] for row in rows}
-        for item in issues:
-            item.update(_renamed_task_refs(item, mapping))
-
-
 def schedule_rows(rows, trial_rows):
     """归档场景的安排，按候选采用同一种排程行交给写库前守卫：起止取各行当前侧准入后的展示安排（``trial_rows``，按工序
     永久编号的逐行事实）。"""

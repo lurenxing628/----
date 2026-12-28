@@ -39,17 +39,16 @@ MERGED_CYCLE_SPLIT_CODE = "external_cycle_actuals_differ"
 
 @dataclass(frozen=True)
 class MergedExternalCycleSplit:
-    """一个已报成员起止不一致的合并外协组：``(batch_id, group_ref, piece_id)`` 是它的周期身份。"""
+    """一个已报成员起止不一致的合并外协组：``(batch_id, group_ref)`` 是它的周期身份。"""
 
     batch_id: str
     group_ref: str
-    piece_id: Optional[str]
     # (op_id, seq, first_actual_start, confirmed_finish_if_complete_else_None), sorted by seq
     members: Tuple[Tuple[int, int, Optional[str], Optional[str]], ...]
 
     @property
-    def group_identity(self) -> Tuple[str, str, Optional[str]]:
-        return self.batch_id, self.group_ref, self.piece_id
+    def group_identity(self) -> Tuple[str, str]:
+        return self.batch_id, self.group_ref
 
 
 @dataclass(frozen=True)
@@ -109,8 +108,8 @@ def _merged_external_members(
     batches_by_id: Mapping[str, Mapping[str, Any]],
     *,
     batch_ids: AbstractSet[str],
-) -> Iterator[Tuple[Tuple[str, str, Optional[str]], Mapping[str, Any]]]:
-    """``batch_ids`` 里合并外协组的成员与它的周期身份 ``(batch_id, group_ref, piece_id)``：外协工序的冻结周期记录成立
+) -> Iterator[Tuple[Tuple[str, str], Mapping[str, Any]]]:
+    """``batch_ids`` 里合并外协组的成员与它的周期身份 ``(batch_id, group_ref)``：外协工序的冻结周期记录成立
     （``context_verdicts``）且是合并组的才算成员。合并外协周期分裂（``split_merged_external_cycles``）与可能分裂的批次
     （``merged_group_batch_ids``）按这一份成员口径分组。"""
     for op in operations:
@@ -124,7 +123,7 @@ def _merged_external_members(
         )
         if context is None or context["merge_mode"] != "merged":
             continue
-        yield (batch_id, context["group_ref"], op["piece_id"]), op
+        yield (batch_id, context["group_ref"]), op
 
 
 def merged_group_batch_ids(
@@ -140,7 +139,7 @@ def merged_group_batch_ids(
         identity
         for identity, _op in _merged_external_members(operations, context_verdicts, batches_by_id, batch_ids=batch_ids)
     )
-    return frozenset(batch_id for (batch_id, _group_ref, _piece_id), size in sizes.items() if size >= 2)
+    return frozenset(batch_id for (batch_id, _group_ref), size in sizes.items() if size >= 2)
 
 
 def split_merged_external_cycles(
@@ -160,25 +159,21 @@ def split_merged_external_cycles(
     冲突；部分报工（started/partial）的已知 ``first_actual_start`` 参与比较，但单笔结束时间不视为整道工序
     ``confirmed_finish``。
     """
-    grouped: Dict[Tuple[str, str, Optional[str]], List[Tuple[int, int, Optional[str], Optional[str]]]] = defaultdict(
-        list
-    )
+    grouped: Dict[Tuple[str, str], List[Tuple[int, int, Optional[str], Optional[str]]]] = defaultdict(list)
     for identity, op in _merged_external_members(operations, context_verdicts, batches_by_id, batch_ids=batch_ids):
         endpoints = _projection_endpoints(projections[operation_refs[op["id"]]])
         if endpoints is None:
             continue
         grouped[identity].append((op["id"], op["seq"], endpoints[0], endpoints[1]))
     splits: List[MergedExternalCycleSplit] = []
-    for (batch_id, group_ref, piece_id), members in grouped.items():
+    for (batch_id, group_ref), members in grouped.items():
         if len(members) < 2:
             continue
         starts = {start for _, _, start, _ in members if start is not None}
         finishes = {finish for _, _, _, finish in members if finish is not None}
         if len(starts) > 1 or len(finishes) > 1:
             ordered = tuple(sorted(members, key=lambda item: (item[1], item[0])))
-            splits.append(
-                MergedExternalCycleSplit(batch_id=batch_id, group_ref=group_ref, piece_id=piece_id, members=ordered)
-            )
+            splits.append(MergedExternalCycleSplit(batch_id=batch_id, group_ref=group_ref, members=ordered))
     splits.sort(key=lambda item: (item.batch_id, item.members[0][1], item.members[0][0]))
     return tuple(splits)
 

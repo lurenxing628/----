@@ -2,7 +2,7 @@
 
 文件是带 BOM 的 UTF-8 CSV（中文版 Excel 双击就能打开），每格走 ``export_cells.csv_cell`` 同一套写法：
 数字样式与公式前缀的文字加一撇，空值写空格子。前四列固定是“Excel 行号、编号、处理结果、问题说明”，后面接调用方
-给的定位列（例如报工冲突关联的工序、分件、版本）。
+给的定位列（例如报工冲突关联的工序、版本）。
 """
 
 from dataclasses import dataclass

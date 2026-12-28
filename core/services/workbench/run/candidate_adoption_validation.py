@@ -43,7 +43,6 @@ from .candidate_adoption_constraints import (
 from .candidate_adoption_storage import AdmissionReads, StaleAdmission, check_admission_current, read_admission_facts
 from .card_business import derive_card_business_input, prepare_baseline_fill_seeds
 from .input import SelectedScope, prepare_business_input
-from .piece_adoption import validate_piece_adoption
 from .preflight_facts import LivePreflightFacts
 
 _UNREADABLE = "这次排产的记录读不出来或内容对不上，不能采用，正式计划没有改动。请重新排产后再试。"
@@ -307,15 +306,11 @@ def validate_adoption_payload(prepared, rows, *, candidate, deferred_reasons):
     """``deferred_reasons`` maps each operation ``prepared`` leaves pending for material to its deferral reason (the
     adoption check's one ``material_deferred_reasons``): the last official plan's operations among them are the
     official scope gaps it names by reason. ``rows`` are the candidate's saved arrangements; the validated payload
-    arranges exactly what ``prepared`` allows, checked once
-    (``require_adoption_schedule_scope``): a piece scope inside its proof, any other after its saved record."""
-    if prepared.piece_scope is not None:
-        payload = validate_piece_adoption(prepared=prepared, payload=rows)
-        _check_artifact_payload(candidate, payload.scheduled_op_ids)
-    else:
-        payload = validate_adoption_constraints(prepared, rows)
-        _check_artifact_payload(candidate, payload.scheduled_op_ids)
-        require_adoption_schedule_scope(prepared, payload)
+    arranges exactly what ``prepared`` allows, checked once (``require_adoption_schedule_scope``) after its saved
+    record is matched."""
+    payload = validate_adoption_constraints(prepared, rows)
+    _check_artifact_payload(candidate, payload.scheduled_op_ids)
+    require_adoption_schedule_scope(prepared, payload)
     # 有效范围已覆盖底盘批次；上一版正式计划已排的工序若本次按工序齐套转待料，仍不得正式采用。
     deferred_official = deferred_official_reasons(prepared.active_official_op_ids, deferred_reasons)
     if deferred_official:

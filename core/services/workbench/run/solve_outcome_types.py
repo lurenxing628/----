@@ -65,9 +65,8 @@ class SolveOrigin(NamedTuple):
 
 
 class SolveMetrics(NamedTuple):
-    """评分范围与 6 项精确比较标量：时长与拖期是整数微秒（加权拖期按优先级权重 3/2/1 计）。"""
+    """6 项精确比较标量：时长与拖期是整数微秒（加权拖期按优先级权重 3/2/1 计）。"""
 
-    objective_scope: str
     failed_ops: int
     overdue_count: int
     total_tardiness_us: int
@@ -89,25 +88,29 @@ class SolveResourceFacts(NamedTuple):
 
 
 class SolvePlan(NamedTuple):
-    """有效卡的安排。``fill_op_ids`` 是本卡相对硬底新增保留的底盘原安排工序（按协议顺序）。"""
+    """有效卡的安排（复用卡共享同一份）。``fill_op_ids`` 是本卡相对硬底新增保留的底盘原安排工序（按协议顺序），
+    ``scope_index`` 是 ``SolveOutcome.scopes`` 的下标。"""
 
     first_found_seq: int
     origin: SolveOrigin
     metrics: SolveMetrics
     resources: SolveResourceFacts
+    scope_index: int
     fill_op_ids: Tuple[int, ...]
-    rush_batches: Tuple[SolveRushBatch, ...]
     results: Tuple[SolveResult, ...]
+    failures: Tuple[SolveFailure, ...]
+    pre_exclusions: Tuple[SolvePreExclusion, ...]
 
 
 class SolveCard(NamedTuple):
-    """一张卡：``plan`` 为 None 即发布被拒（没有拒绝行的被拒卡是本卡不可用），三类诊断照带。``reused_from`` 是本卡直接复用
-    其安排的卡角色。"""
+    """一张卡：``plan`` 为 None 即发布被拒（没有拒绝行的被拒卡是本卡不可用），``rush_batches`` 是本卡专属急单未达标批次，
+    三类诊断照带（有效卡共享 ``plan`` 的失败与预隔离诊断）。``reused_from`` 是本卡直接复用其安排的卡角色。"""
 
     role: Optional[str]
     reused_from: Optional[str]
     cut_status: Optional[str]
     plan: Optional[SolvePlan]
+    rush_batches: Tuple[SolveRushBatch, ...]
     failures: Tuple[SolveFailure, ...]
     pre_exclusions: Tuple[SolvePreExclusion, ...]
     rejection: Optional[SolveRejection]

@@ -4,9 +4,8 @@ import math
 from collections import defaultdict
 from typing import Any, Dict, Mapping, Sequence
 
-from core.models.workbench_action_values import StagedWriteSnapshot
 from core.models.workbench_run_effort import days_or_none, hours_or_none, public_effort_ledger
-from core.models.workbench_trial import ACTIONS, draft_head_snapshot, draft_write_snapshot, same_baseline_version
+from core.models.workbench_trial import ACTIONS, same_baseline_version
 from core.services.workbench.facts.delivery_projection import delivery_summaries
 from core.services.workbench.facts.trial_origin import (
     BATCH_WITHDRAWN,
@@ -71,6 +70,7 @@ def tasks_projection(
     by_operation = {row["operation_ref"]: row["task_ref"] for row in rows}
     by_task = _task_issue_index(evaluation.issues)
     origin = live["origin"]
+    source_execution = origin.source_execution
     delivery_batches = origin.delivery_batches
     trial_rows = evaluation.trial_intervals.rows
     tasks = []
@@ -78,9 +78,11 @@ def tasks_projection(
         op_ref = row["operation_ref"]
         blocked = evaluation.row_blocks[row["row_ref"]]
         settled = trial_rows[op_ref]
+        src_exec = source_execution[op_ref]
         hours_result = slot_hours_result(
             row,
             execution=settled.execution,
+            source_execution=src_exec,
             effort_item=after_efforts.get(op_ref),
             point_proven=settled.original.witness is not None or settled.current.witness is not None,
             is_effective=op_ref in evaluation.effective_refs,
@@ -102,6 +104,7 @@ def tasks_projection(
             hours_result=hours_result,
             labels=labels,
             resource_codes=resource_codes,
+            source_execution=src_exec,
         )
         reasons = [value for value in (blocked, task["duration_reason"]) if value] + closed_reasons
         paused = evaluation.paused_remainders.get(op_ref)
@@ -143,13 +146,16 @@ def scenario_tasks(
     by_task = _task_issue_index(saved["validation"]["issues"])
     left = left_reasons(rows, origin, active_refs)
     participating = origin.participating_refs & effective_refs
+    source_execution = origin.source_execution
     tasks = []
     for stored, row in zip(saved["tasks"], rows):
         op_ref = row["operation_ref"]
         settled = trial_intervals.rows[op_ref]
+        src_exec = source_execution[op_ref]
         hours_result = slot_hours_result(
             row,
             execution=settled.execution,
+            source_execution=src_exec,
             effort_item=saved_efforts.get(op_ref),
             point_proven=settled.original.witness is not None or settled.current.witness is not None,
             is_effective=op_ref in effective_refs,
@@ -161,8 +167,8 @@ def scenario_tasks(
             saved["draft_ref"],
             by_operation,
             by_task,
-            source_task_ref=row["draft_task_ref"],
-            source_row_ref=row["draft_row_ref"],
+            source_task_ref=row["task_ref"],
+            source_row_ref=row["row_ref"],
             op_type_ref=_op_type_ref(origin, op_ref),
             locked=stored["locked"],
             due_batch=origin.delivery_batches[row["original"]["batch_ref"]],
@@ -171,6 +177,7 @@ def scenario_tasks(
             hours_result=hours_result,
             labels=labels,
             resource_codes=resource_codes,
+            source_execution=src_exec,
         )
         task["edit_context"] = scenario_edit_context(row["task_ref"], left[row["row_ref"]])
         tasks.append(task)
@@ -239,6 +246,7 @@ def _task_projection(
     hours_result,
     labels,
     resource_codes: Mapping[str, str],
+    source_execution: Mapping[str, Any],
 ):
     """One trial row as a task: everything but its edit context comes from the row, its settled facts (``settled``,
     ``TrialRowFacts``: both sides' witnesses, its timepoint execution, its selected current arrangement and the current
@@ -295,7 +303,6 @@ def _task_projection(
         "op_type_ref": op_type_ref,
         "process_label": op["op_type_name"],
         "sequence": op["seq"],
-        "piece_id": op["piece_id"],
         "source": op["source"],
         "quantity": original["quantity"],
         "priority": due_batch["priority"],
@@ -323,7 +330,7 @@ def _task_projection(
             by_operation[ref] for ref in original["predecessor_operation_refs"] if ref in by_operation
         ],
         "predecessor_operation_refs": original["predecessor_operation_refs"],
-        "execution_at_creation": original["execution"],
+        "execution_at_creation": source_execution,
         "execution": settled.execution,
         "issues": by_task[row["task_ref"]],
     }
@@ -413,10 +420,6 @@ def resources_projection(live, *, option_rows):
             }
             for row in capture.table("Operators")
         ],
-        "authorizations": [
-            {"machine_ref": refs["machine", row["machine_id"]], "operator_ref": refs["operator", row["operator_id"]]}
-            for row in capture.table("OperatorMachine")
-        ],
     }
     if option_rows is None:
         return result
@@ -467,7 +470,7 @@ def scenario_resources_snapshot(live, public):
 
 def public_scenario_resources(saved_resources):
     """The saved resources a scenario shows; ``saved_resources`` was read for this request only."""
-    return {key: saved_resources[key] for key in ("machines", "operators", "authorizations")}
+    return {key: saved_resources[key] for key in ("machines", "operators")}
 
 
 def comparison(evaluation, rows, origin, *, live, labels: TrialLabels, closed_out_unarranged_refs, op_summaries_by_ref):
@@ -522,7 +525,6 @@ def _display_fields(task):
         "part_name",
         "process_label",
         "sequence",
-        "piece_id",
         "source",
         "quantity",
         "priority",
@@ -536,7 +538,7 @@ def _display_fields(task):
         task[key] = value
 
 
-def draft_projection(head, rows, evaluation, live, context_factory, *, resource_codes: Mapping[str, str]):
+def draft_projection(head, rows, evaluation, live, *, resource_codes: Mapping[str, str]):
     """A draft read's full view. ``evaluation`` is the check of ``rows`` (``TrialEvaluation``); every part of the
     projection reads it. The current side's capacity counts the completed actuals of the closed-out members without a
     trial row (``occupancy.closed_out_actuals``). Its changeovers count the completed work its effective rows do not
@@ -546,31 +548,10 @@ def draft_projection(head, rows, evaluation, live, context_factory, *, resource_
     ref, admission = head["draft_ref"], head["admission"]
     checked, trial_intervals = evaluation.validation, evaluation.trial_intervals
     origin = live["origin"]
-    # 已放弃的草稿只读：写入上下文与每道任务（排在任务自身原因之后）同说这一条；写入绑定只给还能改的草稿签发，
-    # 已放弃的草稿不建写入快照。
+    # 已放弃的草稿只读：顶层能力与每道任务（排在任务自身原因之后）同说这一条。
     closed = (
         [] if head["status"] == "editing" else [{"code": "draft_closed", "message": "该草稿已放弃，只能查看不能修改。"}]
     )
-    if not closed:
-        context = context_factory(
-            ref,
-            ACTIONS,
-            StagedWriteSnapshot(
-                head_snapshot=draft_head_snapshot(head),
-                full_snapshot=draft_write_snapshot(
-                    head,
-                    baseline_ref=live["baseline"]["plan_ref"],
-                    baseline_version=live["baseline"]["version"],
-                ),
-            ),
-        )
-    else:
-        context = {
-            "write_token": None,
-            "expires_at": None,
-            "capabilities": {action: False for action in ACTIONS},
-            "blocked_reasons": closed,
-        }
     contexts = origin.contexts(rows)
     closed_out_unarranged = effective_closed_out_unarranged_refs(contexts, evaluation.effective_refs, live["execution"])
     op_summaries_by_ref, row_changes = trial_operation_summaries(
@@ -679,7 +660,6 @@ def draft_projection(head, rows, evaluation, live, context_factory, *, resource_
         "validation": checked,
         "unplanned_operations": unplanned,
         "scope_complete": not unplanned,
-        "validation_at_last_write": head["validation"],
         "resources": resources,
         "operation_effort": public_effort_ledger(ledger),
         "comparison": compared,
@@ -701,7 +681,8 @@ def draft_projection(head, rows, evaluation, live, context_factory, *, resource_
         },
         "name": head["name"],
         "revision": head["revision"],
-        "write_context": context,
+        "capabilities": {action: not closed for action in ACTIONS},
+        "blocked_reasons": closed,
         "baseline_freshness": _baseline_freshness(admission["baseline"], live["baseline"]),
     }
     return result
@@ -727,7 +708,6 @@ def unplanned_operations(contexts, unarranged_issues, *, closed_out_unarranged_r
         item = {
             "operation_ref": ref,
             "batch_ref": context["batch_ref"],
-            "piece_id": op["piece_id"],
             "sequence": op["seq"],
             "batch_id": context["batch"]["batch_id"],
             "process_label": op["op_type_name"],

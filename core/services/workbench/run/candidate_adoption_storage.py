@@ -6,14 +6,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple, Union
 
-from core.models.content import same
 from core.models.enums import RetentionReason
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_adoption import CandidateAdoptionBlocked
 from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.workbench.facts.archived_calendar import planned_machine_span
 from core.services.workbench.facts.calendar_inputs import CAPTURE_CALENDAR_TABLES
-from core.services.workbench.facts.candidate_values import corrupt
 from core.services.workbench.facts.plan_closeout import (
     MERGED_CYCLE_SPLIT_CODE,
     OfficialScopeResult,
@@ -25,7 +23,6 @@ from core.services.workbench.facts.plan_closeout import (
     multi_external_batch_ids,
     official_scope,
 )
-from core.services.workbench.facts.production_capture import official_baseline, official_version
 from core.services.workbench.facts.run_input_codec import restore_execution_projections
 from core.services.workbench.facts.work_freshness import same_work_scope
 
@@ -37,13 +34,12 @@ from .reported_execution import load_execution, reported_since
 #: 范围外报工）。
 MATCHED, CHANGED = "matched", "changed"
 
-#: 同版两条路读的正式版本表：正式计划比对（头行、排程行与冻结分段）、在用底盘（批次头与撤出登记）与工作范围核对（撤出登记）。
-#: 本版待料工序（``ScheduleDeferredOperations``）与冻结工艺前驱（``ScheduleVersionRelations``）只有排产受理归档与读侧投影读，采用核对不读。
-_ADMISSION_VERSION_TABLES = (
+#: 同版且 plan_ref 相等时，这五张不可变版本表直接复用受理归档的行，仅活查 ``ScheduleBatchWithdrawals`` 核撤批。
+_IMMUTABLE_VERSION_TABLES = (
     "ScheduleHistory",
     "Schedule",
     "ScheduleVersionBatches",
-    "ScheduleBatchWithdrawals",
+    "ScheduleDeferredOperations",
     "ScheduleFrozenSegments",
 )
 
@@ -100,16 +96,19 @@ class _TaskNeeds(NamedTuple):
 
 
 def _task_needs(capture, tasks) -> _TaskNeeds:
-    """One pass over the candidate's tasks: the work calendar is read when a task is internal work that is not a
-    completed actual seed (only those are estimated on the calendar or prove a shift), downtime when a task plans
-    machine time (``planned_machine_span``), and the earliest moment its occupancy can reach is its run start or the
-    earliest start of such a task of positive length (the rule of ``jobs_facts.occupancy_since``)."""
+    """One pass over the candidate's tasks: the work calendar is read when a task is internal work that is neither
+    a completed actual seed nor a WIP continuation, downtime when a task plans machine time
+    (``planned_machine_span``), and the earliest moment its occupancy can reach is its run start or the earliest start
+    of an uncompleted internal task of positive length (the rule of ``jobs_facts.occupancy_since``)."""
     work_calendar = downtimes = False
     earliest = capture["input"].dates.start
     for task in tasks:
-        completed = task["retention_reason"] == RetentionReason.REPORT_PROTECTED.value
+        reason = task["retention_reason"]
+        completed = reason == RetentionReason.REPORT_PROTECTED.value
+        continuation = reason == RetentionReason.WIP_CONTINUATION.value
         if task["source"] == "internal" and not completed:
-            work_calendar = True
+            if not continuation:
+                work_calendar = True
             start = task["start_time"]
             if start < task["end_time"] and start < earliest:
                 earliest = start
@@ -181,12 +180,14 @@ def read_admission_facts(
     计算要读的台账事实，修订已变时读这份闭包与范围外报工（按候选最早占用的下界，与闭包分开读，超限按序留到复核时再拒绝）
     的台账原始事实。台账的当前正式计划就是绑定闭包时注入的这次读快照的正式头（``LivePreflightFacts.bind_scope``），
     哪条路都不再另查。"""
-    live_version = facts.capture.scope.latest_version
+    live_head = facts.capture.scope.official_head
+    live_version = live_head["version"]
+    live_plan_ref = live_head["plan_ref"]
     batch_refs = capture["input"].settings["batch_refs"]
     wanted = set(batch_refs)
     selected = frozenset(batch_id for ref, batch_id in facts.capture.batch_ids_by_ref.items() if ref in wanted)
-    chassis_batch_ids = facts.capture.active_chassis_batch_ids(live_version or 0)
-    if live_version != official_version(archived):
+    if (live_version, live_plan_ref) != (archived.baseline["version"], archived.baseline["plan_ref"]):
+        chassis_batch_ids = facts.capture.active_chassis_batch_ids(live_version or 0)
         return _stale_admission(
             _BASELINE_CHANGED,
             facts,
@@ -195,21 +196,32 @@ def read_admission_facts(
             chassis_batch_ids=chassis_batch_ids,
             matched=False,
         ), []
-    try:
-        matched = facts.capture.matches_recorded(capture["revisions"])
-    except ValueError:
-        corrupt()
-    facts.capture.materialize(_ADMISSION_VERSION_TABLES)
-    baseline = official_baseline(facts.capture)
-    if not same(baseline, archived.baseline):
-        return _stale_admission(
-            _BASELINE_CHANGED,
-            facts,
-            live_version=live_version or 0,
-            selected=selected,
-            chassis_batch_ids=chassis_batch_ids,
-            matched=matched,
-        ), []
+    matched = facts.capture.matches_admitted(archived.archived_capture)
+    if matched:
+        facts.capture.use_admitted_tables(archived.archived_capture)
+    for name in _IMMUTABLE_VERSION_TABLES:
+        if name not in facts.capture.tables:
+            facts.capture.tables[name] = archived.table(name)
+    chassis_batch_ids = facts.capture.active_chassis_batch_ids(live_version or 0)
+    if live_version is not None:
+        live_withdrawn = frozenset(
+            row["batch_ref"]
+            for row in facts.capture.table("ScheduleBatchWithdrawals")
+            if row["version"] == live_version
+        )
+        archived_withdrawn = frozenset(
+            row["batch_ref"] for row in archived.table("ScheduleBatchWithdrawals") if row["version"] == live_version
+        )
+        if live_withdrawn != archived_withdrawn:
+            return _stale_admission(
+                _STALE_FACTS_MESSAGE,
+                facts,
+                live_version=live_version,
+                selected=selected,
+                chassis_batch_ids=chassis_batch_ids,
+                matched=False,
+            ), []
+    baseline = archived.baseline
     tasks = load_tasks()
     if not matched and not same_work_scope(
         archived.archived_capture,
