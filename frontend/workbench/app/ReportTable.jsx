@@ -7,10 +7,18 @@ import { Button, Icon, EmptyState } from './ResourceControls.jsx';
 const text = (value) => (value == null ? '未知' : String(value));
 // 实际时间缺失写「未确认」，计划时间缺失写「未排」；由调用处按列传缺值说明。
 const time = (value, missing = '未确认') => (value ? WorkbenchFormat.dateTime(value) : missing);
-// 单据/明细表与指标卡保留精确十进制（表头已写明单位的列只放数字，写在句子里的工时带「小时」，缺值只写「未知」）；
-// 资源工时汇总表按 hoursWithTitle 与图表同口径（浏览态最多 3 位小数，悬停 title 保留精确原值）。
-const amount = (value) => (value == null ? '未知' : WorkbenchFormat.number(value, { exact: true }));
-const hoursText = (value) => (value == null ? '未知' : WorkbenchFormat.hours(value, { exact: true }));
+function reportHours(value, unit = false) {
+  const hours = WorkbenchFormat.hoursWithTitle(value, { unit });
+  return <span title={hours.title}>{hours.text}</span>;
+}
+
+function knownSubtotal(row, unit = false) {
+  return (
+    <>
+      {reportHours(row.known_effective_processing_hours, unit)}（待补 {row.unknown_hour_events} 条）
+    </>
+  );
+}
 const minutes = (value) =>
   value == null ? '未知' : WorkbenchFormat.number(value, { digits: 2, trim: true }) + ' 分钟';
 const hoursColumns = new Set(['effective_processing_hours', 'known_effective_processing_hours']);
@@ -194,7 +202,6 @@ function Table({
   const empty = noFeedback(data.summary);
   const actual = (value) => actualValue(value, empty);
   const actualMissing = empty ? actual(null) : '未确认';
-  const actualAmount = (value) => (value == null ? actual(value) : amount(value));
   let columns;
   const detail = (row) => (
     <Button
@@ -259,36 +266,30 @@ function Table({
             row.unknown_record_count > 0 ? '数量未知 ' + row.unknown_record_count + ' 条' : null,
           ),
       },
-      // 完整工时（含合法 0 小时且无未知缺项）只显示清爽单值；仅当确有缺工时记录时才展示已知小计；钻取且整道另有其他资源报工时附注整道工时。
       {
         key: 'effective_processing_hours',
         title: '有效工时（小时）',
         min: 'qty',
         render: (row) => {
           if (row.processing_hours_applicable === false) return '不适用';
-          const primaryValue = actualAmount(row.effective_processing_hours);
-          const notes = [];
-          if (row.unknown_hour_events > 0)
-            notes.push(
-              '已知小计 ' +
-                amount(row.known_effective_processing_hours) +
-                '（待补 ' +
-                row.unknown_hour_events +
-                ' 条）',
-            );
-          if (row.operation_hours_context) {
-            const ctx = row.operation_hours_context;
-            notes.push(
-              ctx.unknown_hour_events > 0
-                ? '整道已知 ' +
-                    amount(ctx.known_effective_processing_hours) +
-                    '（待补 ' +
-                    ctx.unknown_hour_events +
-                    ' 条）'
-                : '整道共 ' + amount(ctx.effective_processing_hours),
-            );
-          }
-          return notes.length ? stack(primaryValue, notes.join(' · ')) : primaryValue;
+          const value = row.effective_processing_hours;
+          const primaryValue = value == null ? actual(value) : reportHours(value);
+          const partial = row.unknown_hour_events > 0;
+          const ctx = row.operation_hours_context;
+          if (!partial && !ctx) return primaryValue;
+          return stack(
+            primaryValue,
+            <>
+              {partial && <>已知小计 {knownSubtotal(row)}</>}
+              {partial && ctx && ' · '}
+              {ctx &&
+                (ctx.unknown_hour_events > 0 ? (
+                  <>整道已知 {knownSubtotal(ctx)}</>
+                ) : (
+                  <>整道共 {reportHours(ctx.effective_processing_hours)}</>
+                ))}
+            </>,
+          );
         },
       },
       { key: 'action', title: '详情', action: true, render: detail },
@@ -327,7 +328,7 @@ function Table({
         render: (row) =>
           row.processing_hours_applicable === false
             ? '不适用'
-            : currentReportValue(row.effective_processing_hours, amount),
+            : currentReportValue(row.effective_processing_hours, reportHours),
       },
       {
         key: 'machine_label',
@@ -366,11 +367,12 @@ function Table({
       key: column.key,
       title: column.label,
       min: numericColumns.has(column.key) ? 'qty' : 'name',
-      render: (row) => {
-        if (!hoursColumns.has(column.key)) return <CellText value={text(row[column.key])} label={column.label} />;
-        const hours = WorkbenchFormat.hoursWithTitle(row[column.key], { unit: false });
-        return <span title={hours.title}>{hours.text}</span>;
-      },
+      render: (row) =>
+        hoursColumns.has(column.key) ? (
+          reportHours(row[column.key])
+        ) : (
+          <CellText value={text(row[column.key])} label={column.label} />
+        ),
       align: numericColumns.has(column.key) ? 'right' : undefined,
     }));
   const visible = columns.filter((column) => column.key !== 'action' || typeof onDetail === 'function');
@@ -422,18 +424,16 @@ function Metrics({ summary: s, topic }) {
               ? '不适用'
               : s.effective_processing_hours == null
                 ? actual(null)
-                : amount(s.effective_processing_hours),
-            hoursNotApplicable
-              ? '外协工序不计有效工时'
-              : empty
-                ? '暂无现场工时记录'
-                : s.unknown_hour_events > 0
-                  ? '已知小计 ' +
-                    hoursText(s.known_effective_processing_hours) +
-                    '；待补 ' +
-                    s.unknown_hour_events +
-                    ' 条'
-                  : '全部报工工时完整',
+                : reportHours(s.effective_processing_hours),
+            hoursNotApplicable ? (
+              '外协工序不计有效工时'
+            ) : empty ? (
+              '暂无现场工时记录'
+            ) : s.unknown_hour_events > 0 ? (
+              <>已知小计 {knownSubtotal(s, true)}</>
+            ) : (
+              '全部报工工时完整'
+            ),
             undefined,
             hoursNotApplicable || s.effective_processing_hours == null ? undefined : '小时',
           ],
@@ -447,4 +447,4 @@ function Metrics({ summary: s, topic }) {
   );
 }
 
-export { Table, Metrics, text, time, hoursText, CellText };
+export { Table, Metrics, text, time, reportHours, CellText };

@@ -47,6 +47,7 @@ from web.bootstrap.launcher_lock_result import read_runtime_lock_result_from_sta
 from web.bootstrap.launcher_paths import db_scope_lock_path, resolve_runtime_db_path, runtime_lock_path
 from web.bootstrap.launcher_processes import current_process_executable
 from web.bootstrap.launcher_stop import _request_runtime_shutdown
+from web.bootstrap.runtime_server import create_runtime_server
 from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 from web.sample_suite.sample_http import SampleClient
 
@@ -136,13 +137,13 @@ def test_win7_pe_header_validation_and_frozen_solver_location(tmp_path: Path, mo
 
     prefix = "计算内核不能在 Win7 x64 上运行：" + PORTABLE_SOLVER_REL_PATH + "："
     suffix = "。请用 Win7 兼容 Go 1.27 工具链按 GOOS=windows GOARCH=amd64 重新运行 build_win7_onedir.bat。"
-    for kwargs, problem in (
-        ({"machine": 0xAA64}, "Machine=0xaa64，应为 0x8664（x64）"),
-        ({"os_ver": (6, 2)}, "操作系统版本 6.2 高于 6.1（Win7）"),
-        ({"subsystem_ver": (10, 0)}, "子系统版本 10.0 高于 6.1（Win7）"),
-        ({"subsystem": 2}, "Subsystem=2，应为 3（控制台）"),
+    for binary, problem in (
+        (_build_win7_x64_pe(machine=0xAA64), "Machine=0xaa64，应为 0x8664（x64）"),
+        (_build_win7_x64_pe(os_ver=(6, 2)), "操作系统版本 6.2 高于 6.1（Win7）"),
+        (_build_win7_x64_pe(subsystem_ver=(10, 0)), "子系统版本 10.0 高于 6.1（Win7）"),
+        (_build_win7_x64_pe(subsystem=2), "Subsystem=2，应为 3（控制台）"),
     ):
-        solver.write_bytes(_build_win7_x64_pe(**kwargs))
+        solver.write_bytes(binary)
         with pytest.raises(RuntimeError) as excinfo:
             validate_dist_exe._assert_solver_bundled(str(tmp_path))
         assert str(excinfo.value) == prefix + problem + suffix
@@ -679,7 +680,7 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path: Path, mon
             )
             is True
         )
-        assert SampleClient(base, timeout=2.0).get("/api/workbench/v1/ping") == {"pong": True}
+        assert SampleClient(base, timeout=2).get("/api/workbench/v1/ping") == {"pong": True}
         assert json.loads(validate_dist_exe._http_get_text(base + "/system/health", timeout=2.0))["status"] == "ok"
         assert (
             validate_dist_exe._http_get_bytes(base + "/static/workbench/app/main.js", timeout=2.0)
@@ -718,6 +719,17 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path: Path, mon
         t_app.join(timeout=5)
         proxy_srv.server_close()
         app_srv.server_close()
+
+
+def test_delivery_validator_reads_real_dashboard(app_client):
+    with create_runtime_server(app_client.application, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            validate_dist_exe._assert_workbench_dashboard_api(f"http://127.0.0.1:{server.server_port}")
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_app_create_app_smoke(db_env, monkeypatch) -> None:

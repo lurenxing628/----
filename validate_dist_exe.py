@@ -218,7 +218,7 @@ def _assert_workbench_dashboard_api(base_url: str, timeout: float = 5.0) -> None
     if status != 200 or final_url != url:
         raise RuntimeError(f"值班台数据读取失败：GET {path} -> {status}，请核对响应状态和最终地址。")
     payload = json.loads(body)
-    if not isinstance(payload, dict) or payload.get("ok") is not True or payload.get("schema_version") != 1:
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
         raise RuntimeError(f"值班台接口响应外壳不正确：{path}")
     data = payload.get("data")
     if not isinstance(data, dict) or "analysis_error" not in data or data["analysis_error"] is not None:

@@ -2,13 +2,15 @@ import { ReportHistory } from './ReportEvidence.jsx';
 import React from './shared/runtime/react.js';
 import { Page } from './ReportControls.jsx';
 import { useQuery } from './shared/session/query.js';
-import { text, time, hoursText, CellText } from './ReportTable.jsx';
+import { text, time, CellText } from './ReportTable.jsx';
 import ReportAPI from './ReportAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import { Button, ErrorBox, EmptyState } from './ResourceControls.jsx';
+
+const hoursText = (value) => WorkbenchFormat.hours(value, { exact: true });
 
 function Record({ record, disabled, onLocate }) {
   const history = record.correction_history;

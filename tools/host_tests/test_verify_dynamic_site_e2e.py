@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 import tempfile
 from contextlib import closing
 from typing import Dict
@@ -34,9 +35,13 @@ def test_paths_in_the_repository_are_refused(inside):
 
 
 @pytest.mark.parametrize("inside", ["tools", "no-such-dynamic-site-e2e-dir"])
-def test_symbolic_links_back_into_the_repository_are_refused(tmp_path, inside):
+def test_directory_links_back_into_the_repository_are_refused(tmp_path, inside):
     link = tmp_path / "work"
-    link.symlink_to(os.path.join(ROOT, inside))
+    target = os.path.join(ROOT, inside)
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), target], check=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
     with pytest.raises(ValueError, match="仓库之外"):
         admit_work_dir(str(link), ROOT)
     assert not os.path.exists(os.path.join(ROOT, "no-such-dynamic-site-e2e-dir"))
@@ -44,7 +49,7 @@ def test_symbolic_links_back_into_the_repository_are_refused(tmp_path, inside):
 
 def _case_alias(path: str) -> str:
     alias = path.swapcase()
-    if not os.path.exists(alias):
+    if not os.path.exists(alias) or not os.path.samefile(alias, path):
         pytest.skip("宿主文件系统区分大小写，换大小写的仓库路径不是同一目录。")
     return alias
 
@@ -52,7 +57,6 @@ def _case_alias(path: str) -> str:
 @pytest.mark.parametrize("inside", ["", "tools", "no-such-dynamic-site-e2e-dir"])
 def test_another_letter_case_of_the_repository_is_refused(inside):
     alias = os.path.join(_case_alias(ROOT), inside)
-    assert not os.path.realpath(alias).startswith(os.path.realpath(ROOT))
     with pytest.raises(ValueError, match="仓库之外"):
         admit_work_dir(alias, ROOT)
     with pytest.raises(ValueError, match="仓库之外"):

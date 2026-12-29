@@ -17,9 +17,9 @@
   }
   function sumHours(amounts) {
     let known3 = null, unknown2 = 0;
-    for (const amount8 of amounts) {
-      if (amount8 === null) unknown2++;
-      else known3 = known3 === null ? amount8 : add(known3, amount8);
+    for (const amount7 of amounts) {
+      if (amount7 === null) unknown2++;
+      else known3 = known3 === null ? amount7 : add(known3, amount7);
     }
     return { known: known3, unknown: unknown2 };
   }
@@ -31,13 +31,13 @@
     }
     return { known: known3, unknown: unknown2 };
   }
-  function exactHoursText(amount8) {
-    const digits = amount8.coefficient.toString().padStart(amount8.scale + 1, "0");
-    const integer2 = digits.slice(0, digits.length - amount8.scale), fraction = digits.slice(digits.length - amount8.scale).replace(/0+$/, "");
+  function exactHoursText(amount7) {
+    const digits = amount7.coefficient.toString().padStart(amount7.scale + 1, "0");
+    const integer2 = digits.slice(0, digits.length - amount7.scale), fraction = digits.slice(digits.length - amount7.scale).replace(/0+$/, "");
     return fraction ? integer2 + "." + fraction : integer2;
   }
-  function hoursNumber(amount8) {
-    return Number(exactHoursText(amount8));
+  function hoursNumber(amount7) {
+    return Number(exactHoursText(amount7));
   }
   var Hours = { parseHours, sumHours, combineHours, exactHoursText, hoursNumber };
   var hours_default = Hours;
@@ -26876,8 +26876,8 @@
         }
       );
     };
-    const amount8 = (value6) => parseDecimalText(value6);
-    const quantity2 = amount8(draft6.completed_quantity), effectiveHours = amount8(draft6.effective_processing_hours);
+    const amount7 = (value6) => parseDecimalText(value6);
+    const quantity2 = amount7(draft6.completed_quantity), effectiveHours = amount7(draft6.effective_processing_hours);
     const previousQuantity = record ? Number(record.completed_quantity) : 0;
     const cumulative = quantity2 === null || !Number.isSafeInteger(quantity2) || quantity2 < 0 || task.execution.known_completed_quantity === null ? null : task.execution.known_completed_quantity - previousQuantity + quantity2;
     const start = parseStampMs(draft6.actual_start), end = parseStampMs(draft6.actual_end);
@@ -31023,8 +31023,13 @@
   // frontend/workbench/app/ReportTable.jsx
   var text6 = (value6) => value6 == null ? "未知" : String(value6);
   var time3 = (value6, missing = "未确认") => value6 ? WorkbenchFormat_default.dateTime(value6) : missing;
-  var amount3 = (value6) => value6 == null ? "未知" : WorkbenchFormat_default.number(value6, { exact: true });
-  var hoursText = (value6) => value6 == null ? "未知" : WorkbenchFormat_default.hours(value6, { exact: true });
+  function reportHours(value6, unit = false) {
+    const hours7 = WorkbenchFormat_default.hoursWithTitle(value6, { unit });
+    return /* @__PURE__ */ react_default.createElement("span", { title: hours7.title }, hours7.text);
+  }
+  function knownSubtotal(row, unit = false) {
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, reportHours(row.known_effective_processing_hours, unit), "（待补 ", row.unknown_hour_events, " 条）");
+  }
   var minutes = (value6) => value6 == null ? "未知" : WorkbenchFormat_default.number(value6, { digits: 2, trim: true }) + " 分钟";
   var hoursColumns = /* @__PURE__ */ new Set(["effective_processing_hours", "known_effective_processing_hours"]);
   var numericColumns = /* @__PURE__ */ new Set([
@@ -31155,7 +31160,6 @@
     const empty3 = noFeedback(data.summary);
     const actual = (value6) => actualValue(value6, empty3);
     const actualMissing = empty3 ? actual(null) : "未确认";
-    const actualAmount = (value6) => value6 == null ? actual(value6) : amount3(value6);
     let columns5;
     const detail5 = (row) => /* @__PURE__ */ react_default.createElement(
       Button,
@@ -31208,26 +31212,21 @@
             row.unknown_record_count > 0 ? "数量未知 " + row.unknown_record_count + " 条" : null
           )
         },
-        // 完整工时（含合法 0 小时且无未知缺项）只显示清爽单值；仅当确有缺工时记录时才展示已知小计；钻取且整道另有其他资源报工时附注整道工时。
         {
           key: "effective_processing_hours",
           title: "有效工时（小时）",
           min: "qty",
           render: (row) => {
             if (row.processing_hours_applicable === false) return "不适用";
-            const primaryValue = actualAmount(row.effective_processing_hours);
-            const notes = [];
-            if (row.unknown_hour_events > 0)
-              notes.push(
-                "已知小计 " + amount3(row.known_effective_processing_hours) + "（待补 " + row.unknown_hour_events + " 条）"
-              );
-            if (row.operation_hours_context) {
-              const ctx = row.operation_hours_context;
-              notes.push(
-                ctx.unknown_hour_events > 0 ? "整道已知 " + amount3(ctx.known_effective_processing_hours) + "（待补 " + ctx.unknown_hour_events + " 条）" : "整道共 " + amount3(ctx.effective_processing_hours)
-              );
-            }
-            return notes.length ? stack(primaryValue, notes.join(" · ")) : primaryValue;
+            const value6 = row.effective_processing_hours;
+            const primaryValue = value6 == null ? actual(value6) : reportHours(value6);
+            const partial = row.unknown_hour_events > 0;
+            const ctx = row.operation_hours_context;
+            if (!partial && !ctx) return primaryValue;
+            return stack(
+              primaryValue,
+              /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, partial && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "已知小计 ", knownSubtotal(row)), partial && ctx && " · ", ctx && (ctx.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "整道已知 ", knownSubtotal(ctx)) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "整道共 ", reportHours(ctx.effective_processing_hours))))
+            );
           }
         },
         { key: "action", title: "详情", action: true, render: detail5 }
@@ -31262,7 +31261,7 @@
           key: "effective_processing_hours",
           title: "有效工时（小时）",
           min: "qty",
-          render: (row) => row.processing_hours_applicable === false ? "不适用" : currentReportValue(row.effective_processing_hours, amount3)
+          render: (row) => row.processing_hours_applicable === false ? "不适用" : currentReportValue(row.effective_processing_hours, reportHours)
         },
         {
           key: "machine_label",
@@ -31301,11 +31300,7 @@
         key: column.key,
         title: column.label,
         min: numericColumns.has(column.key) ? "qty" : "name",
-        render: (row) => {
-          if (!hoursColumns.has(column.key)) return /* @__PURE__ */ react_default.createElement(CellText, { value: text6(row[column.key]), label: column.label });
-          const hours7 = WorkbenchFormat_default.hoursWithTitle(row[column.key], { unit: false });
-          return /* @__PURE__ */ react_default.createElement("span", { title: hours7.title }, hours7.text);
-        },
+        render: (row) => hoursColumns.has(column.key) ? reportHours(row[column.key]) : /* @__PURE__ */ react_default.createElement(CellText, { value: text6(row[column.key]), label: column.label }),
         align: numericColumns.has(column.key) ? "right" : void 0
       }));
     const visible2 = columns5.filter((column) => column.key !== "action" || typeof onDetail === "function");
@@ -31341,8 +31336,8 @@
       ["逐次报工", s.production_reports, "当前范围逐次报工"],
       [
         "有效工时",
-        hoursNotApplicable ? "不适用" : s.effective_processing_hours == null ? actual(null) : amount3(s.effective_processing_hours),
-        hoursNotApplicable ? "外协工序不计有效工时" : empty3 ? "暂无现场工时记录" : s.unknown_hour_events > 0 ? "已知小计 " + hoursText(s.known_effective_processing_hours) + "；待补 " + s.unknown_hour_events + " 条" : "全部报工工时完整",
+        hoursNotApplicable ? "不适用" : s.effective_processing_hours == null ? actual(null) : reportHours(s.effective_processing_hours),
+        hoursNotApplicable ? "外协工序不计有效工时" : empty3 ? "暂无现场工时记录" : s.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "已知小计 ", knownSubtotal(s, true)) : "全部报工工时完整",
         void 0,
         hoursNotApplicable || s.effective_processing_hours == null ? void 0 : "小时"
       ]
@@ -31390,10 +31385,6 @@
   // frontend/workbench/app/ReviewCharts.jsx
   var title3 = "趋势、偏差与资源分析";
   var resourceKey = (row) => row.resource_ref || "unassigned";
-  function insightHours(value6) {
-    const hours7 = WorkbenchFormat_default.hoursWithTitle(value6);
-    return /* @__PURE__ */ react_default.createElement("span", { title: hours7.title }, hours7.text);
-  }
   function ResourceHours({ data, onSelect, view: view2, onChange, disabled }) {
     const { kind: kind2, page } = view2;
     const rows2 = data.resources[kind2 === "machine" ? "machines" : "people"], pages = Math.max(1, Math.ceil(rows2.length / 6));
@@ -31496,7 +31487,7 @@
       actual: row.actual
     }));
     const bothDistributionsEmpty = !finish.some((row) => row.count) && !aging.some((row) => row.count);
-    const body = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "er-overview-grid" }, /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-trend" }, /* @__PURE__ */ react_default.createElement("h3", null, "计划与实际累计完工"), /* @__PURE__ */ react_default.createElement(TrendChart, { points, label: "范围内工序累计完工" })), /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-insights" }, /* @__PURE__ */ react_default.createElement("h3", null, "记录要点"), /* @__PURE__ */ react_default.createElement("p", null, "已完工但超期 ", insights.finish_late, " 道；到期未完工 ", insights.unclosed_due, " 道。"), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", insights.production_reports, " 条。"), !noFeedback(insights) && /* @__PURE__ */ react_default.createElement("p", null, insights.processing_hours_applicable === false ? "外协工序不计有效加工工时。" : insights.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "已记录有效加工工时 ", insightHours(insights.known_effective_processing_hours), "（另有", " ", insights.unknown_hour_events, " 条工时未填）。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "。")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, [
+    const body = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "er-overview-grid" }, /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-trend" }, /* @__PURE__ */ react_default.createElement("h3", null, "计划与实际累计完工"), /* @__PURE__ */ react_default.createElement(TrendChart, { points, label: "范围内工序累计完工" })), /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-insights" }, /* @__PURE__ */ react_default.createElement("h3", null, "记录要点"), /* @__PURE__ */ react_default.createElement("p", null, "已完工但超期 ", insights.finish_late, " 道；到期未完工 ", insights.unclosed_due, " 道。"), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", insights.production_reports, " 条。"), !noFeedback(insights) && /* @__PURE__ */ react_default.createElement("p", null, insights.processing_hours_applicable === false ? "外协工序不计有效加工工时。" : insights.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "已记录有效加工工时 ", reportHours(insights.known_effective_processing_hours, true), "（另有", " ", insights.unknown_hour_events, " 条工时未填）。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", reportHours(insights.effective_processing_hours, true), "。")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, [
       ["finish_late", "超期完工明细"],
       ["unclosed", "到期未完工明细"],
       [data.scope.focus, "工序明细"]
@@ -31526,6 +31517,7 @@
   }
 
   // frontend/workbench/app/ReportDetail.jsx
+  var hoursText = (value6) => WorkbenchFormat_default.hours(value6, { exact: true });
   function Record({ record, disabled, onLocate }) {
     const history2 = record.correction_history;
     const { first, latest, correctionCount } = WorkbenchFormat_default.reportHistorySummary(history2);
@@ -32297,7 +32289,7 @@
 
   // frontend/workbench/app/ResourceRail.jsx
   var weekdays3 = ["一", "二", "三", "四", "五", "六", "日"];
-  var amount4 = (value6) => WorkbenchFormat_default.number(value6, { digits: 1 });
+  var amount3 = (value6) => WorkbenchFormat_default.number(value6, { digits: 1 });
   var integer = (value6) => WorkbenchFormat_default.number(value6, { digits: 0 });
   var countLabels = { ...WorkbenchTerms_default.resource_statuses, leave: "请假", pending_review: "待复核" };
   var chipOrder = ["process", "material", "op_int", "machine", "operator", "op_ext", "supplier"];
@@ -32379,7 +32371,7 @@
             title: value6 ? dayText(day) : loading ? "正在读取工作日历" : error || "工作日历暂无数据"
           },
           /* @__PURE__ */ react_default.createElement("span", { className: "hb-sl" }, weekdays3[day.weekday]),
-          /* @__PURE__ */ react_default.createElement("span", { className: "rail-day-value" }, /* @__PURE__ */ react_default.createElement(MetricValue, { pending: loading }, effective ? rest ? effective.rest_reason === "priorities_disabled" ? "禁排" : "休息" : amount4(effective.effective_hours) : "未知"))
+          /* @__PURE__ */ react_default.createElement("span", { className: "rail-day-value" }, /* @__PURE__ */ react_default.createElement(MetricValue, { pending: loading }, effective ? rest ? effective.rest_reason === "priorities_disabled" ? "禁排" : "休息" : amount3(effective.effective_hours) : "未知"))
         );
       })), /* @__PURE__ */ react_default.createElement("span", { className: "rail-calendar-source" }, /* @__PURE__ */ react_default.createElement(MetricValue, { pending: loading }, source4, " · ", /* @__PURE__ */ react_default.createElement("span", { className: "rail-calendar-shift" }, "标准班次 ", standardText, " / 日"))))
     );
@@ -39779,7 +39771,7 @@
   }
 
   // frontend/workbench/app/RunOperationEffort.jsx
-  var amount5 = (value6, suffix = "") => value6 == null ? "未记录" : (typeof value6 === "string" ? WorkbenchFormat_default.integerText(value6) : WorkbenchFormat_default.number(value6, { digits: 3, trim: true })) + suffix;
+  var amount4 = (value6, suffix = "") => value6 == null ? "未记录" : (typeof value6 === "string" ? WorkbenchFormat_default.integerText(value6) : WorkbenchFormat_default.number(value6, { digits: 3, trim: true })) + suffix;
   function dedupeResources(resources) {
     return resources.filter((resource3, index, list4) => resource3 && (index === 0 || list4[index - 1].ref !== resource3.ref));
   }
@@ -39804,9 +39796,9 @@
     if (!beforeNonStd && !afterNonStd && before[key3] === after[key3]) return shown;
     return hours5(before[key3], before.state, formatKnown, missingText2) + " → " + shown;
   }
-  var detailHours = (value6, state) => hours5(value6, state, (known3) => amount5(known3, " 小时"), "—");
+  var detailHours = (value6, state) => hours5(value6, state, (known3) => amount4(known3, " 小时"), "—");
   function Standard({ value: value6 }) {
-    return /* @__PURE__ */ react_default.createElement("details", { className: "rd-effort-record" }, /* @__PURE__ */ react_default.createElement("summary", null, "归档工序标准记录"), /* @__PURE__ */ react_default.createElement("dl", null, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "标准准备"), /* @__PURE__ */ react_default.createElement("dd", null, amount5(value6.setup_standard_hours, " 小时"))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.unit_standard_hours), /* @__PURE__ */ react_default.createElement("dd", null, amount5(value6.unit_standard_hours, " 小时"))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.standard_total_hours), /* @__PURE__ */ react_default.createElement("dd", null, value6.state === "not_applicable" ? WorkbenchTerms_default.effort_states.not_applicable : amount5(value6.standard_total_hours, " 小时"))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "记录数量 / 剩余数量"), /* @__PURE__ */ react_default.createElement("dd", null, amount5(value6.target_quantity), " / ", amount5(value6.remaining_quantity)))), value6.reason && /* @__PURE__ */ react_default.createElement("small", null, value6.reason.message));
+    return /* @__PURE__ */ react_default.createElement("details", { className: "rd-effort-record" }, /* @__PURE__ */ react_default.createElement("summary", null, "归档工序标准记录"), /* @__PURE__ */ react_default.createElement("dl", null, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "标准准备"), /* @__PURE__ */ react_default.createElement("dd", null, amount4(value6.setup_standard_hours, " 小时"))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.unit_standard_hours), /* @__PURE__ */ react_default.createElement("dd", null, amount4(value6.unit_standard_hours, " 小时"))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.standard_total_hours), /* @__PURE__ */ react_default.createElement("dd", null, value6.state === "not_applicable" ? WorkbenchTerms_default.effort_states.not_applicable : amount4(value6.standard_total_hours, " 小时"))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "记录数量 / 剩余数量"), /* @__PURE__ */ react_default.createElement("dd", null, amount4(value6.target_quantity), " / ", amount4(value6.remaining_quantity)))), value6.reason && /* @__PURE__ */ react_default.createElement("small", null, value6.reason.message));
   }
   function Source2({ value: value6, showHours }) {
     const source4 = value6.evidence_source;
@@ -39817,7 +39809,7 @@
       scenario: "试调记录",
       official: "正式计划记录"
     };
-    return /* @__PURE__ */ react_default.createElement("details", { className: "rd-effort-record" }, /* @__PURE__ */ react_default.createElement("summary", null, "需求依据与数量"), /* @__PURE__ */ react_default.createElement("dl", null, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "工时来源"), /* @__PURE__ */ react_default.createElement("dd", null, value6.effort_basis ? WorkbenchTerms_default.effort_basis_labels[value6.effort_basis] : "工时需求未保存")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.requirement_role), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.effort_roles[value6.requirement_role])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.target_quantity), /* @__PURE__ */ react_default.createElement("dd", null, amount5(value6.target_quantity), " · ", WorkbenchTerms_default.effort_quantity_bases[value6.quantity_basis])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.execution_target_quantity), /* @__PURE__ */ react_default.createElement("dd", null, amount5(value6.execution_target_quantity), " · ", WorkbenchTerms_default.effort_quantity_bases[value6.execution_quantity_basis])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.remaining_quantity), /* @__PURE__ */ react_default.createElement("dd", null, amount5(value6.remaining_quantity))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "保存来源"), /* @__PURE__ */ react_default.createElement("dd", null, source4 ? labels9[source4.kind] : "工时来源缺失", source4 && source4.version != null && " · 第 " + source4.version + " 版")), showHours && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.setup_state), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.setup_states[value6.setup_state]))), showHours && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, "准备 ", detailHours(value6.setup_standard_hours, value6.state), " · 加工", " ", detailHours(value6.processing_standard_hours, value6.state)), /* @__PURE__ */ react_default.createElement("small", null, WorkbenchTerms_default.operation_effort_labels.required_standard_hours, " ", detailHours(value6.required_standard_hours, value6.state))), source4 && /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("details", { className: "rd-effort-record" }, /* @__PURE__ */ react_default.createElement("summary", null, "需求依据与数量"), /* @__PURE__ */ react_default.createElement("dl", null, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "工时来源"), /* @__PURE__ */ react_default.createElement("dd", null, value6.effort_basis ? WorkbenchTerms_default.effort_basis_labels[value6.effort_basis] : "工时需求未保存")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.requirement_role), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.effort_roles[value6.requirement_role])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.target_quantity), /* @__PURE__ */ react_default.createElement("dd", null, amount4(value6.target_quantity), " · ", WorkbenchTerms_default.effort_quantity_bases[value6.quantity_basis])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.execution_target_quantity), /* @__PURE__ */ react_default.createElement("dd", null, amount4(value6.execution_target_quantity), " · ", WorkbenchTerms_default.effort_quantity_bases[value6.execution_quantity_basis])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.remaining_quantity), /* @__PURE__ */ react_default.createElement("dd", null, amount4(value6.remaining_quantity))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "保存来源"), /* @__PURE__ */ react_default.createElement("dd", null, source4 ? labels9[source4.kind] : "工时来源缺失", source4 && source4.version != null && " · 第 " + source4.version + " 版")), showHours && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.operation_effort_labels.setup_state), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.setup_states[value6.setup_state]))), showHours && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, "准备 ", detailHours(value6.setup_standard_hours, value6.state), " · 加工", " ", detailHours(value6.processing_standard_hours, value6.state)), /* @__PURE__ */ react_default.createElement("small", null, WorkbenchTerms_default.operation_effort_labels.required_standard_hours, " ", detailHours(value6.required_standard_hours, value6.state))), source4 && /* @__PURE__ */ react_default.createElement(
       WorkbenchReference,
       {
         entries: {
@@ -39840,7 +39832,7 @@
       const actual = actualResources(value6.arrangement, "machine");
       const planned = plannedResources(value6.arrangement, "machine");
       return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, actual.length > 0 && /* @__PURE__ */ react_default.createElement("small", null, "实际设备 ", actual.map(resourceName2).join("、")), planned.length > 0 && /* @__PURE__ */ react_default.createElement("small", null, "计划段设备 ", planned.map(resourceName2).join("、")));
-    })(), value6.source === "external" && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.operation_effort_labels.external_cycle_days, " ", amount5(value6.external_cycle_days)), /* @__PURE__ */ react_default.createElement("small", null, value6.external_group_label || "外协组 未记录", " ·", " ", WorkbenchTerms_default.merge_modes[value6.external_merge_mode] || "合并规则未记录")), /* @__PURE__ */ react_default.createElement(Source2, { value: value6, showHours: missing || nonStandard }), showStandard && /* @__PURE__ */ react_default.createElement(Standard, { value: value6.standard }), /* @__PURE__ */ react_default.createElement(Reasons2, { rows: value6.data_gaps }));
+    })(), value6.source === "external" && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.operation_effort_labels.external_cycle_days, " ", amount4(value6.external_cycle_days)), /* @__PURE__ */ react_default.createElement("small", null, value6.external_group_label || "外协组 未记录", " ·", " ", WorkbenchTerms_default.merge_modes[value6.external_merge_mode] || "合并规则未记录")), /* @__PURE__ */ react_default.createElement(Source2, { value: value6, showHours: missing || nonStandard }), showStandard && /* @__PURE__ */ react_default.createElement(Standard, { value: value6.standard }), /* @__PURE__ */ react_default.createElement(Reasons2, { rows: value6.data_gaps }));
   }
   function Detail5({ value: value6, compact }) {
     const Tag = compact ? "details" : "section", Heading = compact ? "summary" : "h4";
@@ -39852,7 +39844,7 @@
     Standard,
     hours: hours5,
     hoursPair,
-    amount: amount5,
+    amount: amount4,
     occupiedResources,
     actualResources,
     plannedResources
@@ -43189,7 +43181,7 @@
   // frontend/workbench/app/RunDecisionRecommendation.jsx
   var supports = { batch: "查看批次", operation: "查看工序", preparation: "查看准备", changeover: "查看切换" };
   var countText4 = (value6) => RunCandidateModel_default.number(value6);
-  function amount6(value6, sideState, item) {
+  function amount5(value6, sideState, item) {
     if (value6 === null) {
       if (sideState === "not_applicable") return WorkbenchTerms_default.delta_states.not_applicable;
       if (isUnknownStabilityBaseline(item.metric_key, item.reason)) return "未知";
@@ -43236,7 +43228,7 @@
         },
         folded ? stateLabel2 : item.text,
         item.reason && "（说明 " + reasonNumber + "）"
-      )), /* @__PURE__ */ react_default.createElement("td", null, amount6(item.reference_value, item.reference_state, item)), /* @__PURE__ */ react_default.createElement("td", null, amount6(item.selected_value, item.selected_state, item)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("span", { className: "rd-change rd-" + item.direction }, change), change !== stateLabel2 && /* @__PURE__ */ react_default.createElement("small", null, stateLabel2)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Support, { targets: item.supporting_refs, onSupport })));
+      )), /* @__PURE__ */ react_default.createElement("td", null, amount5(item.reference_value, item.reference_state, item)), /* @__PURE__ */ react_default.createElement("td", null, amount5(item.selected_value, item.selected_state, item)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("span", { className: "rd-change rd-" + item.direction }, change), change !== stateLabel2 && /* @__PURE__ */ react_default.createElement("small", null, stateLabel2)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Support, { targets: item.supporting_refs, onSupport })));
     }))), reasons.map((message, index) => /* @__PURE__ */ react_default.createElement("p", { className: "rc-muted", key: message, id: "rd-recommend-reason-" + (index + 1) }, "说明 ", index + 1, "：", message)));
   }
   var cutStatusLabels = {
@@ -43386,7 +43378,7 @@
     SelectionEvidence,
     CompletionEvidence,
     RemainingMetrics,
-    amount: amount6,
+    amount: amount5,
     Support,
     TradeoffItems,
     Differences,
@@ -46089,7 +46081,7 @@
       "钉死该批并重新排产"
     ));
   }
-  function amount7(value6, suffix = "") {
+  function amount6(value6, suffix = "") {
     return value6 == null ? "未记录" : RunCandidateModel_default.number(value6) + suffix;
   }
   function deliveryHours(value6, suffix = "") {
@@ -46107,7 +46099,7 @@
   function SummarySide({ summary: summary2, label: label3, absent, formal }) {
     const closedOut = absent ? 0 : summary2.closed_out_batch_count;
     const schedulableBatches = absent ? null : summary2.batch_count - closedOut;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "rd-summary-side" }, /* @__PURE__ */ react_default.createElement("strong", null, label3), absent ? /* @__PURE__ */ react_default.createElement("p", null, formal ? "排产时尚无正式计划，无对比方案。" : "请在上方选择对比基准。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, "工序已排齐 ", amount7(summary2.complete_batch_count), " / ", amount7(schedulableBatches), " 批"), closedOut > 0 && /* @__PURE__ */ react_default.createElement("span", null, "已结案退出 ", amount7(closedOut), " 批"), /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.overdue_label(WorkbenchTerms_default.has_actual_delivery(summary2)), " ", riskValue(summary2, "overdue_count"), summary2.overdue_count === null && summary2.known_due_count > 0 && "（已知 " + amount7(summary2.known_overdue_count, " 批") + "）", " ", "· 总拖期 ", riskValue(summary2, "total_tardiness_hours", " 小时", deliveryHours), summary2.total_tardiness_hours === null && summary2.known_due_count > 0 && "（已知小计 " + deliveryHours(summary2.known_tardiness_hours, " 小时") + "）"), /* @__PURE__ */ react_default.createElement("details", { className: "rd-summary-basis" }, /* @__PURE__ */ react_default.createElement("summary", null, "交期计算范围"), /* @__PURE__ */ react_default.createElement("p", null, WorkbenchTerms_default.delivery_coverage(summary2)), summary2.deferred_batch_count > 0 && /* @__PURE__ */ react_default.createElement("p", null, "全部未安排工序均因缺料的批次 ", amount7(summary2.deferred_batch_count, " 批")))));
+    return /* @__PURE__ */ react_default.createElement("div", { className: "rd-summary-side" }, /* @__PURE__ */ react_default.createElement("strong", null, label3), absent ? /* @__PURE__ */ react_default.createElement("p", null, formal ? "排产时尚无正式计划，无对比方案。" : "请在上方选择对比基准。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, "工序已排齐 ", amount6(summary2.complete_batch_count), " / ", amount6(schedulableBatches), " 批"), closedOut > 0 && /* @__PURE__ */ react_default.createElement("span", null, "已结案退出 ", amount6(closedOut), " 批"), /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.overdue_label(WorkbenchTerms_default.has_actual_delivery(summary2)), " ", riskValue(summary2, "overdue_count"), summary2.overdue_count === null && summary2.known_due_count > 0 && "（已知 " + amount6(summary2.known_overdue_count, " 批") + "）", " ", "· 总拖期 ", riskValue(summary2, "total_tardiness_hours", " 小时", deliveryHours), summary2.total_tardiness_hours === null && summary2.known_due_count > 0 && "（已知小计 " + deliveryHours(summary2.known_tardiness_hours, " 小时") + "）"), /* @__PURE__ */ react_default.createElement("details", { className: "rd-summary-basis" }, /* @__PURE__ */ react_default.createElement("summary", null, "交期计算范围"), /* @__PURE__ */ react_default.createElement("p", null, WorkbenchTerms_default.delivery_coverage(summary2)), summary2.deferred_batch_count > 0 && /* @__PURE__ */ react_default.createElement("p", null, "全部未安排工序均因缺料的批次 ", amount6(summary2.deferred_batch_count, " 批")))));
   }
   function Summary6({ data }) {
     const summary2 = data.summary, common2 = summary2.common_delivery;
@@ -46159,11 +46151,11 @@
   function BatchDelivery({ value: value6, absent }) {
     if (absent) return /* @__PURE__ */ react_default.createElement("span", { className: "rc-muted" }, WorkbenchTerms_default.arrangement_states.unavailable);
     if (WorkbenchTerms_default.is_actual_delivery(value6)) {
-      return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, WorkbenchTerms_default.delivery_completion_label(value6) + " · " + amount7(value6.operation_count, " 道工序")), /* @__PURE__ */ react_default.createElement("span", { title: value6.planned_finish ? WorkbenchFormat_default.dateTime(value6.planned_finish, { seconds: true }) : void 0 }, value6.planned_finish ? "报工确认完工：" + WorkbenchFormat_default.compactDateTime(value6.planned_finish, { year: true }) : "报工完工待确认"), /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.delivery_risk_label(value6.risk, value6.delivery_source), value6.delay_hours !== null && " · " + deliveryHours(value6.delay_hours, " 小时")));
+      return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, WorkbenchTerms_default.delivery_completion_label(value6) + " · " + amount6(value6.operation_count, " 道工序")), /* @__PURE__ */ react_default.createElement("span", { title: value6.planned_finish ? WorkbenchFormat_default.dateTime(value6.planned_finish, { seconds: true }) : void 0 }, value6.planned_finish ? "报工确认完工：" + WorkbenchFormat_default.compactDateTime(value6.planned_finish, { year: true }) : "报工完工待确认"), /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.delivery_risk_label(value6.risk, value6.delivery_source), value6.delay_hours !== null && " · " + deliveryHours(value6.delay_hours, " 小时")));
     }
     const missing = WorkbenchTerms_default.missing_arrangements(value6.ordinary_unscheduled_operation_count, value6.deferred_operation_count);
     const complete = value6.completion_state === "complete";
-    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, complete ? WorkbenchTerms_default.delivery_completion_states.complete + " · " + amount7(value6.operation_count, " 道工序") : "已安排 " + amount7(value6.scheduled_operation_count) + " / " + amount7(value6.operation_count) + " 道"), missing && /* @__PURE__ */ react_default.createElement("small", null, missing), value6.partial_planned_finish && /* @__PURE__ */ react_default.createElement("small", { title: WorkbenchFormat_default.dateTime(value6.partial_planned_finish, { seconds: true }) }, WorkbenchTerms_default.arrangement_labels.partial_finish, " ", WorkbenchFormat_default.compactDateTime(value6.partial_planned_finish, { year: true })), /* @__PURE__ */ react_default.createElement("span", { title: value6.planned_finish ? WorkbenchFormat_default.dateTime(value6.planned_finish, { seconds: true }) : void 0 }, value6.planned_finish ? WorkbenchTerms_default.arrangement_labels.planned_finish + "：" + WorkbenchFormat_default.compactDateTime(value6.planned_finish, { year: true }) : "批次完工待确认"), (complete || value6.risk !== "unknown" || value6.delay_hours !== null) && /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.delivery_risks[value6.risk], value6.delay_hours !== null && " · " + deliveryHours(value6.delay_hours, " 小时")));
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, complete ? WorkbenchTerms_default.delivery_completion_states.complete + " · " + amount6(value6.operation_count, " 道工序") : "已安排 " + amount6(value6.scheduled_operation_count) + " / " + amount6(value6.operation_count) + " 道"), missing && /* @__PURE__ */ react_default.createElement("small", null, missing), value6.partial_planned_finish && /* @__PURE__ */ react_default.createElement("small", { title: WorkbenchFormat_default.dateTime(value6.partial_planned_finish, { seconds: true }) }, WorkbenchTerms_default.arrangement_labels.partial_finish, " ", WorkbenchFormat_default.compactDateTime(value6.partial_planned_finish, { year: true })), /* @__PURE__ */ react_default.createElement("span", { title: value6.planned_finish ? WorkbenchFormat_default.dateTime(value6.planned_finish, { seconds: true }) : void 0 }, value6.planned_finish ? WorkbenchTerms_default.arrangement_labels.planned_finish + "：" + WorkbenchFormat_default.compactDateTime(value6.planned_finish, { year: true }) : "批次完工待确认"), (complete || value6.risk !== "unknown" || value6.delay_hours !== null) && /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.delivery_risks[value6.risk], value6.delay_hours !== null && " · " + deliveryHours(value6.delay_hours, " 小时")));
   }
   function resourceText5(codes, ref, label3) {
     return WorkbenchFormat_default.resourceLabel(codes[ref], label3);
@@ -46187,13 +46179,13 @@
     const retention = (reason3) => reason3 === null ? "无安排" : WorkbenchTerms_default.retention_reasons[reason3];
     const reported = value6.execution_state !== "unreported";
     const actualRange = value6.first_actual_start || value6.confirmed_finish ? WorkbenchFormat_default.rangeParts(value6.first_actual_start, value6.confirmed_finish) : null;
-    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, value6.protected_at_admission && /* @__PURE__ */ react_default.createElement("strong", null, "排产时保留原安排"), reported && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.execution_states[value6.execution_state], value6.data_quality !== "complete" && " · " + WorkbenchTerms_default.data_quality[value6.data_quality]), /* @__PURE__ */ react_default.createElement("small", null, "已完工 ", amount7(value6.known_completed_quantity, " 件"), " · 剩余 ", amount7(value6.remaining_quantity, " 件"))), !reported && value6.data_quality === "invalid" && /* @__PURE__ */ react_default.createElement("span", null, "报工资料需复核"), value6.first_actual_start && /* @__PURE__ */ react_default.createElement("small", { title: actualRange.startExact }, "实际开工 ", actualRange.startText), value6.confirmed_finish && /* @__PURE__ */ react_default.createElement("small", { title: actualRange.endExact }, "报工完工 ", actualRange.endText), /* @__PURE__ */ react_default.createElement("details", { className: "rd-effort-record" }, /* @__PURE__ */ react_default.createElement("summary", null, "报工与保留记录"), /* @__PURE__ */ react_default.createElement("span", null, "报工：", WorkbenchTerms_default.execution_states[value6.execution_state], " · ", WorkbenchTerms_default.data_quality[value6.data_quality]), /* @__PURE__ */ react_default.createElement("span", null, "已完工 ", amount7(value6.known_completed_quantity, " 件"), " · 剩余 ", amount7(value6.remaining_quantity, " 件")), /* @__PURE__ */ react_default.createElement("span", null, "排产时保留 ", value6.protected_at_admission ? "是" : "否", " · 所选方案保留原因", " ", retention(value6.selected_retention_reason), " · 对比基准保留原因 ", retention(value6.reference_retention_reason))), /* @__PURE__ */ react_default.createElement(Reasons2, { rows: value6.reasons }));
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, value6.protected_at_admission && /* @__PURE__ */ react_default.createElement("strong", null, "排产时保留原安排"), reported && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.execution_states[value6.execution_state], value6.data_quality !== "complete" && " · " + WorkbenchTerms_default.data_quality[value6.data_quality]), /* @__PURE__ */ react_default.createElement("small", null, "已完工 ", amount6(value6.known_completed_quantity, " 件"), " · 剩余 ", amount6(value6.remaining_quantity, " 件"))), !reported && value6.data_quality === "invalid" && /* @__PURE__ */ react_default.createElement("span", null, "报工资料需复核"), value6.first_actual_start && /* @__PURE__ */ react_default.createElement("small", { title: actualRange.startExact }, "实际开工 ", actualRange.startText), value6.confirmed_finish && /* @__PURE__ */ react_default.createElement("small", { title: actualRange.endExact }, "报工完工 ", actualRange.endText), /* @__PURE__ */ react_default.createElement("details", { className: "rd-effort-record" }, /* @__PURE__ */ react_default.createElement("summary", null, "报工与保留记录"), /* @__PURE__ */ react_default.createElement("span", null, "报工：", WorkbenchTerms_default.execution_states[value6.execution_state], " · ", WorkbenchTerms_default.data_quality[value6.data_quality]), /* @__PURE__ */ react_default.createElement("span", null, "已完工 ", amount6(value6.known_completed_quantity, " 件"), " · 剩余 ", amount6(value6.remaining_quantity, " 件")), /* @__PURE__ */ react_default.createElement("span", null, "排产时保留 ", value6.protected_at_admission ? "是" : "否", " · 所选方案保留原因", " ", retention(value6.selected_retention_reason), " · 对比基准保留原因 ", retention(value6.reference_retention_reason))), /* @__PURE__ */ react_default.createElement(Reasons2, { rows: value6.reasons }));
   }
   function CurrentRisk({ row }) {
     const value6 = row.after, actual = WorkbenchTerms_default.is_actual_delivery(value6);
     const missing = actual ? null : WorkbenchTerms_default.missing_arrangements(value6.ordinary_unscheduled_operation_count, value6.deferred_operation_count);
     const riskText = WorkbenchTerms_default.delivery_risk_label(value6.risk, value6.delivery_source);
-    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", { className: "rd-batch-risk rd-risk-" + value6.risk }, riskText, value6.delay_hours !== null && " · " + deliveryHours(value6.delay_hours, " 小时")), missing && /* @__PURE__ */ react_default.createElement("small", null, missing), /* @__PURE__ */ react_default.createElement("small", null, actual ? WorkbenchTerms_default.delivery_completion_label(value6) + " · " + amount7(value6.operation_count, " 道工序") : amount7(value6.scheduled_operation_count) + " / " + amount7(value6.operation_count) + " 道已安排"));
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", { className: "rd-batch-risk rd-risk-" + value6.risk }, riskText, value6.delay_hours !== null && " · " + deliveryHours(value6.delay_hours, " 小时")), missing && /* @__PURE__ */ react_default.createElement("small", null, missing), /* @__PURE__ */ react_default.createElement("small", null, actual ? WorkbenchTerms_default.delivery_completion_label(value6) + " · " + amount6(value6.operation_count, " 道工序") : amount6(value6.scheduled_operation_count) + " / " + amount6(value6.operation_count) + " 道已安排"));
   }
   function BatchList({
     data,
@@ -46254,7 +46246,7 @@
           },
           row.after.planned_finish ? WorkbenchFormat_default.compactDateTime(row.after.planned_finish) : WorkbenchTerms_default.delivery_completion_label(row.after)
         ), WorkbenchTerms_default.is_actual_delivery(row.after) && row.after.planned_finish && /* @__PURE__ */ react_default.createElement("small", null, "报工确认完工"), !row.after.planned_finish && row.after.partial_planned_finish && /* @__PURE__ */ react_default.createElement("small", { title: WorkbenchFormat_default.dateTime(row.after.partial_planned_finish, { seconds: true }) }, "已排部分至 ", WorkbenchFormat_default.compactDateTime(row.after.partial_planned_finish))),
-        difference && /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("strong", null, amount7(row.operation_change_count, " 道工序有变化")), /* @__PURE__ */ react_default.createElement("small", null, "批次末端", " ", WorkbenchTerms_default.batch_delta_text(
+        difference && /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("strong", null, amount6(row.operation_change_count, " 道工序有变化")), /* @__PURE__ */ react_default.createElement("small", null, "批次末端", " ", WorkbenchTerms_default.batch_delta_text(
           row.finish_delta_hours,
           {
             baselineAvailable: data.baseline.state === "available",
@@ -46263,7 +46255,7 @@
           },
           "差值待确认",
           deliveryDelta
-        )), row.operation_unknown_count > 0 && /* @__PURE__ */ react_default.createElement("small", null, amount7(row.operation_unknown_count, " 道工序差值待确认"))),
+        )), row.operation_unknown_count > 0 && /* @__PURE__ */ react_default.createElement("small", null, amount6(row.operation_unknown_count, " 道工序差值待确认"))),
         /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(CurrentRisk, { row }), /* @__PURE__ */ react_default.createElement(DelayDiagnosisSummary, { diagnosis: row.after && row.after.delay_diagnosis }), /* @__PURE__ */ react_default.createElement(
           PinActions,
           {
@@ -46329,7 +46321,7 @@
     const low = intervals.length ? intervals.reduce((a, b) => a.start < b.start ? a : b) : null, high = intervals.length ? intervals.reduce((a, b) => a.end > b.end ? a : b) : null;
     const bounds2 = low && high ? { start: low.start, end: high.end > low.start ? high.end : low.start + 1 } : null;
     const axisRange = low && high ? WorkbenchFormat_default.rangeParts(low.startText, high.endText) : null;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain" }, bounds2 && /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-axis" }, /* @__PURE__ */ react_default.createElement("span", null, "本页工序时间轴"), /* @__PURE__ */ react_default.createElement("span", { title: axisRange.startExact }, axisRange.startText), /* @__PURE__ */ react_default.createElement("span", { title: axisRange.endExact }, axisRange.endText)), data.items.map((row) => /* @__PURE__ */ react_default.createElement("article", { className: "rd-chain-operation", key: row.operation_ref, "data-decision-operation": row.operation_ref }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-row" }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-label" }, /* @__PURE__ */ react_default.createElement("strong", null, amount7(row.sequence), " · ", row.process_label), /* @__PURE__ */ react_default.createElement("small", null, amount7(row.quantity, " 件"))), /* @__PURE__ */ react_default.createElement(ChainTimeline, { row, bounds: bounds2, difference }), /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-arrangements" }, difference && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("small", null, "对比基准"), /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain" }, bounds2 && /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-axis" }, /* @__PURE__ */ react_default.createElement("span", null, "本页工序时间轴"), /* @__PURE__ */ react_default.createElement("span", { title: axisRange.startExact }, axisRange.startText), /* @__PURE__ */ react_default.createElement("span", { title: axisRange.endExact }, axisRange.endText)), data.items.map((row) => /* @__PURE__ */ react_default.createElement("article", { className: "rd-chain-operation", key: row.operation_ref, "data-decision-operation": row.operation_ref }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-row" }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-label" }, /* @__PURE__ */ react_default.createElement("strong", null, amount6(row.sequence), " · ", row.process_label), /* @__PURE__ */ react_default.createElement("small", null, amount6(row.quantity, " 件"))), /* @__PURE__ */ react_default.createElement(ChainTimeline, { row, bounds: bounds2, difference }), /* @__PURE__ */ react_default.createElement("div", { className: "rd-chain-arrangements" }, difference && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("small", null, "对比基准"), /* @__PURE__ */ react_default.createElement(
       Arrangement,
       {
         row: row.before,
@@ -46414,7 +46406,7 @@
         "aria-label": difference ? "选中批次的工序安排差异" : "选中批次的完整当前工序链",
         "aria-busy": read16.loading || void 0
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "rd-batch-detail-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h3", { tabIndex: -1, ref: headingRef }, batch.batch_id, " · ", difference ? "工序安排差异" : "完整工序链"), /* @__PURE__ */ react_default.createElement("p", null, batch.part_no || "图号未记录", " · ", batch.part_label || WorkbenchTerms_default.name_missing, " · ", amount7(batch.quantity, " 件"), " · 优先级 ", BatchContract_default.label("priority", batch.priority)), /* @__PURE__ */ react_default.createElement("small", null, WorkbenchTerms_default.due_date(batch.due_date, batch.due_state, batch.due_issue), " · ", slackText(batch.slack_hours)), /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { className: "rd-batch-detail-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h3", { tabIndex: -1, ref: headingRef }, batch.batch_id, " · ", difference ? "工序安排差异" : "完整工序链"), /* @__PURE__ */ react_default.createElement("p", null, batch.part_no || "图号未记录", " · ", batch.part_label || WorkbenchTerms_default.name_missing, " · ", amount6(batch.quantity, " 件"), " · 优先级 ", BatchContract_default.label("priority", batch.priority)), /* @__PURE__ */ react_default.createElement("small", null, WorkbenchTerms_default.due_date(batch.due_date, batch.due_state, batch.due_issue), " · ", slackText(batch.slack_hours)), /* @__PURE__ */ react_default.createElement(
         ImpactBadges,
         {
           tier: batch.color_tier,
@@ -46444,7 +46436,7 @@
           onClick: refreshChain
         }
       ))),
-      /* @__PURE__ */ react_default.createElement("div", { className: "rd-batch-detail-status" }, /* @__PURE__ */ react_default.createElement(CurrentRisk, { row: batch }), difference && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, batch.operation_change_count > 0 && /* @__PURE__ */ react_default.createElement("span", null, amount7(batch.operation_change_count, " 道工序有明确变化")), batch.operation_unknown_count > 0 && /* @__PURE__ */ react_default.createElement("span", null, amount7(batch.operation_unknown_count, " 道工序差值待确认")))),
+      /* @__PURE__ */ react_default.createElement("div", { className: "rd-batch-detail-status" }, /* @__PURE__ */ react_default.createElement(CurrentRisk, { row: batch }), difference && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, batch.operation_change_count > 0 && /* @__PURE__ */ react_default.createElement("span", null, amount6(batch.operation_change_count, " 道工序有明确变化")), batch.operation_unknown_count > 0 && /* @__PURE__ */ react_default.createElement("span", null, amount6(batch.operation_unknown_count, " 道工序差值待确认")))),
       /* @__PURE__ */ react_default.createElement("details", { className: "rd-batch-source" }, /* @__PURE__ */ react_default.createElement("summary", null, "批次交付与记录依据"), /* @__PURE__ */ react_default.createElement("div", { className: "rd-batch-source-sides" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("strong", null, "对比基准"), /* @__PURE__ */ react_default.createElement(BatchDelivery, { value: batch.before, absent: result.data.baseline.state !== "available" })), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("strong", null, "所选方案"), /* @__PURE__ */ react_default.createElement(BatchDelivery, { value: batch.after })), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("strong", null, "批次末端与超期"), /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.finish_label(
         result.data.baseline.state === "available" && batch.before && WorkbenchTerms_default.is_actual_delivery(batch.before) || WorkbenchTerms_default.is_actual_delivery(batch.after)
       ), " ", WorkbenchTerms_default.batch_delta_text(
@@ -46812,7 +46804,7 @@
         "取消读取"
       )),
       paused && /* @__PURE__ */ react_default.createElement("p", { className: "rc-muted", role: "status" }, "明细读取已取消，点击刷新继续。"),
-      data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, !sameCandidate && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, arrangementsEqual && /* @__PURE__ */ react_default.createElement("div", { className: "rc-empty" }, /* @__PURE__ */ react_default.createElement("p", null, closedOut > 0 ? "未结案工序安排一致（已结案退出 " + amount7(closedOut, " 批") + "）。" : "工序安排一致。"), data.items.length === 0 && /* @__PURE__ */ react_default.createElement(
+      data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, !sameCandidate && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, arrangementsEqual && /* @__PURE__ */ react_default.createElement("div", { className: "rc-empty" }, /* @__PURE__ */ react_default.createElement("p", null, closedOut > 0 ? "未结案工序安排一致（已结案退出 " + amount6(closedOut, " 批") + "）。" : "工序安排一致。"), data.items.length === 0 && /* @__PURE__ */ react_default.createElement(
         Button,
         {
           disabled: !liveDetail,

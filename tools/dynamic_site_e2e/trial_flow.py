@@ -1,4 +1,4 @@
-"""Stage C1: a trial draft of v1 where the paused remainder resumes in its free stretch and one tail row is dragged a
+"""Stage C1: a trial draft of v1 where the paused remainder resumes in its free stretch and one tail row is moved a
 working day later with its successors pushed along (both ``CMD_EVALUATE``), saved as a scenario and adopted as v2."""
 
 from datetime import datetime
@@ -25,13 +25,13 @@ def _row(draft: Dict[str, Any], operation_ref: str) -> Dict[str, Any]:
     return next(item for item in draft["tasks"] if item["operation_ref"] == operation_ref)
 
 
-def _drag(
+def _reschedule(
     client: SampleClient, path: str, draft: Dict[str, Any], operation_ref: str, start: datetime
 ) -> Dict[str, Any]:
     """Move one row of ``draft`` to ``start`` on its own machine and operator with its successors pushed along; returns
     the re-read draft and how many successors moved."""
     row = _row(draft, operation_ref)
-    require(row["edit_context"]["can_change"] is True, "试调行不可拖动：{}".format(row["edit_context"]))
+    require(row["edit_context"]["can_change"] is True, "试调行不可调整：{}".format(row["edit_context"]))
     receipt = client.command_plain(
         path + "/change",
         {
@@ -48,7 +48,7 @@ def _drag(
     moved = _row(changed, operation_ref)
     require(
         datetime.fromisoformat(moved["start"]) == start and moved["change_kind"] == "trial_edit",
-        "试调行没有落到拖动目标：{} / {}".format(moved["start"], start),
+        "试调行开工时间与目标不符：{} / {}".format(moved["start"], start),
     )
     return {"draft": changed, "cascaded": receipt["data"]["cascaded_successor_count"]}
 
@@ -66,7 +66,7 @@ def _resume_paused(client: SampleClient, path: str, changes: FieldChanges) -> Di
         f"试调草稿的暂停释放时刻 {release} 不等于暂停与报工结束的较晚者 {changes.pause_release_at}。",
     )
     resume = max(release, changes.resume_at)
-    return dict(_drag(client, path, draft, paused.operation_ref, resume), start=resume)
+    return dict(_reschedule(client, path, draft, paused.operation_ref, resume), start=resume)
 
 
 def adopt_trial(
@@ -80,21 +80,21 @@ def adopt_trial(
 ) -> Dict[str, Any]:
     rows = v1["document"]["data"]["tasks"]
     by_batch = batches(rows)
-    with summary.step("C1", "试调建稿 + 拖动顺延 CMD_EVALUATE") as facts:
+    with summary.step("C1", "试调建稿 + 调整开工并顺延 CMD_EVALUATE") as facts:
         draft_ref = _draft(client, v1["plan"]["plan_ref"])
         path = BASE + "/trial/drafts/" + draft_ref
         resumed = _resume_paused(client, path, changes)
         tail, target = cascade_target(calendar, rows, by_batch, [fact.batch_id for fact in changes.facts])
-        dragged = _drag(client, path, resumed["draft"], tail["operation_ref"], target)
-        require(dragged["cascaded"] >= 1, f"拖动 {tail['batch_id']}#{tail['sequence']} 没有顺延任何后道。")
-        draft = dragged["draft"]
+        adjusted = _reschedule(client, path, resumed["draft"], tail["operation_ref"], target)
+        require(adjusted["cascaded"] >= 1, f"调整 {tail['batch_id']}#{tail['sequence']} 没有顺延任何后道。")
+        draft = adjusted["draft"]
         require(
             draft["validation"]["constraints_status"] != "blocked",
-            "拖动顺延后的试调草稿仍有阻断：{}".format(draft["validation"]["issues"]),
+            "调整开工并顺延后的试调草稿仍有阻断：{}".format(draft["validation"]["issues"]),
         )
         facts.append("暂停余段→{:%m-%d %H:%M}".format(resumed["start"]))
         facts.append(
-            "{}#{}→{:%m-%d %H:%M} 顺延后道{}".format(tail["batch_id"], tail["sequence"], target, dragged["cascaded"])
+            "{}#{}→{:%m-%d %H:%M} 顺延后道{}".format(tail["batch_id"], tail["sequence"], target, adjusted["cascaded"])
         )
         facts.append("草稿校验 {}".format(draft["validation"]["constraints_status"]))
     with summary.step("C1", "保存方案 + 采用预览 + 发布 v2") as facts:
@@ -103,7 +103,7 @@ def adopt_trial(
             {
                 "expected_draft_revision": draft["revision"],
                 "expected_plan_version": draft["baseline"]["version"],
-                "name": "动态现场闭环 · 余段续做与拖动顺延",
+                "name": "动态现场闭环 · 余段续做与调整开工并顺延",
             },
         )["data"]
         scenario = BASE + "/trial/scenarios/" + saved["scenario_ref"]

@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import venv
 from pathlib import Path
 from typing import Dict, Set, Tuple
 
@@ -612,13 +613,9 @@ def _init_temp_git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tupl
     run_git("commit", "-m", "add sample module")
     head_sha = run_git("rev-parse", "HEAD")
 
-    # 造脏工作区与哨兵日常门禁脚本 + 指向当前 .venv python 的链接。
+    # 哨兵门禁由临时仓库自己的解释器执行。
     (repo / "dirty_untracked.py").write_text("DIRTY = True\n", encoding="utf-8")
-    venv_python = (
-        repo / ".venv" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
-    )
-    venv_python.parent.mkdir(parents=True, exist_ok=True)
-    venv_python.symlink_to(sys.executable)
+    venv.EnvBuilder(symlinks=os.name != "nt").create(repo / ".venv")
     marker = tmp_path / "daily_gate_invoked.txt"
     sentinel = repo / "scripts" / "run_daily_quality_gate.py"
     sentinel.parent.mkdir(parents=True, exist_ok=True)

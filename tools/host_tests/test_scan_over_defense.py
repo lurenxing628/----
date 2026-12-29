@@ -429,8 +429,7 @@ def _run_biome_format(source_text: str, stdin_file_path: str = "sample.css") -> 
     assert biome.is_file(), f"缺少仓内 Biome 可执行脚本：{biome}"
     return subprocess.run(
         [select_node_runtime().realpath, str(biome), "format", f"--stdin-file-path={stdin_file_path}"],
-        input=source_text,
-        text=True,
+        input=source_text.encode("utf-8"),
         capture_output=True,
         cwd=repo_root,
     )
@@ -654,7 +653,7 @@ def test_biome_multi_category_format_suppression_rules():
     for comment_text, expected_effective in cli_diff_cases:
         proc = _run_biome_format(f"{comment_text}\n.a{{color:red}}\n", "sample.css")
         assert proc.returncode == 0, f"Biome 格式化异常（{comment_text!r}）：\n{proc.stderr}"
-        preserved = ".a{color:red}" in proc.stdout
+        preserved = b".a{color:red}" in proc.stdout
         assert preserved is expected_effective, f"Biome 2.3.14 真实行为不符：{comment_text!r} -> {proc.stdout!r}"
         assert (comments.biome_format_skip(comment_text) is not None) is expected_effective
 

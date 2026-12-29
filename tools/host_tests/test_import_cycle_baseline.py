@@ -125,7 +125,7 @@ def test_all_scopes_runs_both_scopes_in_one_process_against_their_own_baselines(
     capsys.readouterr()
     assert scan_import_cycles.main(gate) == 0
     assert capsys.readouterr().out == ""
-    assert sorted(parsed_sources) == sorted(path.read_text(encoding="utf-8") for path in (runner, helper))
+    assert sorted(parsed_sources) == sorted(path.read_bytes().decode("utf-8") for path in (runner, helper))
 
     # 宿主工具函数体内导回宿主测试辅助模块：只有含测试档出现新环，只报这一档，退出码 1。
     runner.write_text("def run():\n    from tools.host_tests.helper import VALUE\n    return VALUE\n", encoding="utf-8")

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
-from contextlib import closing
+import subprocess
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -327,10 +329,26 @@ def test_over_2000_journal_records_list_cross_page_download_and_recovery_view(sy
     assert len(diag_data["recent_records"]) == 20
 
 
-def test_unreadable_backup_dir_stays_ready_and_self_heals_while_journal_damage_still_stops(system_api):
-    """仓外备份目录 0o700 -> 0o300 -> 0o700：普通工作台持续 200 可用且恢复权限即自愈；真日志损坏仍 503 停服。"""
-    import os
+@contextmanager
+def _deny_directory_listing(directory: Path):
+    if os.name == "nt":
+        # Windows chmod 只控制只读属性。仅禁止列举本例的临时目录，不向文件继承。
+        subprocess.run(["icacls", str(directory), "/deny", "*S-1-1-0:(RD)"], check=True)
+    else:
+        previous_mode = directory.stat().st_mode
+        directory.chmod(0o300)
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(directory)
+        yield
+    finally:
+        if os.name == "nt":
+            subprocess.run(["icacls", str(directory), "/remove:d", "*S-1-1-0"], check=True)
+        else:
+            directory.chmod(previous_mode)
 
+
+def test_unreadable_backup_dir_stays_ready_and_self_heals_while_journal_damage_still_stops(system_api):
     created = system_api.file_action("create")
     assert created.status_code == 200, created.get_json()
     op = created.get_json()["data"]["operation"]
@@ -338,9 +356,7 @@ def test_unreadable_backup_dir_stays_ready_and_self_heals_while_journal_damage_s
     assert created_filename
 
     backups_dir = system_api.backups
-    os.chmod(backups_dir, 0o700)
-    try:
-        os.chmod(backups_dir, 0o300)
+    with _deny_directory_listing(backups_dir):
         degraded = system_api.get("/backups")
         assert degraded.status_code == 200, degraded.get_json()
         degraded_data = degraded.get_json()["data"]
@@ -354,14 +370,13 @@ def test_unreadable_backup_dir_stays_ready_and_self_heals_while_journal_damage_s
         assert system_api.get("/config").status_code == 200
         assert system_api.get("/logs").status_code == 200
 
-        os.chmod(backups_dir, 0o700)
-        recovered = system_api.get("/backups", record_kind="backup_file")
-        assert recovered.status_code == 200, recovered.get_json()
-        recovered_data = recovered.get_json()["data"]
-        assert not any(src.get("code") == "directory_unreadable" for src in recovered_data["sources"])
-        assert any(r["filename"] == created_filename for r in recovered_data["rows"])
+    recovered = system_api.get("/backups", record_kind="backup_file")
+    assert recovered.status_code == 200, recovered.get_json()
+    recovered_data = recovered.get_json()["data"]
+    assert not any(src.get("code") == "directory_unreadable" for src in recovered_data["sources"])
+    assert any(r["filename"] == created_filename for r in recovered_data["rows"])
 
-        os.chmod(backups_dir, 0o300)
+    with _deny_directory_listing(backups_dir):
         journal_file = system_api.journal_dir / (op["job_ref"] + ".json")
         journal_file.write_text("{corrupt-json", encoding="utf-8")
         blocked = system_api.get("/backups")
@@ -369,8 +384,6 @@ def test_unreadable_backup_dir_stays_ready_and_self_heals_while_journal_damage_s
         assert blocked.get_json()["error"]["code"] == "maintenance_unconfirmed"
         host_obj = system_api.app.extensions["workbench_system_restore_host"]
         assert host_obj.static_status()["state"] == "recovery_required"
-    finally:
-        os.chmod(backups_dir, 0o700)
 
 
 def test_config_save_validates_digest_and_stops_host_on_unfinished_journal(system_api):

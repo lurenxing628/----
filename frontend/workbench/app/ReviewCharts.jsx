@@ -1,16 +1,12 @@
 import React from './shared/runtime/react.js';
 import { Button, EmptyState, Pager } from './ResourceControls.jsx';
-import { Table } from './ReportTable.jsx';
+import { Table, reportHours } from './ReportTable.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { DistributionChart, TrendChart, resourceColumns } from './ReviewChartViews.jsx';
 import { noFeedback } from './ReportEvidence.jsx';
 
 const title = '趋势、偏差与资源分析';
 const resourceKey = (row) => row.resource_ref || 'unassigned';
-function insightHours(value) {
-  const hours = WorkbenchFormat.hoursWithTitle(value);
-  return <span title={hours.title}>{hours.text}</span>;
-}
 
 // disabled：报表读取进行中或还没有当前结果；按资源筛选和资源工时翻页要接着当前结果，这时不放开。
 function ResourceHours({ data, onSelect, view, onChange, disabled }) {
@@ -169,11 +165,11 @@ export default function ReviewCharts({
                 '外协工序不计有效加工工时。'
               ) : insights.unknown_hour_events > 0 ? (
                 <>
-                  已记录有效加工工时 {insightHours(insights.known_effective_processing_hours)}（另有{' '}
+                  已记录有效加工工时 {reportHours(insights.known_effective_processing_hours, true)}（另有{' '}
                   {insights.unknown_hour_events} 条工时未填）。
                 </>
               ) : (
-                <>有效加工工时 {insightHours(insights.effective_processing_hours)}。</>
+                <>有效加工工时 {reportHours(insights.effective_processing_hours, true)}。</>
               )}
             </p>
           )}

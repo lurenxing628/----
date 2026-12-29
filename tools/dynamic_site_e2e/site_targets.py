@@ -234,7 +234,7 @@ def paused_target(
 def cascade_target(
     calendar: ShiftCalendar, rows: Sequence[Row], by_batch: Mapping[str, Sequence[Row]], used: Sequence[str]
 ) -> Tuple[Row, datetime]:
-    """The row to drag later with its successors pushed along, and where to."""
+    """The row to move later with its successors pushed along, and where to."""
     last: Dict[str, datetime] = defaultdict(lambda: datetime.min)
     for row in rows:
         for ref in (row["machine_ref"], row["operator_ref"]):
@@ -259,7 +259,7 @@ def cascade_target(
         target = min(begin for begin, _ in windows if begin.date() > _at(row["end"]).date())
         if _at(chain[1]["start"]) < target + (_at(row["end"]) - _at(row["start"])):
             return row, target
-    raise RuntimeError("v1 没有本身与后道都是所在设备、人员最后一道安排的自制行，无法安全演示拖动顺延。")
+    raise RuntimeError("v1 没有本身与后道都是所在设备、人员最后一道安排的自制行，无法安全演示调整开工并顺延。")
 
 
 def _machine_busy_map(
