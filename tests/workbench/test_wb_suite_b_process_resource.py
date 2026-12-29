@@ -1075,14 +1075,20 @@ def test_resource_and_relation_search_unicode_casefold(env: Tuple[Any, Path]) ->
     client, db_path = env
     with closing(open_test_connection(str(db_path))) as conn:
         conn.execute("UPDATE Machines SET name='数控车Φ120' WHERE machine_id='M1'")
+        conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M-OTHER', '数控车Φ121')")
+        conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M-OTHER', 'OT-IN')")
         conn.commit()
     ot_ref = _ref(db_path, "op_type", "OT-IN")
     res_q = client.post(f"{API}/entities/machine/query", json={"query": "φ120"})
-    assert res_q.status_code == 200 and res_q.get_json()["data"]["page"]["total"] == 1
+    assert res_q.status_code == 200
+    data = res_q.get_json()["data"]
+    assert data["page"]["total"] == 1 and [row["business_code"] for row in data["entities"]] == ["M1"]
     rel_q = client.get(
         f"{API}/entities/op_type/{ot_ref}/relations", query_string={"relation": "machines", "query": "φ120"}
     )
-    assert rel_q.status_code == 200 and rel_q.get_json()["data"]["page"]["total"] == 1
+    assert rel_q.status_code == 200
+    data = rel_q.get_json()["data"]
+    assert data["page"]["total"] == 1 and [row["business_code"] for row in data["entities"]] == ["M1"]
 
 
 def test_operator_machine_permissions_remove_skips_active_and_qualification_check(env: Tuple[Any, Path]) -> None:

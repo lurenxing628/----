@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Tuple
+from unittest.mock import Mock
 
 import pytest
 from flask import Blueprint, Flask, g
@@ -32,9 +33,9 @@ from core.services.workbench.facts.decision_metrics import (
 )
 from core.services.workbench.facts.delivery_projection import empty_delivery_summary
 from core.services.workbench.facts.system_journal import system_journal_directory
+from core.services.workbench.history import reading
 from core.services.workbench.history.metric_gate import gate_history_metric
 from core.services.workbench.history.projection import _extract_range_facts
-from core.services.workbench.history.reading import HistoryReader
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
 from core.services.workbench.run.decision import CORE_COVERAGE, CORE_METRIC_KEYS
 from core.services.workbench.run.preflight import PreflightService
@@ -66,7 +67,8 @@ from tests.workbench.wb_trial_support import (
 )
 from tests.workbench.wb_web_api_support import make_isolated_app, withdraw_batch
 from web.bootstrap.workbench_run_runtime import WorkbenchRunRuntime
-from web.read_cache import get_read_cache
+from web.read_cache import WorkbenchReadCache
+from web.routes.workbench import decision_history
 from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
 from web.routes.workbench.process_reads import register_process_read_routes
 from web.routes.workbench.process_writes import register_process_write_routes
@@ -1760,22 +1762,14 @@ def test_decision_history_timelines_metrics_and_exports(_history_template, tmp_p
 
 
 def test_decision_history_trial_entry_cache_reuses_byte_pool_with_zero_slots(_history_template, tmp_path, monkeypatch):
-    """试调历史按永久 scenario_ref 缓存于 96 MiB 字节池（0 快照槽增长），同参数二次读取零调用 _read_trial。"""
+    """即使没有快照槽，试调历史再次读取仍能命中字节缓存。"""
     case: Any = copy_case(_history_template, tmp_path)
     try:
         client = history_api(case)
-        cache = get_read_cache(case.app)
-        assert len(cache._snapshots) == 0
-
-        calls = 0
-        original_read_trial = HistoryReader._read_trial
-
-        def spy_read_trial(self, ref):
-            nonlocal calls
-            calls += 1
-            return original_read_trial(self, ref)
-
-        monkeypatch.setattr(HistoryReader, "_read_trial", spy_read_trial)
+        cache = WorkbenchReadCache(max_snapshot_slots=0)
+        monkeypatch.setattr(decision_history, "get_read_cache", lambda _app: cache)
+        load = Mock(wraps=reading.load_verified_scenario_for_store)
+        monkeypatch.setattr(reading, "load_verified_scenario_for_store", load)
         query = {
             "timeline": "official",
             "metric_keys": ["overdue_count", "makespan_hours", "machine_utilization_ratio"],
@@ -1783,15 +1777,11 @@ def test_decision_history_trial_entry_cache_reuses_byte_pool_with_zero_slots(_hi
 
         first = history_read(client, **query)
         assert any(entry["source_kind"] == "trial_adoption" for entry in first["data"]["entries"])
-        assert calls > 0
-        assert len(cache._snapshots) == 0
-        assert len(cache._entries) > 0
-
-        calls = 0
+        assert load.called
+        load.reset_mock()
         second = history_read(client, **query)
-        assert calls == 0
+        load.assert_not_called()
         assert second["data"] == first["data"]
-        assert len(cache._snapshots) == 0
     finally:
         case.conn.close()
 

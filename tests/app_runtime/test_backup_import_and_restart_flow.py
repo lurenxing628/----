@@ -135,15 +135,14 @@ def _wait_health(
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    if sys.platform == "linux":
+        # 同端口接力的子进程由系统回收，已退出但未回收时信号 0 仍会成功。
+        try:
+            state = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()[0]
+        except FileNotFoundError:
+            return False
+        return state != b"Z"
+    return launcher_processes.query_pid_state(pid, state_dir=None) is not False
 
 
 class _ButtonParser(HTMLParser):

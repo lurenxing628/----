@@ -1,8 +1,10 @@
 """The upload route alone admits format and mode; duplicate-click replay uses the committed receipt."""
 
+from unittest.mock import Mock
+
 import pytest
 
-from core.services.workbench.process.file_codec import encode_process_file
+from core.services.workbench.process.file_codec import decode_process_file, encode_process_file
 from tests.workbench.wb_web_api_support import PROCESS_BASE as BASE
 from tests.workbench.wb_web_api_support import PROCESS_PART as PART
 from tests.workbench.wb_web_api_support import file_api_fixture
@@ -97,9 +99,6 @@ def test_confirm_commits_new_part_and_rejects_stale_reuse(file_api, kind):
 
 @pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 4)])
 def test_process_export_single_step_filtered_headers_and_rows(file_api, kind, row_count):
-    from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.wb_web_api_support import PROCESS_PART as PART
-
     _, download = file_api.export(kind, scope={"query": PART}, selection="filtered")
     assert download.headers["X-Workbench-Row-Count"] == str(row_count)
     rows, _ = decode_process_file(kind, download.data, "csv")
@@ -124,14 +123,14 @@ def test_machine_or_operator_rename_keeps_process_list_stamp_and_export_current(
     assert page.status_code == 200, page.get_json()
     assert file_api.detail()["meta"]["source_stamp"] == stamp_before
     _, after_dl = file_api.export("route", selection="all")
-    assert after_dl.headers["X-Workbench-Row-Count"] == before_dl.headers["X-Workbench-Row-Count"]
+    rows, _ = decode_process_file("route", before_dl.data, "csv")
+    assert {row["values"]["business_code"] for row in rows} == {row["part_no"] for row in file_api.rows("Parts")}
+    assert after_dl.headers["X-Workbench-Row-Count"] == before_dl.headers["X-Workbench-Row-Count"] == str(len(rows))
+    assert after_dl.data == before_dl.data
 
 
 @pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 4)])
 def test_detail_export_reads_target_across_unrelated_template_changes(file_api, kind, row_count):
-    from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.wb_web_api_support import PROCESS_PART as PART
-
     target = file_api.ref()
     stamp_before = file_api.detail()["meta"]["source_stamp"]
     file_api.execute("UPDATE Parts SET remark='其他零件已更新' WHERE part_no='PROC-003'")
@@ -144,9 +143,6 @@ def test_detail_export_reads_target_across_unrelated_template_changes(file_api, 
 
 
 def test_explicit_list_export_downloads_selected_refs_and_reflects_latest_state(file_api):
-    from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.wb_web_api_support import PROCESS_PART as PART
-
     _, download = file_api.export("route", selection="explicit", refs=[file_api.ref()])
     assert download.headers["X-Workbench-Row-Count"] == "1"
     rows, _ = decode_process_file("route", download.data, "csv")
@@ -396,7 +392,6 @@ def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_ap
     rejected(file_api.file_post("hours", "confirm", file_api.file_body(pre_rename_hours)), "stale_write", 409)
 
     _, exp_dl = file_api.export("hours", selection="explicit", refs=[file_api.ref(), file_api.ref(code="PROC-003")])
-    from core.services.workbench.process.file_codec import decode_process_file
 
     exported_rows, _ = decode_process_file("hours", exp_dl.data, "csv")
     by_key = {(r["values"]["business_code"], r["values"]["sequence"]): r["values"] for r in exported_rows}
@@ -719,7 +714,6 @@ def test_process_route_csv_roundtrips_valid_long_route_above_128kib_and_preserve
     from core.models.process_route_text import MAX_ROUTE_TEXT_BYTES, export_route_text, serialize_route_rows
     from core.models.workbench_process_actions import normalize_process_part_create
     from core.models.workbench_table_descriptor import DEFAULT_IMPORT_BYTE_LIMIT
-    from core.services.workbench.process.file_codec import decode_process_file
 
     assert csv.field_size_limit() >= DEFAULT_IMPORT_BYTE_LIMIT == 16 * 1024 * 1024
 
@@ -809,7 +803,6 @@ def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_r
     ]
 
     # R3-OD-5：端到端验证工艺 XLSX 往返回读保真 \r 与 \r\n（兼容有/无 lxml）。
-    from core.services.workbench.process.file_codec import decode_process_file
 
     cr_route = "10: 车削\r\n20: 铣削"
     cr_remark = "甲\r\n乙\r丙"
@@ -1077,20 +1070,15 @@ def test_route_file_display_summary_skips_confirm_and_keeps_unbound_supplier_ren
     assert prev["data"]["rows"][0]["route_summary"] is not None
     file_api.execute("UPDATE Suppliers SET name='热处理厂改名' WHERE supplier_id='PROC-S'")
 
-    calls = []
-    orig_summary = process_files_mod.route_summary
-
-    def _spy_summary(plan):
-        calls.append(plan)
-        return orig_summary(plan)
-
-    monkeypatch.setattr(process_files_mod, "route_summary", _spy_summary)
-    receipt = success(file_api.file_post("route", "confirm", file_api.file_body(prev)))
-    assert receipt["result"] == "committed"
-    assert calls == []
+    with monkeypatch.context() as patch:
+        summary = Mock(wraps=process_files_mod.route_summary)
+        patch.setattr(process_files_mod, "route_summary", summary)
+        receipt = success(file_api.file_post("route", "confirm", file_api.file_body(prev)))
+        assert receipt["result"] == "committed"
+        summary.assert_not_called()
+    assert file_api.rows("Parts", "part_no=?", (PART,))[0]["remark"] == "仅改备注不改路线"
 
     # 2. 无效路线行保留预检仍包含 route_summary.diagnostics，问题清单 CSV 可正常导出逐条诊断。
-    monkeypatch.setattr(process_files_mod, "route_summary", orig_summary)
     bad = file_api.preview_rows("route", [{"business_code": PART, "route_raw": "10车削10检验"}])["data"]
     assert bad["can_confirm"] is False and bad["rows"][0]["route_summary"] is not None
     issues_resp = file_api.client.get(
@@ -1105,7 +1093,8 @@ def test_process_stage_unchanged_saves_short_circuit_without_resettling(file_api
     from core.services.workbench.process import mutations as mutations_mod
     from tests.workbench.wb_web_api_support import process_hours_input
 
-    detail = file_api.detail(PART)["data"]
+    before = file_api.detail(PART)
+    detail = before["data"]
     grp = detail["external_groups"][0]
     groups_payload = {
         "groups": [
@@ -1121,14 +1110,8 @@ def test_process_stage_unchanged_saves_short_circuit_without_resettling(file_api
     with file_api.database() as conn:
         hours_payload = process_hours_input(conn, PART)
 
-    settled_calls = []
-    orig_settle = mutations_mod.settle_part_workflows
-
-    def _spy_settle(conn, part_nos, *, now):
-        settled_calls.append(list(part_nos))
-        return orig_settle(conn, part_nos, now=now)
-
-    monkeypatch.setattr(mutations_mod, "settle_part_workflows", _spy_settle)
+    settle = Mock(wraps=mutations_mod.settle_part_workflows)
+    monkeypatch.setattr(mutations_mod, "settle_part_workflows", settle)
     assert (
         file_api.confirm("route_confirm", {"route": file_api.route(PART), "discard_group_refs": []}, PART)["result"]
         == "unchanged"
@@ -1136,7 +1119,10 @@ def test_process_stage_unchanged_saves_short_circuit_without_resettling(file_api
     assert file_api.confirm("groups_confirm", groups_payload, PART)["result"] == "unchanged"
     assert file_api.confirm("source_confirm", file_api.source(PART), PART)["result"] == "unchanged"
     assert file_api.confirm("hours_confirm", hours_payload, PART)["result"] == "unchanged"
-    assert settled_calls == []
+    settle.assert_not_called()
+    after = file_api.detail(PART)
+    assert after["meta"]["source_stamp"] == before["meta"]["source_stamp"]
+    assert after["data"] == before["data"]
 
 
 def test_route_file_mixed_create_and_text_update_skips_redundant_settlement(file_api, monkeypatch):
@@ -1144,14 +1130,14 @@ def test_route_file_mixed_create_and_text_update_skips_redundant_settlement(file
     from core.services.workbench.process import file_route as file_route_mod
     from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 
-    settled_batches = []
-    orig_settle = file_route_mod.settle_part_workflows
+    settled_parts = set()
+    original_settle = file_route_mod.settle_part_workflows
 
-    def _spy_settle(conn, part_nos, *, now):
-        settled_batches.append(set(part_nos))
-        return orig_settle(conn, part_nos, now=now)
+    def record_settled(conn, part_nos, *, now):
+        settled_parts.update(part_nos)
+        return original_settle(conn, part_nos, now=now)
 
-    monkeypatch.setattr(file_route_mod, "settle_part_workflows", _spy_settle)
+    monkeypatch.setattr(file_route_mod, "settle_part_workflows", record_settled)
 
     mixed = file_api.preview_rows(
         "route",
@@ -1164,13 +1150,15 @@ def test_route_file_mixed_create_and_text_update_skips_redundant_settlement(file
     assert mixed["data"]["can_confirm"] is True
     receipt = success(file_api.file_post("route", "confirm", file_api.file_body(mixed)))
     assert receipt["result"] == "committed"
-    assert settled_batches == [{"X07-WITHROUTE"}]
+    assert settled_parts == {"X07-WITHROUTE"}
+    changed = file_api.rows("Parts", "part_no=?", ("PROC-002",))[0]
+    assert (changed["part_name"], changed["remark"]) == ("空路线改名", "纯改备注")
     by_code = {row["business_code"]: row for row in receipt["data"]["rows"]}
     assert by_code["X07-NOROUTE"]["entity_ref"] == file_api.ref(code="X07-NOROUTE")
     assert by_code["X07-WITHROUTE"]["entity_ref"] == file_api.ref(code="X07-WITHROUTE")
 
     # 纯新建无路线零件 + 纯改备注：0 次 settle_part_workflows。
-    settled_batches.clear()
+    settled_parts.clear()
     no_route_prev = file_api.preview_rows(
         "route",
         [
@@ -1179,7 +1167,8 @@ def test_route_file_mixed_create_and_text_update_skips_redundant_settlement(file
         ],
     )
     assert success(file_api.file_post("route", "confirm", file_api.file_body(no_route_prev)))["result"] == "committed"
-    assert settled_batches == []
+    assert not settled_parts
+    assert file_api.rows("Parts", "part_no=?", ("X07-NOROUTE",))[0]["remark"] == "再改备注"
     with file_api.database() as conn:
         assert WorkbenchProcessQueryRepository(conn).batch_counts([]) == {}
         stamp = conn.execute("SELECT route_confirmed_at FROM Parts WHERE part_no='X07-NOROUTE-2'").fetchone()[0]

@@ -302,14 +302,15 @@ def test_command_envelope_and_bus_guards(env: Tuple[Any, Path, str, str]) -> Non
         )
         assert first["result"] == "committed" and first["data"] == {"v": 42} and first.get("receipt_ref")
 
+        def change_then_reject(_context):
+            conn.execute("UPDATE Batches SET remark='未确认' WHERE batch_id='XB1'")
+            raise WorkbenchCommandRejected("stale_write", "conflict")
+
         with pytest.raises(WorkbenchCommandRejected) as failed:
-            svc.execute(
-                action="test.fail",
-                guard=lambda: "ok",
-                mutate=lambda _c: (_ for _ in ()).throw(WorkbenchCommandRejected("stale_write", "conflict")),
-            )
+            svc.execute(action="test.fail", guard=lambda: "ok", mutate=change_then_reject)
         assert (failed.value.code, failed.value.status) == ("stale_write", 409)
         assert not conn.in_transaction
+        assert conn.execute("SELECT remark FROM Batches WHERE batch_id='XB1'").fetchone()[0] == ""
 
 
 def test_file_cell_codec_issues_csv_and_canonical_content_contracts() -> None:
@@ -342,15 +343,23 @@ def test_file_cell_codec_issues_csv_and_canonical_content_contracts() -> None:
 
 
 def test_outsourcing_targets_and_receipts_search_unicode_casefold(env: Tuple[Any, Path, str, str]) -> None:
-    """W5B：外协目标与外协登记搜索统一走 aps_casefold，Φ120 与 φ120 互相命中。"""
-    client, db_path, _, _ = env
+    """W5B：外协目标与外协登记搜索统一走 aps_casefold，Φ121 与 φ121 互相命中。"""
+    client, db_path, _, ext_op_ref = env
     with closing(open_test_connection(str(db_path))) as conn:
-        conn.execute("UPDATE Parts SET part_name='精密轴Φ120' WHERE part_no='XP1'")
-        conn.execute("UPDATE Batches SET part_name='精密轴Φ120' WHERE batch_id='XB1'")
+        conn.execute("UPDATE Parts SET part_name='精密轴Φ121' WHERE part_no='XP1'")
+        conn.execute("UPDATE Batches SET part_name='精密轴Φ121' WHERE batch_id='XB1'")
         conn.commit()
-    t_resp = client.get(f"{OUT}/targets", query_string={"query": "φ120"})
-    assert t_resp.status_code == 200 and t_resp.get_json()["data"]["page"]["total"] >= 1
-    target = t_resp.get_json()["data"]["items"][0]
+
+    def search(kind, query):
+        resp = client.get(f"{OUT}/{kind}", query_string={"query": query})
+        assert resp.status_code == 200, resp.get_json()
+        page = resp.get_json()["data"]
+        assert page["page"]["total"] == len(page["items"])
+        return page["items"]
+
+    assert search("targets", "φ120") == []
+    (target,) = search("targets", "φ121")
+    assert target["operation_ref"] == ext_op_ref
     prev = client.post(
         f"{OUT}/receipts/preview",
         json={
@@ -365,7 +374,7 @@ def test_outsourcing_targets_and_receipts_search_unicode_casefold(env: Tuple[Any
                 "planned": "2026-09-10T10:00:00",
                 "confirmedState": "in_transit",
                 "declared_operator": "孙工",
-                "reason": "Φ120外协",
+                "reason": "送镀铬",
             }
         },
     ).get_json()["data"]
@@ -377,8 +386,9 @@ def test_outsourcing_targets_and_receipts_search_unicode_casefold(env: Tuple[Any
         },
     )
     assert reg.status_code == 200, reg.get_json()
-    r_resp = client.get(f"{OUT}/receipts", query_string={"query": "φ120"})
-    assert r_resp.status_code == 200 and r_resp.get_json()["data"]["page"]["total"] == 1
+    assert search("receipts", "φ120") == []
+    (receipt,) = search("receipts", "φ121")
+    assert receipt["outsourcing_ref"] == reg.get_json()["data"]["outsourcing_ref"]
 
 
 def test_b2b_o13_outsourcing_detail_distinguishes_unreported_unknown_and_zero_quantity(

@@ -49,11 +49,13 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
         lambda logger=None: calls.append(shutdown_state[0]) or shutdown_state[0],
     )
     app = factory_mod.create_app_core()
+    # 启动完成后移走临时库，直连会在原路径留下新文件。
+    db = tmp_path / "aps.db"
+    db.rename(tmp_path / "offline.db")
     app.config["APS_RUNTIME_SHUTDOWN_TOKEN"] = "aps-shutdown-route-token"
     monkeypatch.setattr(
         factory_mod, "get_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触库"))
     )
-    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应直连 SQLite")))
 
     with app.test_client() as client:
         health = client.get("/system/health")
@@ -80,6 +82,7 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
         unavail = _post("aps-shutdown-route-token", "127.0.0.1")
         assert unavail.status_code == 503 and unavail.get_json()["status"] == "shutdown_unavailable"
         assert calls == [True, False]
+    assert not db.exists()
 
 
 def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_client) -> None:

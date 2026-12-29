@@ -569,9 +569,12 @@ def test_material_query_search_unicode_casefold(env: Tuple[Any, Path]) -> None:
     client, db_path = env
     with closing(open_test_connection(str(db_path))) as conn:
         conn.execute("UPDATE Materials SET spec='Φ120' WHERE material_id='MAT-SEED'")
+        conn.execute("INSERT INTO Materials(material_id, name, spec, unit) VALUES ('MAT-OTHER', '铜棒', 'Φ121', 'kg')")
         conn.commit()
     resp = client.post(f"{API}/entities/material/query", json={"query": "φ120"})
-    assert resp.status_code == 200 and resp.get_json()["data"]["page"]["total"] == 1
+    assert resp.status_code == 200
+    data = resp.get_json()["data"]
+    assert data["page"]["total"] == 1 and [row["business_code"] for row in data["entities"]] == ["MAT-SEED"]
 
 
 def test_c01_overview_schedulable_hours_c06_notes_and_x05_span_admission(env: Tuple[Any, Path]) -> None:

@@ -19,16 +19,28 @@ def test_execution_facts_preserve_same_source_plan_rows(ledger_case):
     rows = plan_rows(case.conn, 1)
     operations = operation_rows(case.conn)
     op_ref = rows[case.op_id]["operation_ref"]
-    with ledger_read_snapshot(case.conn) as ledger_scope:
-        projected = project_loaded_fact_map(ledger_scope.reader.load(ledger_scope, [op_ref], include_history=False))
-        preserved = execution_facts_for_plan_rows(
-            ledger_scope,
-            {case.op_id: rows[case.op_id]},
-            operations=operations,
-            execution_projections=projected,
-            evaluated_at=datetime(2026, 9, 10, 12),
-        )
-        assert list(preserved) == [case.op_id]
+
+    def read_fact():
+        with ledger_read_snapshot(case.conn) as ledger_scope:
+            projected = project_loaded_fact_map(ledger_scope.reader.load(ledger_scope, [op_ref], include_history=False))
+            preserved = execution_facts_for_plan_rows(
+                ledger_scope,
+                {case.op_id: rows[case.op_id]},
+                operations=operations,
+                execution_projections=projected,
+                evaluated_at=datetime(2026, 9, 10, 12),
+            )
+        assert set(preserved) == {case.op_id}
+        return preserved[case.op_id]
+
+    initial = read_fact()
+    assert initial.op_id == case.op_id and initial.entry_report_ref is None
+    report = case.command("create", case.task(1, case.op_id), case.values(10))["data"]["rows"][0]
+    fact = read_fact()
+    assert (fact.op_id, fact.ledger_operation_ref) == (case.op_id, op_ref)
+    assert (fact.entry_report_ref, fact.exit_report_ref) == (report["report_ref"], report["report_ref"])
+    assert (fact.ledger_execution_state, fact.remaining_quantity) == ("complete", 0)
+    assert (fact.actual_machine_id, fact.actual_operator_id) == ("M1", "O1")
 
 
 def test_classify_execution_state_matches_sql_expression_across_all_legal_combinations():

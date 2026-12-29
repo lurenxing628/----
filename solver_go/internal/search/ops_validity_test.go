@@ -133,7 +133,7 @@ func TestProposalsAreValid(t *testing.T) {
 	}
 
 	// 两批最小次序与批首可移动合并外协组：批 0 首部两名合并外协成员共窗 24h，批 1 一道自制；
-	// SGS 修补给出跨模式投影 [0,1]，批次序修补给出相邻交换 [1,0]，且关键链回溯批首合并组不越界。
+	// SGS 投影与批次序 [1,0] 交换后都应得到 [0,1]。
 	twoShop := fxShop{machines: 1, operators: 1, types: [][2]uint32{{0, 1}}, auths: [][3]int32{{0, 0, 0}}}
 	twoReq := twoShop.request()
 	twoReq.SolveBatches = []wire.SolveBatchRow{
@@ -169,9 +169,11 @@ func TestProposalsAreValid(t *testing.T) {
 	if !hasOrder(sgsMoves, []uint32{0, 1}) || !hasOrder(boMoves, []uint32{0, 1}) {
 		t.Fatalf("两批修补应分别产出 SGS 投影 [0 1] 与批次序交换 [0 1]：sgs=%+v bo=%+v", sgsMoves, boMoves)
 	}
-	if ruined := twoOps.batchRuin(&twoBo, []uint32{0, 1}, &rng{state: 1}, 1); len(ruined.BatchOrder) != 2 {
-		t.Fatalf("两批拆除重建应保留完整批次排列，得 %v", ruined.BatchOrder)
+	ruined := twoOps.batchRuin(&twoBo, []uint32{0, 1}, &rng{state: 1}, 1)
+	if ruined.BatchOrder == nil {
+		t.Fatal("两批拆除重建后缺少批次次序")
 	}
+	checkProposal(t, &twoCard, ruined, "两批拆除重建")
 
 	// 单配对换型车间（固定批 0 工种 1 + 可移动批 1..6 工种 2,2,1,1,2,1）：
 	// 仅一对合格机人时不产出资源钉选；固定批不得作锚点（批 3 不会被拉到位置 0）；

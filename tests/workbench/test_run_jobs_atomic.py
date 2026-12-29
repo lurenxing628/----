@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from core.infrastructure.solve_host import SolveHost
 from core.models.duration import DAY_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_artifact import ORIGIN_FIELDS, UNIFIED_PROCESS_VERSION
@@ -28,7 +27,7 @@ from core.services.workbench.run.compute import compute_prepared_run
 from core.services.workbench.run.preflight_facts import ArchivedPreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.refs import new_ref
-from data.repositories.workbench_preflight_facts_repo import SCOPED_TABLE_PREDICATES
+from data.repositories.workbench_preflight_facts_repo import SCOPED_TABLE_PREDICATES, WorkbenchPreflightFactsRepository
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
@@ -286,7 +285,18 @@ def test_admission_prepares_outside_the_lock_and_replays_in_memory_runtime(job_c
     before = all_rows(case.conn)
     statements = []
     case.conn.set_trace_callback(statements.append)
-    with ledger_plan_binds(monkeypatch) as recorded:
+    captured = {}
+    capture = WorkbenchPreflightFactsRepository.capture_table
+
+    def record_queries(repo, name):
+        start = len(statements)
+        rows = capture(repo, name)
+        if name in SCOPED_TABLE_PREDICATES:
+            captured.setdefault(name, []).extend(statements[start:])
+        return rows
+
+    with monkeypatch.context() as patch, ledger_plan_binds(monkeypatch) as recorded:
+        patch.setattr(WorkbenchPreflightFactsRepository, "capture_table", record_queries)
         accepted = service(case.conn, input_consumed=rt.is_input_consumed).accept(
             ref, "run-request-00000001", runtime=rt
         )
@@ -297,10 +307,12 @@ def test_admission_prepares_outside_the_lock_and_replays_in_memory_runtime(job_c
     assert all_rows(case.conn) == before
 
     # 随历史增长的表只读活跃闭包，每张都走主键或索引查找（只扫传参的 json_each 虚表）。
-    captured = {sql.split(' FROM "', 1)[1].split('"', 1)[0]: sql for sql in statements if sql.startswith("SELECT +")}
-    for name in SCOPED_TABLE_PREDICATES:
-        plan = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + captured[name])]
-        assert all(not detail.startswith("SCAN") or "VIRTUAL TABLE" in detail for detail in plan), (name, plan)
+    assert captured.keys() == SCOPED_TABLE_PREDICATES.keys()
+    for name, queries in captured.items():
+        assert queries, name
+        for sql in queries:
+            plan = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+            assert all(not detail.startswith("SCAN") or "VIRTUAL TABLE" in detail for detail in plan), (name, plan)
     official = case.conn.execute('SELECT plan_ref, version FROM "ScheduleHistory"').fetchone()
     assert recorded.live_snapshots() == [[tuple(official)]]
 
@@ -479,18 +491,6 @@ def test_business_rejection_end_writes_zero_rows_and_opens_zero_connections(job_
         "schedule_window_exceeded",
         False,
     )
-    assert opened == [] and log.write_transactions() == []
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunJobs").fetchone()[0] == 0
-
-
-def test_interrupted_end_writes_zero_rows_and_opens_zero_connections(job_case, monkeypatch):
-    """求解宿主已关闭（``KernelClosedError``）：只返中断结果，零数据库连接、零写库。"""
-    case = job_case
-    bundle = case.prepare_bundle(key="zero-json-interrupted-01")
-    closed = SolveHost()
-    closed.close()
-    outcome, log, opened, _clock = _observed_end(case, bundle, closed, monkeypatch)
-    assert (outcome.state, outcome.error["code"], outcome.result_persisted) == ("interrupted", "run_interrupted", False)
     assert opened == [] and log.write_transactions() == []
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunJobs").fetchone()[0] == 0
 

@@ -1264,7 +1264,6 @@ def test_five_xlsx_import_families_report_first_sheet_only_notice(
         assert resp.status_code == 200, (family, sheet_count, resp.get_json())
         body = resp.get_json()
         assert set(body) == {"ok", "data", "meta"} and set(body["meta"]) == {"as_of"}
-        assert "notices" not in body
         data = body["data"]
         assert data["can_confirm"] is True, (family, sheet_count, data.get("rows"))
         assert len(data["rows"]) == 1

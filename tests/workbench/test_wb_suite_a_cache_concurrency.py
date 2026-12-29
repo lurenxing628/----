@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import Any, Callable, List, Sequence, Tuple, TypeVar
 
@@ -14,8 +14,6 @@ from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from tests.workbench.wb_catalog_support import ledger_case as ledger_fixture  # noqa: F401
 from web.api_responses import encode_json_bytes
 from web.read_cache import (
-    DEFAULT_MAX_BYTES,
-    DEFAULT_MAX_SNAPSHOT_SLOTS,
     CachedValue,
     WorkbenchReadCache,
     get_read_cache,
@@ -52,9 +50,30 @@ def _run_daemon_threads(tasks: Sequence[Callable[[], _ResT]], *, timeout: float 
     return results
 
 
-def test_cache_defaults_and_stateless_structure():
-    assert DEFAULT_MAX_BYTES == 96 * 1024 * 1024
-    assert DEFAULT_MAX_SNAPSHOT_SLOTS == 24
+def test_cache_defaults_evict_oldest_bytes_and_snapshots():
+    cache = WorkbenchReadCache()
+    # 同一份数据重复引用，每个单字节键和内容合计 1 MiB。
+    payload = bytes(1024 * 1024 - 1)
+    for idx in range(97):
+        assert cache.put_encoded_bytes(bytes([idx]), payload)
+    assert cache.get_cached(bytes([0])) is None
+    assert all(cache.get_cached(bytes([i])) == payload for i in range(1, 97))
+
+    budget = ReadBudget(1)
+    for idx in range(25):
+        key = f"snapshot-{idx}"
+        cache.get_or_compute(
+            key,
+            slot_budget=budget,
+            open_snapshot=nullcontext,
+            read_actual_key=lambda _, k=key: k,
+            load=lambda _, k=key: k,
+            project=_as_is,
+            encode=CachedValue.structured_snapshot,
+        )
+    assert cache.get_cached("snapshot-0") is None
+    assert all(cache.get_cached(f"snapshot-{i}") == f"snapshot-{i}" for i in range(1, 25))
+    assert cache.get_cached(bytes([1])) == payload
 
 
 def test_cache_computes_and_encodes_outside_slot_and_serves_hits():

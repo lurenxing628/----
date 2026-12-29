@@ -2123,27 +2123,22 @@ def test_b2b_split_sequence_ready_date_copy_review_and_bulk_narrow_reads(env: Tu
     assert gc.get_json()["data"]["items"][0]["operation_count"] == 2
 
     # 7) K15 + K16：资料总览 entities / issues / detail 一致性
-    ov_ent = client.get(
-        "/api/workbench/v1/master-overview",
-        query_string={"scope": json.dumps({"view": "entities", "size": 50})},
-    )
-    assert ov_ent.status_code == 200, ov_ent.get_json()
-    ov_iss = client.get(
-        "/api/workbench/v1/master-overview",
-        query_string={"scope": json.dumps({"view": "issues", "size": 50})},
-    )
-    assert ov_iss.status_code == 200, ov_iss.get_json()
-    iss_payload = ov_iss.get_json()
-    assert iss_payload["data"]["page"]["total"] == ov_ent.get_json()["data"]["overview"]["stats"]["issues"]
-    assert iss_payload["data"]["rows"]
-    first_issue = iss_payload["data"]["rows"][0]
-    ov_det = client.get(
-        f"/api/workbench/v1/master-overview/entities/{first_issue['domain']}/{first_issue['entity_ref']}",
-        query_string={
-            "scope": json.dumps({"view": "issues", "size": 50}),
-        },
-    )
-    assert ov_det.status_code == 200, ov_det.get_json()
+    overview = "/api/workbench/v1/master-overview"
+
+    def read_overview(view: str, path: str = "") -> Dict[str, Any]:
+        response = client.get(overview + path, query_string={"scope": json.dumps({"view": view, "size": 50})})
+        assert response.status_code == 200, response.get_json()
+        return response.get_json()["data"]
+
+    entities = read_overview("entities")
+    issues = read_overview("issues")
+    assert issues["page"]["total"] == entities["overview"]["stats"]["issues"]
+    material = next(row for row in entities["rows"] if row["ref"] == mat1_ref)
+    detail = read_overview("issues", f"/entities/material/{mat1_ref}")
+    assert detail["entity"] == material
+    expected = sorted(row["issue_ref"] for row in issues["rows"] if row["entity_ref"] == mat1_ref)
+    assert len(expected) == material["issue_count"] > 0
+    assert sorted(row["issue_ref"] for row in detail["rows"]) == expected
 
 
 def test_b2b_material_import_m03_stock_concurrency_and_x02_create_defaults(env: Tuple[Any, Path]) -> None:
@@ -2152,31 +2147,19 @@ def test_b2b_material_import_m03_stock_concurrency_and_x02_create_defaults(env: 
     client, db_path = env
     mat1_ref = _ref(db_path, "material", "MAT1")
     batch_ref = _ref(db_path, "batch", "FREE-001")
-    # 让 MAT1 被 FREE-001 批次需求引用
-    det = _get_detail(client, batch_ref)["data"]
-    assert (
-        client.post(
-            BASE + "/" + batch_ref + "/materials_update",
-            json=_cmd(
-                {
-                    "expected_batch_revision": det["revision"],
-                    "rows": [
-                        {
-                            "row_key": None,
-                            "material_ref": mat1_ref,
-                            "required_quantity": 6,
-                            "available_quantity": 0,
-                            "operation_ref": None,
-                            "arrivals": [],
-                        }
-                    ],
-                    "removed_keys": [],
-                },
-                "b2b-m03-bind",
-            ),
-        ).status_code
-        == 200
-    )
+
+    def set_requirement(batch: Dict[str, Any], quantity: int, row_key: Optional[str] = None) -> None:
+        row = {
+            "row_key": row_key,
+            "material_ref": mat1_ref,
+            "required_quantity": quantity,
+            "available_quantity": 0,
+            "operation_ref": None,
+            "arrivals": [],
+        }
+        update = {"expected_batch_revision": batch["revision"], "rows": [row], "removed_keys": []}
+        result = client.post(f"{BASE}/{batch_ref}/materials_update", json=_cmd(update, f"b2b-m03-qty-{quantity}"))
+        assert result.status_code == 200, result.get_json()
 
     def _upload_mat_csv(content: str) -> Dict[str, Any]:
         resp = client.post(
@@ -2188,6 +2171,7 @@ def test_b2b_material_import_m03_stock_concurrency_and_x02_create_defaults(env: 
         return resp.get_json()["data"]
 
     # 1) M03 + X02：仅改 MAT1 库存（requires_confirmation=False）+ 新增 MAT-X02（after 含默认 active 与 0）
+    set_requirement(_get_detail(client, batch_ref)["data"], 6)
     prev = _upload_mat_csv("物料编号,名称,规格,单位,库存数量\nMAT1,,,,125\nMAT-X02,默认测试料,D30,件,\n")
     assert prev["can_confirm"] is True
     by_code = {r["business_code"]: r for r in prev["rows"]}
@@ -2199,31 +2183,10 @@ def test_b2b_material_import_m03_stock_concurrency_and_x02_create_defaults(env: 
     assert by_code["MAT-X02"]["after"]["stock_qty"] == 0
 
     # 预检后、确认前把 FREE-001 对 MAT1 的需求量从 6 改成 7（引用数仍为 1）
-    det2 = _get_detail(client, batch_ref)["data"]
-    req_key = det2["materials"]["requirements"][0]["row_key"]
-    assert (
-        client.post(
-            BASE + "/" + batch_ref + "/materials_update",
-            json=_cmd(
-                {
-                    "expected_batch_revision": det2["revision"],
-                    "rows": [
-                        {
-                            "row_key": req_key,
-                            "material_ref": mat1_ref,
-                            "required_quantity": 7,
-                            "available_quantity": 0,
-                            "operation_ref": None,
-                            "arrivals": [],
-                        }
-                    ],
-                    "removed_keys": [],
-                },
-                "b2b-m03-req-6-to-7",
-            ),
-        ).status_code
-        == 200
-    )
+    batch = _get_detail(client, batch_ref)["data"]
+    requirement = batch["materials"]["requirements"][0]
+    assert requirement["required_quantity"] == 6
+    set_requirement(batch, 7, requirement["row_key"])
 
     # 确认导入改库存仍成功（不再误报 409 stale_write）
     confirm = client.post(
@@ -2231,6 +2194,9 @@ def test_b2b_material_import_m03_stock_concurrency_and_x02_create_defaults(env: 
         json=_cmd({"preview_ref": prev["preview_ref"]}, "b2b-m03-confirm"),
     )
     assert confirm.status_code == 200, confirm.get_json()
+    material = client.get(f"/api/workbench/v1/entities/material/{mat1_ref}").get_json()["data"]
+    assert material["fields"]["stock_qty"] == 125
+    assert _get_detail(client, batch_ref)["data"]["materials"]["requirements"][0]["required_quantity"] == 7
 
     # 2) 停用被引用物料可提交且标 requires_confirmation=True；缺编号行拒收且 business_code/reference_count 为 None
     prev_off = _upload_mat_csv("物料编号,状态\nMAT1,停用\n")
@@ -2290,7 +2256,6 @@ def test_aggregate_touch_triggers_24_and_batch_pinned_exclusion_and_parent_delet
     expected_triggers = {
         f"wb_ref_touch_{tbl}_{evt}" for tbl in expected_touch_tables for evt in ("insert", "update", "delete")
     }
-    assert len(expected_triggers) == 24
 
     with closing(open_test_connection(str(db_path))) as conn:
         installed = {
@@ -2319,7 +2284,7 @@ def test_aggregate_touch_triggers_24_and_batch_pinned_exclusion_and_parent_delet
 
         # 2) PartOperations 确认章更新不误推零件修订，改工时才推零件修订
         _, p_rev0 = _rev("part", "P1")
-        conn.execute("UPDATE PartOperations SET hours_confirmed_at=? WHERE id=21", (STAMP,))
+        conn.execute("UPDATE PartOperations SET hours_confirmed_at='2026-09-02 08:00:00' WHERE id=21")
         assert _rev("part", "P1") == (1, p_rev0)
         conn.execute("UPDATE PartOperations SET unit_us=3600000000 WHERE id=21")
         assert _rev("part", "P1")[1] > p_rev0

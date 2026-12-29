@@ -6,16 +6,20 @@ from datetime import datetime
 from core.infrastructure.solve_host import SolveHost
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.wb_run_support import job_case as _job_case  # noqa: F401
+from tests.workbench.wb_run_support import observe_worker_transactions
 
 
-def test_closed_solve_host_interrupts_bundle_with_zero_database_writes(job_case):
+def test_closed_solve_host_interrupts_bundle_with_zero_database_writes(job_case, monkeypatch):
     """已关闭的 SolveHost 瞬间打断在途求解，worker 返回 interrupted 终态且不向 SQLite 写入脏运行记录。"""
     case = job_case
     bundle = case.prepare_bundle(key="closed-solve-host-interrupt-01")
     closed = SolveHost()
     closed.close()
 
-    outcome = WorkbenchRunWorker(str(case.path), clock=datetime.now, solve_host=closed).execute_bundle(bundle)
+    worker = WorkbenchRunWorker(str(case.path), clock=datetime.now, solve_host=closed)
+    with observe_worker_transactions(monkeypatch) as (log, opened):
+        outcome = worker.execute_bundle(bundle)
+    assert opened == [] and log.write_transactions() == []
     assert outcome.state == "interrupted"
     assert outcome.error is not None and outcome.error["code"] == "run_interrupted"
     assert outcome.result_persisted is False

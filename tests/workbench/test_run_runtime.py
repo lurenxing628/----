@@ -319,9 +319,13 @@ def test_due_maintenance_waits_for_last_request_ticket_release_without_spinning(
     case = owned_case
     case.app.config["BACKUP_DIR"] = str(case.path.parent)
     case.app.config["BACKUP_KEEP_DAYS"] = 7
+    SystemConfigRepository(case.conn).set("auto_backup_enabled", "yes")
+    case.conn.commit()
     gate = install_workbench_request_lifecycle(case.app)
     runtime = install(case)
     ran = threading.Event()
+    backups = set(case.path.parent.glob("aps_backup_*.db"))
+    completed = 0
     wait_timeouts = []
     entered_untimed_wait = threading.Event()
     orig_wait = runtime._condition.wait
@@ -335,10 +339,10 @@ def test_due_maintenance_waits_for_last_request_ticket_release_without_spinning(
     real_run_if_due = SystemMaintenanceService.run_if_due
 
     def tracked_run_if_due(*args, **kwargs):
-        try:
-            real_run_if_due(*args, **kwargs)
-        finally:
-            ran.set()
+        nonlocal completed
+        real_run_if_due(*args, **kwargs)
+        completed += 1
+        ran.set()
 
     fake_owner = Mock(
         static_status=lambda: {"state": "ready"},
@@ -367,3 +371,6 @@ def test_due_maintenance_waits_for_last_request_ticket_release_without_spinning(
             gate.release(ticket)
         assert runtime.shutdown(timeout=15)
         assert gate.shutdown(timeout=15)
+    assert completed == 1
+    created = set(case.path.parent.glob("aps_backup_*.db")).difference(backups)
+    assert len(created) == 1 and created.pop().stat().st_size > 0

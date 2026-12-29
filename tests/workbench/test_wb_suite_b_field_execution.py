@@ -474,16 +474,6 @@ def test_analytics_and_standard_report_catalog_and_exports(env: Tuple[Any, Path,
         == 200
     )
 
-    # 生产分析及其导出
-    ana = client.get(f"{API}/analytics", query_string={"plan_ref": plan_ref})
-    assert ana.status_code == 200, ana.get_json()
-    ana_snap = {"as_of": ana.get_json()["meta"]["as_of"], "source_stamp": ana.get_json()["meta"]["source_stamp"]}
-    ana_exp = client.get(
-        f"{API}/analytics/export",
-        query_string={"plan_ref": plan_ref, "format": "csv", **ana_snap},
-    )
-    assert ana_exp.status_code == 200 and len(ana_exp.data) > 10
-
     # 超期清单拒绝日期窗口参数
     bad_overdue = client.get(
         f"{API}/reports/overdue",
@@ -491,31 +481,65 @@ def test_analytics_and_standard_report_catalog_and_exports(env: Tuple[Any, Path,
     )
     assert bad_overdue.status_code == 400 and bad_overdue.get_json()["error"]["code"] == "invalid_input"
 
-    # 标准报表四类目录（overdue / downtime / utilization / official-review）与导出
-    for kind in ("overdue", "downtime", "utilization", "official-review"):
-        qs: Dict[str, Any] = {"plan_ref": plan_ref}
-        if kind in ("downtime", "utilization"):
-            qs.update(window_date_from="2026-09-09", window_date_to="2026-09-12")
-        resp = client.get(f"{API}/reports/{kind}", query_string=qs)
-        assert resp.status_code == 200, (kind, resp.get_json())
-        body = resp.get_json()
-        assert body["ok"] is True
-        if kind == "downtime":
-            rows = body["data"]["rows"]
-            assert len(rows) == 1
-            assert (
-                rows[0]["resource_ref"],
-                rows[0]["resource_label"],
-                rows[0]["downtime_hours"],
-                rows[0]["schedule_overlap_hours"],
-            ) == (m1, "FM1 · 车床1", 2.0, 0.0)
-        snap = {"as_of": body["meta"]["as_of"], "source_stamp": body["meta"]["source_stamp"]}
-        fmt = "xlsx" if kind == "official-review" else "csv"
-        exp = client.get(
-            f"{API}/reports/{kind}/export",
-            query_string={**qs, "format": fmt, **snap},
-        )
-        assert exp.status_code == 200 and len(exp.data) > 0, (kind, exp.status_code)
+    empty = client.get(
+        f"{API}/analytics",
+        query_string={"plan_ref": plan_ref, "focus": "unreported", "page": 5, "size": 10},
+    )
+    assert empty.status_code == 200, empty.get_json()
+    data = empty.get_json()["data"]
+    assert data["page"]["number"] == 1 and data["page"]["pages"] == 1 and data["rows"] == []
+
+    # 默认查询和越界回落都要导出页面上的同一组工序、批次或资源。导出直接指定错页则拒绝。
+    for path, key, column in (
+        ("analytics", "operation_label", "工序"),
+        ("reports/overdue", "batch_label", "批次"),
+        ("reports/downtime", "resource_label", "设备"),
+        ("reports/utilization", "resource_label", "资源"),
+        ("reports/official-review", "operation_label", "工序"),
+    ):
+        url = f"{API}/{path}"
+        scope: Dict[str, Any] = {"plan_ref": plan_ref}
+        if path in ("reports/downtime", "reports/utilization"):
+            scope.update(window_date_from="2026-09-09", window_date_to="2026-09-12")
+        fmt = "xlsx" if path == "reports/official-review" else "csv"
+        for page in ({}, {"page": 999, "size": 10}):
+            resp = client.get(url, query_string={**scope, **page})
+            assert resp.status_code == 200, (path, resp.get_json())
+            body = resp.get_json()
+            assert body["ok"] is True
+            rows, paging = body["data"]["rows"], body["data"]["page"]
+            assert paging["number"] == paging["pages"] == 1 and rows, path
+            if path == "reports/downtime":
+                assert [
+                    (r["resource_ref"], r["resource_label"], r["downtime_hours"], r["schedule_overlap_hours"])
+                    for r in rows
+                ] == [(m1, "FM1 · 车床1", 2.0, 0.0)]
+            if path == "analytics":
+                assert [(r["operation_label"], r["known_completed_quantity"]) for r in rows] == [("FB1_01 / 车削", 10)]
+
+            export = {
+                **scope,
+                "format": fmt,
+                "as_of": body["meta"]["as_of"],
+                "source_stamp": body["meta"]["source_stamp"],
+            }
+            if page:
+                sort = paging["sort"][0]
+                export.update(page, sort=sort["field"], direction=sort["direction"])
+                bad = client.get(f"{url}/export", query_string=export)
+                assert bad.status_code == 400 and bad.get_json()["error"]["code"] == "invalid_input", path
+                export["page"] = paging["number"]
+
+            result = client.get(f"{url}/export", query_string=export)
+            assert result.status_code == 200, (path, result.status_code)
+            if fmt == "xlsx":
+                with closing(openpyxl.load_workbook(BytesIO(result.data), read_only=True, data_only=True)) as book:
+                    header, *records = book["计划和现场实际"].values
+                    labels = [row[header.index(column)] for row in records]
+            else:
+                csv_rows = csv.DictReader(StringIO(result.data.decode("utf-8-sig")))
+                labels = [row[column] for row in csv_rows]
+            assert labels == [row[key] for row in rows], path
 
 
 def test_piece_summary_and_same_named_resources_in_reports_and_exports(env: Tuple[Any, Path, str, str]) -> None:
@@ -738,8 +762,7 @@ def test_w1a_field_report_files_template_rows_history_and_rejection_rules(env: T
     r_exp_bad = client.post(f"{EXEC}/files/export", json={"new_rows_per_operation": 2})
     assert r_exp_bad.status_code == 400 and r_exp_bad.get_json()["error"]["code"] == "invalid_input"
 
-    # 2) C01：先在尚未创建任何不完整原单的干净工序上下载 new_rows_per_operation=2 模板，
-    # 验证“0 件完整工时行 + 10 件完整报工行”正反两种顺序预检完全一致
+    # 2) C01：调换零件试切与满件报工顺序，数量和工时仍跟随各自的原始行。
     tpl_clean = client.post(f"{EXEC}/files/template", json={"new_rows_per_operation": 2})
     assert tpl_clean.status_code == 200
     clean_reserved = [r["values"] for r in decode_reports(tpl_clean.data, parsed_times={})]
@@ -768,18 +791,21 @@ def test_w1a_field_report_files_template_rows_history_and_rejection_rules(env: T
         "operator_label": "FO2",
         "remark": "满件加工",
     }
-    p_ab = client.post(
-        f"{EXEC}/files/preview",
-        data={"file": (BytesIO(encode_reports([zero_qty_row, full_qty_row], summaries=(), metadata=())), "ab.xlsx")},
-        content_type="multipart/form-data",
-    ).get_json()["data"]
-    p_ba = client.post(
-        f"{EXEC}/files/preview",
-        data={"file": (BytesIO(encode_reports([full_qty_row, zero_qty_row], summaries=(), metadata=())), "ba.xlsx")},
-        content_type="multipart/form-data",
-    ).get_json()["data"]
-    assert p_ab["can_confirm"] is True and p_ba["can_confirm"] is True
-    assert p_ab["summary"]["changed"] == p_ba["summary"]["changed"] == 2
+    for filename, submitted in (("ab.xlsx", [zero_qty_row, full_qty_row]), ("ba.xlsx", [full_qty_row, zero_qty_row])):
+        payload = encode_reports(submitted, summaries=(), metadata=())
+        preview = client.post(
+            f"{EXEC}/files/preview",
+            data={"file": (BytesIO(payload), filename)},
+            content_type="multipart/form-data",
+        ).get_json()["data"]
+        assert preview["can_confirm"] is True
+        assert len(preview["rows"]) == preview["summary"]["changed"] == 2
+        for row, source in zip(preview["rows"], submitted):
+            assert row["result"] == "create"
+            fields = {item["field"]: item["value"] for item in row["delta"]["fields"]}
+            assert fields["completed_quantity"] == str(source["completed_quantity"])
+            assert fields["effective_processing_hours"] == f"{source['effective_processing_hours']} 小时"
+            assert fields["remark"] == source["remark"]
 
     # 3) 再造 1 条待补原单，传 new_rows_per_operation=2 下载模板：输出 1 条待补原单 + 2 条 BG-T- 预配新行
     t0 = _task_detail(client, task_ref, plan_ref)
@@ -1666,114 +1692,4 @@ def test_b3_a04_no_plan_clamps_page_and_returns_12_key_stamp(tmp_path: Path, mon
         assert np_body["data"]["plan"] is None
         assert np_body["data"]["page"]["number"] == 1
         assert np_body["data"]["tasks"] == []
-        assert len(np_body["meta"]["source_stamp"].split(",")) == 12
-
-
-def test_b3_a05_report_and_catalog_page_clamping_and_export_strict_page(env: Tuple[Any, Path, str, str]) -> None:
-    """A05：/analytics 与四类 /reports 目录超页夹取回显实页（空集返第 1 页）；同实页导出 200 而错页导出 400。"""
-    client, db_path, plan_ref, task_ref = env
-    m1 = _ref(db_path, "machine", "FM1")
-    o1 = _ref(db_path, "operator", "FO1")
-    t0 = _task_detail(client, task_ref, plan_ref)
-    assert (
-        client.post(
-            f"{EXEC}/tasks/{task_ref}/reports",
-            json={
-                "request_key": "b3-a05-seed-rep-0001",
-                "input": {
-                    "expected_summary": _expected_summary(t0),
-                    "actual_start": "2026-09-09T08:00:00",
-                    "actual_end": "2026-09-09T11:00:00",
-                    "completed_quantity": 10,
-                    "effective_processing_hours": 3.0,
-                    "actual_machine_ref": m1,
-                    "actual_operator_ref": o1,
-                    "remark": "a05-report-seed",
-                },
-            },
-        ).status_code
-        == 200
-    )
-
-    # 1) /analytics 超页夹取回第 1 页并有实数据；实页导出 200，原越界页导出 400
-    ana = client.get(f"{API}/analytics", query_string={"plan_ref": plan_ref, "page": 999, "size": 10})
-    assert ana.status_code == 200, ana.get_json()
-    ana_body = ana.get_json()
-    assert ana_body["data"]["page"]["number"] == 1
-    assert ana_body["data"]["page"]["pages"] == 1
-    assert len(ana_body["data"]["rows"]) == 1
-    ana_snap = {"as_of": ana_body["meta"]["as_of"], "source_stamp": ana_body["meta"]["source_stamp"]}
-    ana_sort = ana_body["data"]["page"]["sort"][0]
-    exp_bad = client.get(
-        f"{API}/analytics/export",
-        query_string={
-            "plan_ref": plan_ref,
-            "page": 999,
-            "size": 10,
-            "sort": ana_sort["field"],
-            "direction": ana_sort["direction"],
-            "format": "csv",
-            **ana_snap,
-        },
-    )
-    assert exp_bad.status_code == 400 and exp_bad.get_json()["error"]["code"] == "invalid_input"
-    exp_ok = client.get(
-        f"{API}/analytics/export",
-        query_string={
-            "plan_ref": plan_ref,
-            "page": ana_body["data"]["page"]["number"],
-            "size": 10,
-            "sort": ana_sort["field"],
-            "direction": ana_sort["direction"],
-            "format": "csv",
-            **ana_snap,
-        },
-    )
-    assert exp_ok.status_code == 200 and len(exp_ok.data) > 10
-
-    # 空集超页夹取回第 1 页且 0 行
-    ana_empty = client.get(
-        f"{API}/analytics",
-        query_string={"plan_ref": plan_ref, "focus": "unreported", "page": 5, "size": 10},
-    )
-    assert ana_empty.status_code == 200, ana_empty.get_json()
-    ae_data = ana_empty.get_json()["data"]
-    assert ae_data["page"]["number"] == 1 and ae_data["page"]["pages"] == 1 and ae_data["rows"] == []
-
-    # 2) 四类专题目录超页夹取回显实页，实页导出 200 而错页导出 400
-    for kind in ("overdue", "downtime", "utilization", "official-review"):
-        qs: Dict[str, Any] = {"plan_ref": plan_ref, "size": 10}
-        if kind in ("downtime", "utilization"):
-            qs.update(window_date_from="2026-09-09", window_date_to="2026-09-12")
-        resp = client.get(f"{API}/reports/{kind}", query_string={**qs, "page": 999})
-        assert resp.status_code == 200, (kind, resp.get_json())
-        body = resp.get_json()
-        page_meta = body["data"]["page"]
-        assert page_meta["number"] == 1 and page_meta["pages"] == 1, (kind, page_meta)
-        snap = {"as_of": body["meta"]["as_of"], "source_stamp": body["meta"]["source_stamp"]}
-        sort0 = page_meta["sort"][0]
-        fmt = "xlsx" if kind == "official-review" else "csv"
-        bad = client.get(
-            f"{API}/reports/{kind}/export",
-            query_string={
-                **qs,
-                "page": 999,
-                "sort": sort0["field"],
-                "direction": sort0["direction"],
-                "format": fmt,
-                **snap,
-            },
-        )
-        assert bad.status_code == 400 and bad.get_json()["error"]["code"] == "invalid_input", (kind, bad.get_json())
-        good = client.get(
-            f"{API}/reports/{kind}/export",
-            query_string={
-                **qs,
-                "page": page_meta["number"],
-                "sort": sort0["field"],
-                "direction": sort0["direction"],
-                "format": fmt,
-                **snap,
-            },
-        )
-        assert good.status_code == 200 and len(good.data) > 0, (kind, good.status_code)
+        assert np_body["meta"]["source_stamp"].split(",") == ["1"] * 12

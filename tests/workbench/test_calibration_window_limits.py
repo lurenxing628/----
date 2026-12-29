@@ -29,7 +29,8 @@ from tests.workbench.wb_ledger_support import calibration_service, completed
 from tests.workbench.wb_ledger_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.wb_ledger_support import lineage_case as lineage_case  # noqa: F401
 from tests.workbench.wb_ledger_support import ready_adoption_case as ready_adoption_case  # noqa: F401
-from web.read_cache import DEFAULT_MAX_SNAPSHOT_SLOTS
+from web.read_cache import WorkbenchReadCache
+from web.routes.workbench import calibration_table
 from web.routes.workbench.calibration import register_calibration_routes
 from web.routes.workbench.calibration_adoption import register_calibration_adoption_routes
 from web.runtime_host import install_wall_clock
@@ -529,24 +530,26 @@ def test_future_confirmed_finish_uses_wave_only_zero_slot_then_caches_after_cloc
     app = _make_app(case.conn, clock=lambda: clock_now[0])
     client = app.test_client()
 
-    read_calls = 0
+    # 只留一个槽位，让不该缓存的未来样本一旦入槽就挤掉对照项。
+    cache = WorkbenchReadCache(max_snapshot_slots=1)
+    monkeypatch.setattr(calibration_table, "get_read_cache", lambda _app: cache)
+    reads = []
     original_read = WorkbenchCalibrationService.read
 
-    def spy_read(self, *args, **kwargs):
-        nonlocal read_calls
-        read_calls += 1
-        return original_read(self, *args, **kwargs)
+    def record_read(self, query, **kwargs):
+        reads.append(query.query)
+        return original_read(self, query, **kwargs)
 
-    monkeypatch.setattr(WorkbenchCalibrationService, "read", spy_read)
+    monkeypatch.setattr(WorkbenchCalibrationService, "read", record_read)
 
-    # 预热 24 个不同合法无匹配查询，填满全部快照槽
-    filler_queries = [f"NO-MATCH-SLOT-{idx:02d}" for idx in range(DEFAULT_MAX_SNAPSHOT_SLOTS)]
-    for q in filler_queries:
-        warm_resp = client.get("/api/workbench/v1/calibration", query_string={"query": q})
-        assert warm_resp.status_code == 200 and warm_resp.get_json()["data"]["items"] == []
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS
+    def read_filler():
+        resp = client.get("/api/workbench/v1/calibration", query_string={"query": "NO-MATCH"})
+        assert resp.status_code == 200 and resp.get_json()["data"]["items"] == []
 
-    # 1) 09:00 早于未来样本 confirmed_finish（10:00）：返 5 条可用、1 条剔除；wave_only 0 槽不挤掉 24 个已驻留查询
+    read_filler()
+    assert reads
+
+    # 1) 09:00 早于未来样本 confirmed_finish（10:00）：返 5 条可用、1 条剔除；wave_only 0 槽不挤掉已驻留查询
     before_resp = client.get("/api/workbench/v1/calibration")
     assert before_resp.status_code == 200, before_resp.get_json()
     before_doc = before_resp.get_json()
@@ -565,14 +568,11 @@ def test_future_confirmed_finish_uses_wave_only_zero_slot_then_caches_after_cloc
         r["code"] == "outside_as_of" and r["count"] == 1
         for r in before_detail_resp.get_json()["data"]["suggestion"]["exclusion_reasons"]
     )
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 1
+    reads.clear()
+    read_filler()
+    assert not reads
 
-    for q in filler_queries:
-        replay_resp = client.get("/api/workbench/v1/calibration", query_string={"query": q})
-        assert replay_resp.status_code == 200 and replay_resp.get_json()["data"]["items"] == []
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 1
-
-    # 2) 时钟推进到 10:00 整（== confirmed_finish）：样本生效得 6 条，正式入槽（挤掉最老槽位 Q0）
+    # 2) 时钟推进到 10:00 整（== confirmed_finish）：样本生效得 6 条，正式入槽（挤掉对照项）
     clock_now[0] = future_finish
     at_finish_resp = client.get("/api/workbench/v1/calibration")
     assert at_finish_resp.status_code == 200, at_finish_resp.get_json()
@@ -589,7 +589,7 @@ def test_future_confirmed_finish_uses_wave_only_zero_slot_then_caches_after_cloc
     assert not any(
         r["code"] == "outside_as_of" for r in at_finish_detail.get_json()["data"]["suggestion"]["exclusion_reasons"]
     )
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 2
+    reads.clear()
 
     # 推进时钟再读：命中 10:00 入槽的基础键缓存（<= 边界热复用，0 新增查库）
     clock_now[0] = future_finish + timedelta(minutes=5)
@@ -600,12 +600,7 @@ def test_future_confirmed_finish_uses_wave_only_zero_slot_then_caches_after_cloc
         k: v for k, v in at_finish_item.items() if k != "generated_at"
     }
     assert hit_item["generated_at"] == clock_now[0].isoformat(timespec="seconds")
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 2
-
-    # 公开观察最老预热项 Q0 确已被 10:00 入槽项挤出
-    evicted_q0 = client.get("/api/workbench/v1/calibration", query_string={"query": filler_queries[0]})
-    assert evicted_q0.status_code == 200 and evicted_q0.get_json()["data"]["items"] == []
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 3
+    assert not reads
 
     # 3) 回看早时刻 09:00 带原戳导出 CSV：拒绝命中 10:00 缓存，仍为 5 可用 / 6 候选 / 剔除晚于读取时间 1 条 / 截至 09:00
     csv_resp = client.get(
@@ -621,7 +616,7 @@ def test_future_confirmed_finish_uses_wave_only_zero_slot_then_caches_after_cloc
     assert len(csv_rows) == 2
     assert csv_rows[0][9:13] == ["可用完工记录数", "待核对完工记录数", "剔除原因", "数据截至"]
     assert csv_rows[1][9:13] == ["5", "6", "完工时间晚于这次读取的时间。（1 条记录）", "2026-09-10 09:00:00"]
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 4
+    reads.clear()
 
     # 4) 早时刻回看未驱逐晚时刻缓存：继续推进时钟仍热命中 6 条，0 新增查库
     clock_now[0] = future_finish + timedelta(minutes=10)
@@ -630,4 +625,6 @@ def test_future_confirmed_finish_uses_wave_only_zero_slot_then_caches_after_cloc
     late_item = late_resp.get_json()["data"]["items"][0]
     assert late_item["sample_count"] == 6
     assert late_item["generated_at"] == clock_now[0].isoformat(timespec="seconds")
-    assert read_calls == DEFAULT_MAX_SNAPSHOT_SLOTS + 4
+    assert not reads
+    read_filler()
+    assert reads, "10:00 的有效样本应已替换对照项"

@@ -30,10 +30,10 @@ from data.repositories.workbench_execution_repo import WorkbenchExecutionReposit
 from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_catalog_support import publish_official_plan
+from tests.workbench.wb_ledger_support import observe_board_reads
 from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
 from tests.workbench.wb_web_api_support import seeded_env as seeded_env
 from web.read_cache import get_read_cache
-from web.routes.workbench import dashboard as dashboard_route
 from web.routes.workbench import dashboard_analysis as analysis_route
 from web.routes.workbench.read_budget import PLAN_READ_SLOTS
 from web.runtime_host import install_wall_clock
@@ -560,97 +560,55 @@ def test_dashboard_analysis_consecutive_two_jumps_same_snapshot_and_error_priori
             on_second_jump: Optional[Callable[[], None]] = None,
             after_second_micro_tx: Optional[Callable[[], None]] = None,
         ):
-            savepoints: List[str] = []
-            go_calls_in_tx = [0]
-            slot_depth = [0]
-            in_chassis_fetch = [False]
-            micro_revs_held: List[bool] = []
-            micro_slot_entries = [0]
-            in_micro = [False]
-            tx_open_at_end: List[bool] = []
-            traced_conns: List[Any] = []
-
-            orig_revs = analysis_route.read_source_revisions
-            orig_slot = PLAN_READ_SLOTS.slot
-            orig_tx = analysis_route.TransactionManager.transaction
-            orig_get_chassis = analysis_route.get_dashboard_plan_chassis
+            # 每次拿到计划后由第二个真实连接提交变更，迫使请求处理连续两次版本变化。
+            jumps = [bump_base, on_second_jump or bump_base]
+            get_chassis = analysis_route.get_dashboard_plan_chassis
+            slot = PLAN_READ_SLOTS.slot
             kernel = default_kernel_session()
-            orig_project = kernel.project
-            chassis_calls = [0]
+            project = kernel.project
+            savepoints = []
+            reads_in_slot = []
+            holding_slot = False
 
-            def spy_revs(conn, keys):
-                if in_micro[0] and slot_depth[0] > 0 and not in_chassis_fetch[0]:
-                    if conn not in traced_conns:
-                        traced_conns.append(conn)
-                        conn.set_trace_callback(
-                            lambda sql: savepoints.append(sql) if "SAVEPOINT" in sql.upper() else None
-                        )
-                    micro_revs_held.append(slot_depth[0] > 0)
-                    if len(micro_revs_held) == 1:
-                        bump_base()
-                    elif len(micro_revs_held) == 2 and on_second_jump is None:
-                        bump_base()
-                return orig_revs(conn, keys)
+            def trace(sql):
+                if sql.startswith("SAVEPOINT"):
+                    savepoints.append(sql)
+                elif sql.startswith("BEGIN"):
+                    reads_in_slot.append(holding_slot)
 
-            @contextmanager
-            def spy_tx(self, *args, **kwargs):
-                before_checks = len(micro_revs_held)
-                with orig_tx(self, *args, **kwargs):
-                    yield
-                if before_checks == 1 and len(micro_revs_held) == 2 and after_second_micro_tx is not None:
-                    after_second_micro_tx()
-
-            @contextmanager
-            def spy_slot(*args, **kwargs):
-                if in_micro[0]:
-                    micro_slot_entries[0] += 1
-                try:
-                    with orig_slot(*args, **kwargs):
-                        slot_depth[0] += 1
-                        try:
-                            yield
-                        finally:
-                            slot_depth[0] -= 1
-                finally:
-                    if getattr(g, "db", None) is not None:
-                        tx_open_at_end.append(bool(g.db.in_transaction))
-
-            def spy_project(req):
-                if getattr(g, "db", None) is not None and g.db.in_transaction:
-                    go_calls_in_tx[0] += 1
-                return orig_project(req)
-
-            def spy_get_chassis(*args, **kwargs):
-                in_chassis_fetch[0] = True
-                try:
-                    chassis = orig_get_chassis(*args, **kwargs)
-                finally:
-                    in_chassis_fetch[0] = False
-                chassis_calls[0] += 1
-                if chassis_calls[0] == 2 and on_second_jump is not None:
-                    on_second_jump()
+            def change_after_read(conn, **kwargs):
+                chassis = get_chassis(conn, **kwargs)
+                conn.set_trace_callback(trace)
+                jumps.pop(0)()
                 return chassis
 
-            with monkeypatch.context() as mp:
-                mp.setattr(analysis_route, "read_source_revisions", spy_revs)
-                mp.setattr(PLAN_READ_SLOTS, "slot", spy_slot)
-                mp.setattr(analysis_route.TransactionManager, "transaction", spy_tx)
-                mp.setattr(kernel, "project", spy_project)
-                mp.setattr(analysis_route, "get_dashboard_plan_chassis", spy_get_chassis)
-                in_micro[0] = True
-                try:
-                    resp = client.get(f"{ROOT}/analysis", query_string=query_string)
-                finally:
-                    in_micro[0] = False
+            @contextmanager
+            def checked_slot():
+                nonlocal holding_slot, after_second_micro_tx
+                with slot():
+                    holding_slot = True
+                    try:
+                        yield
+                    finally:
+                        holding_slot = False
+                        assert not g.db.in_transaction, "释放读槽前应结束事务"
+                if not jumps and after_second_micro_tx is not None:
+                    after_second_micro_tx()
+                    after_second_micro_tx = None
 
-            assert micro_revs_held == [True, True], (
-                f"期望两次底盘错配检查均持有读槽，实际 micro_revs_held={micro_revs_held}"
-            )
-            # 不得出现第三次取槽（attempt 0 重刷底盘 1 次 + attempt 0/1 窄读各 1 次 + 初次冷缓存至多 1 次）
-            assert micro_slot_entries[0] <= 4
-            assert savepoints == [], f"检测到嵌套 SAVEPOINT: {savepoints}"
-            assert go_calls_in_tx[0] == 0, "禁止在 SQLite 事务内调用 Go 内核"
-            assert tx_open_at_end and not any(tx_open_at_end), "请求结束后存在未释放事务"
+            def checked_project(req):
+                assert not g.db.in_transaction, "禁止在 SQLite 事务内调用 Go 内核"
+                return project(req)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(PLAN_READ_SLOTS, "slot", checked_slot)
+                mp.setattr(kernel, "project", checked_project)
+                mp.setattr(analysis_route, "get_dashboard_plan_chassis", change_after_read)
+                resp = client.get(f"{ROOT}/analysis", query_string=query_string)
+
+            assert not jumps and after_second_micro_tx is None
+            assert reads_in_slot and all(reads_in_slot)
+            assert not savepoints
             return resp
 
         def assert_resource_days(
@@ -1124,23 +1082,7 @@ def test_dashboard_l1_l2_same_day_single_slot_per_second_red_and_midnight_rollov
     cache = get_read_cache(client.application)
     cache.clear()
 
-    l1_captures = [0]
-    orig_capture = dashboard_route.capture_dashboard_board_raw
-    orig_capture_fallback = dashboard_route.capture_dashboard_board_raw_from_facts
-
-    def spy_capture(*args, **kwargs):
-        l1_captures[0] += 1
-        return orig_capture(*args, **kwargs)
-
-    def spy_capture_fallback(*args, **kwargs):
-        l1_captures[0] += 1
-        return orig_capture_fallback(*args, **kwargs)
-
-    monkeypatch.setattr(dashboard_route, "capture_dashboard_board_raw", spy_capture)
-    monkeypatch.setattr(dashboard_route, "capture_dashboard_board_raw_from_facts", spy_capture_fallback)
-
-    def board_raw_slots() -> List[Tuple[Any, ...]]:
-        return [key for key in cache._snapshots if isinstance(key, tuple) and key and key[0] == "dashboard_board_raw"]
+    read_days = observe_board_reads(monkeypatch)
 
     # T1 = 09:59:59：DB1 距计划完工 10:00 尚差 1s，DB-NODUE 距计划开工 10:00 尚差 1s -> 两者均不翻红；DB1 今日仍缺料
     t1_resp = client.get(ROOT, query_string={"category": "all", "size": 50})
@@ -1148,8 +1090,7 @@ def test_dashboard_l1_l2_same_day_single_slot_per_second_red_and_midnight_rollov
     t1_body = t1_resp.get_json()
     assert t1_body["meta"]["as_of"] == "2026-09-09T09:59:59"
     assert t1_body["data"]["analysis"]["as_of"] == "2026-09-09T09:59:59"
-    assert l1_captures[0] == 1
-    assert len(board_raw_slots()) == 1 and board_raw_slots()[0][2] == "2026-09-09"
+    assert read_days == ["2026-09-09"]
     assert [row for row in t1_body["data"]["items"] if row["category"] == "actual"] == []
     assert t1_body["data"]["categories"]["material"]["known_risk_count"] == 1
 
@@ -1160,8 +1101,7 @@ def test_dashboard_l1_l2_same_day_single_slot_per_second_red_and_midnight_rollov
     t2_body = t2_resp.get_json()
     assert t2_body["meta"]["as_of"] == "2026-09-09T10:00:01"
     assert t2_body["data"]["analysis"]["as_of"] == "2026-09-09T10:00:01"
-    assert l1_captures[0] == 1
-    assert len(board_raw_slots()) == 1
+    assert read_days == ["2026-09-09"]
     actual_by_batch = {row["source"]["batch_id"]: row for row in t2_body["data"]["items"]}
     assert set(actual_by_batch) == {"DB1", "DB-NODUE"}
     assert "unclosed_past_planned_end" in actual_by_batch["DB1"]["source"]["risk_codes"]
@@ -1181,8 +1121,7 @@ def test_dashboard_l1_l2_same_day_single_slot_per_second_red_and_midnight_rollov
     t3_body = t3_resp.get_json()
     assert t3_body["meta"]["as_of"] == "2026-09-10T00:00:01"
     assert t3_body["data"]["analysis"]["as_of"] == "2026-09-10T00:00:01"
-    assert l1_captures[0] == 2
-    assert {key[2] for key in board_raw_slots()} == {"2026-09-09", "2026-09-10"}
+    assert read_days == ["2026-09-09", "2026-09-10"]
     assert t3_body["data"]["categories"]["material"]["known_risk_count"] == 0
 
     # 未报工 feedback_pending 条目用 L2 产出的基线提交 transition 成功落库

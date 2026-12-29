@@ -1,7 +1,7 @@
 'use strict';
 
 // Pure Node ESM contract suite for frontend/workbench/app/*.js algorithms and domain logic.
-// Zero DOM, zero React, zero esbuild, zero vm.createContext.
+// Node-only. The run history test bundles JSX and exercises button handlers without a DOM.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1634,40 +1634,55 @@ async function runGanttAlgorithmContracts() {
       return G.paths(active, model, 500, { left: 0, top: 0, width: 500, height: model.height }, { locationIndex: G.locationIndex(G.locations(model, { candidate })) }).paths[0];
     };
     const verticalSteps = d => Array.from(routePath(d).matchAll(/ V(-?[\d.]+)/g), m => Number(m[1]));
+    const bar = GanttPresentation.barBody.current;
+    const upperBottom = bar.y + bar.height, lowerTop = 56 + bar.y;
+    function assertVerticalEntry(path, x, y, direction) {
+      const [route, cap] = path.d.split(' M');
+      const [leftX, leftY, tipX, tipY, rightX, rightY] = cap.split(/,| L/).map(Number);
+      assert.equal(horizontalSteps(path.d).at(-1), x);
+      assert(route.endsWith(' V' + y));
+      assert.deepEqual([tipX, tipY], [x, y]);
+      assert(leftX < x && x < rightX && leftY === rightY && direction * (y - leftY) > 1.5);
+    }
     for (const isCandidate of [false, true]) {
       for (const gap of [0, 0.25, 8, 30]) {
         for (const [fromTop, toTop] of [[0, 0], [0, 56], [56, 0]]) {
           const path = connector({ gap, fromTop, toTop, candidate: isCandidate });
           const xs = horizontalSteps(path.d);
+          assert.equal(xs[0], 200);
+          assert.equal(xs.at(-1), 200 + gap);
           assert(xs.every((v, i) => i === 0 || v >= xs[i - 1]));
           if (fromTop === toTop) assert(!routePath(path.d).includes(' V'));
           else if (gap === 0) assert(!routePath(path.d).includes(' H'));
         }
       }
-      // Cross-row ultra-narrow horizontal gap enters vertically via midY corridor with full vertical wings; wide gap enters horizontally
-      const narrowDown = connector({ gap: 0.25, fromTop: 0, toTop: 56, candidate: isCandidate });
-      assert.equal(routePath(narrowDown.d), 'M200,47 V55 H200.25 V63');
-      assert(narrowDown.d.endsWith(' M197.75,59 L200.25,63 L202.75,59'));
-      const narrowUp = connector({ gap: 0.25, fromTop: 56, toTop: 0, candidate: isCandidate });
-      assert.equal(routePath(narrowUp.d), 'M200,63 V55 H200.25 V47');
-      assert(narrowUp.d.endsWith(' M197.75,51 L200.25,47 L202.75,51'));
-      assert.equal(routePath(connector({ gap: 30, fromTop: 0, toTop: 56, candidate: isCandidate }).d), 'M200,47 H215 V63 H230');
+      // 窄缝的拐点在两条之间，箭头垂直入条；宽缝水平入条。
+      for (const [fromTop, toTop, endY, direction] of [[0, 56, lowerTop, 1], [56, 0, upperBottom, -1]]) {
+        const narrow = connector({ gap: 0.25, fromTop, toTop, candidate: isCandidate });
+        const bend = verticalSteps(narrow.d)[0];
+        assert(upperBottom < bend && bend < lowerTop);
+        assertVerticalEntry(narrow, 200.25, endY, direction);
+      }
+      const wide = connector({ gap: 30, candidate: isCandidate });
+      assert(routePath(wide.d).endsWith(' H230'));
+      assert.equal(verticalSteps(wide.d).at(-1), lowerTop);
 
       // Reversed edge (gap < 0) picks upward detour corridor when target row is above, and print bbox always encloses the detour
       const revDown = connector({ gap: -30, fromTop: 0, toTop: 56, candidate: isCandidate });
       assert(horizontalSteps(revDown.d).some((v, i, a) => i > 0 && v < a[i - 1]));
       const revUp = connector({ gap: -30, fromTop: 56, toTop: 0, candidate: isCandidate });
       const revUpDetourY = verticalSteps(revUp.d)[0];
-      assert(revUpDetourY < 83 && revUpDetourY === 59);
-      assert(revUp.top <= 27 - 2.5 - 1 && revUp.bottom >= 83 + 1);
+      assert(upperBottom < revUpDetourY && revUpDetourY < lowerTop);
+      const center = bar.y + bar.height / 2;
+      const wingYs = revUp.d.split(' M')[1].split(' L').map(point => Number(point.split(',')[1]));
+      assert(revUp.top < Math.min(...wingYs) && revUp.bottom > center + 56);
       const revSame = connector({ gap: -30, fromTop: 0, toTop: 0, candidate: isCandidate });
-      assert.equal(verticalSteps(revSame.d)[0], 53);
-      assert(revSame.bottom >= 54);
-      // Left-edge reversed edge (b < 4) enters target vertically with non-degenerate vertical cap
+      const detour = verticalSteps(revSame.d)[0];
+      assert(upperBottom < detour && detour < revSame.bottom);
       const revLeftEdge = connector({ gap: -40, fromEnd: 40, fromTop: 56, toTop: 0, candidate: isCandidate });
-      assert.equal(routePath(revLeftEdge.d), 'M40,83 H46 V59 H0 V47');
-      assert(revLeftEdge.d.endsWith(' M-2.5,51 L0,47 L2.5,51'));
-      assert.equal(routePath(connector({ gap: 0, toTop: 56, candidate: isCandidate, point: true }).d), 'M200,34 V63');
+      assertVerticalEntry(revLeftEdge, 0, upperBottom, -1);
+      const point = connector({ gap: 0, toTop: 56, candidate: isCandidate, point: true });
+      assert.equal(routePath(point.d), `M200,34 V${lowerTop}`);
     }
 
     // Exact bar edge viewport clipping
@@ -1988,11 +2003,6 @@ async function runDashboardAndReplayContracts() {
     () => DashboardContract.list({}, null, `delivery-${hex48}`, `delivery-${ref(2)}`),
     (err) => Kit.isFailure(err),
   );
-  assert.equal('LANE' in DashboardContract, false);
-
-  for (const removed of ['REPLAY_WINDOW_MS', 'REPLAY_EXPIRED_MESSAGE', 'isReplayExpired', 'replayExpiredFailure']) {
-    assert.equal(removed in CommandSession, false);
-  }
 
   const ReactRuntime = (await loadModule('shared/runtime/react.js')).default;
   const savedReact = {
@@ -2004,8 +2014,6 @@ async function runDashboardAndReplayContracts() {
     useMemo: ReactRuntime.useMemo,
     useCallback: ReactRuntime.useCallback,
     useId: ReactRuntime.useId,
-    createElement: ReactRuntime.createElement,
-    Fragment: ReactRuntime.Fragment,
   };
   const savedWindowCrypto = globalThis.window && globalThis.window.crypto;
 
@@ -3009,62 +3017,28 @@ async function runDashboardAndReplayContracts() {
     assert.equal(RunJobAPI.terminal({ state: 'complete' }), true);
     assert.equal(RunJobAPI.terminal({ state: 'failed' }), true);
 
-    // Wave 3C-③: RunHistoryWorkspace session banner navigates directly to 'run', while persisted catalog runs ('complete' / 'partial') open in 'analysis'
-    const RunHistoryAPI = await loadModule('RunHistoryAPI.js');
-    const WorkbenchFormat = await loadModule('WorkbenchFormat.js');
+    // 从排产记录行点击真实按钮，核对会话记录和已保存结果的去向。
     const esbuild = require(path.resolve(__dirname, '../../vendor/node_modules/esbuild'));
-    ReactRuntime.Fragment = Symbol('Fragment');
-    ReactRuntime.createElement = (type, props, ...children) => ({
-      type,
-      props: { ...(props || {}), children },
+    const historyBundle = esbuild.buildSync({
+      stdin: {
+        contents: `export { RunHistoryWorkspace } from './RunHistoryWorkspace.jsx';
+                   export { SessionBanner, Table, Button } from './RunHistoryControls.jsx';`,
+        resolveDir: APP_DIR,
+      },
+      bundle: true,
+      write: false,
+      format: 'cjs',
     });
-    const BannerStub = () => null;
-    const TableStub = () => null;
-    const StubCtrl = () => null;
-    const rhCompiled = esbuild.transformSync(
-      fs.readFileSync(path.join(APP_DIR, 'RunHistoryWorkspace.jsx'), 'utf8'),
-      {
-        loader: 'jsx',
-        format: 'cjs',
-        jsxFactory: 'React.createElement',
-        jsxFragment: 'React.Fragment',
-        charset: 'utf8',
-      },
-    ).code;
-    const rhExports = {};
-    const rhModule = { exports: rhExports };
-    const rhDeps = {
-      './shared/runtime/react.js': { __esModule: true, default: ReactRuntime },
-      './RunHistoryAPI.js': { __esModule: true, default: RunHistoryAPI.default },
-      './RunHistoryControls.jsx': {
-        __esModule: true,
-        default: {
-          Button: StubCtrl,
-          ErrorBox: StubCtrl,
-          Filters: StubCtrl,
-          SessionBanner: BannerStub,
-          Table: TableStub,
-          Pager: StubCtrl,
-        },
-      },
-      './shared/session/query.js': { __esModule: true, ...QuerySession },
-      './WorkbenchPageContext.jsx': {
-        __esModule: true,
-        default: { usePageLocate: () => ({ unlockSidebar: () => {} }), useSnapshot: () => {} },
-      },
-      './ResourceControls.jsx': { __esModule: true, EmptyState: StubCtrl },
-      './WorkbenchFormat.js': { __esModule: true, default: WorkbenchFormat.default },
-      './DecisionHistoryWorkspace.jsx': { __esModule: true, default: StubCtrl },
-    };
-    new Function('require', 'module', 'exports', rhCompiled)(
-      spec => {
-        if (!(spec in rhDeps)) throw new Error('Unexpected RunHistoryWorkspace import: ' + spec);
-        return rhDeps[spec];
-      },
-      rhModule,
-      rhExports,
-    );
-    const RunHistoryWorkspace = rhModule.exports.RunHistoryWorkspace;
+    const historyModule = { exports: {} };
+    const historyReact = Object.assign(Object.create(ReactRuntime), {
+      createContext: value => value,
+      useContext: context => context,
+      forwardRef: render => render,
+      Fragment: Symbol('Fragment'),
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    });
+    new Function('module', 'window', historyBundle.outputFiles[0].text)(historyModule, { React: historyReact });
+    const { RunHistoryWorkspace, SessionBanner, Table, Button } = historyModule.exports;
     const activeRunItem = {
       run_ref: ref(420),
       state: 'running',
@@ -3081,12 +3055,18 @@ async function runDashboardAndReplayContracts() {
     };
     const completeCatalogRun = {
       run_ref: ref(422),
+      started_at: '2026-10-12T07:30:01',
+      finished_at: '2026-10-12T07:31:00',
+      candidate_count: 2,
       state: 'complete',
       counts_final: true,
       accepted_at: '2026-10-12T07:30:00',
     };
     const partialCatalogRun = {
       run_ref: ref(423),
+      started_at: '2026-10-12T07:40:01',
+      finished_at: '2026-10-12T07:41:00',
+      candidate_count: 1,
       state: 'partial',
       counts_final: true,
       accepted_at: '2026-10-12T07:40:00',
@@ -3107,29 +3087,21 @@ async function runDashboardAndReplayContracts() {
     });
     runHistoryHook = mountHook(() => workspaceRoot.type(workspaceRoot.props));
     await new Promise(resolve => setImmediate(resolve));
-    const findNodeByType = (node, targetType) => {
-      if (!node || typeof node !== 'object') return null;
-      if (Array.isArray(node)) {
-        for (const child of node) {
-          const hit = findNodeByType(child, targetType);
-          if (hit) return hit;
-        }
-        return null;
-      }
-      if (node.type === targetType) return node;
-      return node.props ? findNodeByType(node.props.children, targetType) : null;
-    };
-    const bannerNode = findNodeByType(runHistoryHook.current(), BannerStub);
-    const tableNode = findNodeByType(runHistoryHook.current(), TableStub);
-    assert.ok(bannerNode !== null, 'SessionBanner must render when active_run or recent_failures present');
-    assert.ok(tableNode !== null, 'Table must render when runs present');
-    assert.equal(bannerNode.props.activeRun.run_ref, activeRunItem.run_ref);
-    assert.equal(bannerNode.props.failures.length, 1);
-
-    bannerNode.props.onInspect(activeRunItem);
-    bannerNode.props.onInspect(failedBannerItem);
-    tableNode.props.onOpen(completeCatalogRun);
-    tableNode.props.onOpen(partialCatalogRun);
+    const buttons = new Map();
+    function collectButtons(node, runRef) {
+      if (Array.isArray(node)) return node.forEach(child => collectButtons(child, runRef));
+      if (!node?.props) return;
+      const { type, props } = node;
+      if (type === SessionBanner || type === Table || type === Button) return collectButtons(type(props), runRef);
+      if (type === 'button' && runRef) buttons.set(runRef, props);
+      collectButtons(props.children, props['data-run-ref'] || runRef);
+    }
+    collectButtons(runHistoryHook.current());
+    for (const run of [activeRunItem, failedBannerItem, completeCatalogRun, partialCatalogRun]) {
+      const button = buttons.get(run.run_ref);
+      assert.ok(button && !button.disabled && !button['aria-disabled'], run.state + ' 应可查看');
+      button.onClick({ currentTarget: button });
+    }
     assert.deepEqual(
       navEvents.map(ev => [ev.view, ev.ctx.run_ref]),
       [
@@ -3193,49 +3165,25 @@ async function runChoiceAndOutsourcingContracts() {
   const grpBOld = { ref: ref(502), business_code: 'R1-GRP-B', label: '探针设备组乙', status: 'active', fields: {} };
   const grpBNew = { ref: ref(503), business_code: 'R1-GRP-B', label: '探针设备组乙', status: 'active', fields: {} };
 
-  // 1) 删除与同号重建新旧 ref 隔离 + 改选新 ref 立即恢复可保存
-  let known = { [grpBOld.ref]: { item: grpBOld, seq: 1, deleted: false, verifiedGen: 0 } };
-  let overlay = {};
-  // 刷新延迟期间（loading=true）禁止盲存
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpBOld.ref],
-      known,
-      catalogOverlay: overlay,
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 1,
-      loading: true,
-      hasError: false,
-      originalRefs: [grpA.ref],
-    }),
-    'pending',
-  );
+  const verify = (field, selectedRefs, state) => RC.evaluateChoiceVerification({
+    field, selectedRefs,
+    known: {}, catalogOverlay: {}, originalRefs: [],
+    responseItems: [], responseSelected: [], responseRefreshGen: -1,
+    refreshVersion: 0, loading: false, hasError: false,
+    ...state,
+  });
+
+  // 1) 刷新失败不误删，真正删除后即使同号重建也必须改选。
+  const known = { [grpBOld.ref]: { item: grpBOld, seq: 1, deleted: false, verifiedGen: 0 } };
+  const refreshing = { known, refreshVersion: 1, originalRefs: [grpA.ref] };
+  assert.equal(verify(groupField, [grpBOld.ref], { ...refreshing, loading: true }), 'pending');
   assert.ok(RC.choiceVerificationReason({ group_ref: 'pending' }, [groupField]).includes('正在确认'));
-  // 刷新请求失败不产假删除，状态为 failed
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpBOld.ref],
-      known,
-      catalogOverlay: overlay,
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: true,
-      originalRefs: [grpA.ref],
-    }),
-    'failed',
-  );
+  assert.equal(verify(groupField, [grpBOld.ref], { ...refreshing, hasError: true }), 'failed');
   assert.equal(known[grpBOld.ref].deleted, false);
   // 刷新成功返回：selected 为空，items 含同号重建的 grpBNew -> grpBOld 标 deleted 且保留原展示，绝不偷换为 grpBNew
   const rDeleted = RC.reconcileChoiceResponse({
     currentKnown: known,
-    currentOverlay: overlay,
+    currentOverlay: {},
     responseData: { items: [grpA, grpBNew], selected: [] },
     requestedSelectedRefs: [grpBOld.ref],
     requestOverlayGen: 0,
@@ -3243,48 +3191,17 @@ async function runChoiceAndOutsourcingContracts() {
     currentSelectedRefs: [grpBOld.ref],
     seq: 2,
   });
-  known = rDeleted.known;
-  overlay = rDeleted.catalogOverlay;
-  assert.deepEqual(Object.keys(known), [grpBOld.ref]);
-  assert.equal(known[grpBOld.ref].deleted, true);
-  assert.equal(known[grpBOld.ref].item.deleted, true);
-  assert.equal(known[grpBOld.ref].item.business_code, 'R1-GRP-B');
-  assert.equal(known[grpBOld.ref].item.label, '探针设备组乙');
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpBOld.ref],
-      known,
-      catalogOverlay: overlay,
-      responseItems: [grpA, grpBNew],
-      responseSelected: [],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [grpA.ref],
-    }),
-    'deleted',
-  );
+  assert.deepEqual(Object.keys(rDeleted.known), [grpBOld.ref]);
+  const deletedItem = rDeleted.known[grpBOld.ref].item;
+  assert.deepEqual([deletedItem.ref, deletedItem.business_code, deletedItem.label, deletedItem.deleted],
+    [grpBOld.ref, grpBOld.business_code, grpBOld.label, true]);
+  const refreshed = {
+    ...rDeleted, originalRefs: [grpA.ref], responseItems: [grpA, grpBNew], responseRefreshGen: 1, refreshVersion: 1,
+  };
+  assert.equal(verify(groupField, [grpBOld.ref], refreshed), 'deleted');
   assert.ok(RC.choiceVerificationMessage('deleted').includes('已删除'));
   assert.ok(RC.choiceVerificationReason({ group_ref: 'deleted' }, [groupField]).includes('设备组'));
-  // 用户改选同号重建的新 ref（grpBNew）立即恢复 valid，无需再等新一轮请求
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpBNew.ref],
-      known,
-      catalogOverlay: overlay,
-      responseItems: [grpA, grpBNew],
-      responseSelected: [],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [grpA.ref],
-    }),
-    'valid',
-  );
+  assert.equal(verify(groupField, [grpBNew.ref], refreshed), 'valid');
   assert.equal(RC.choiceVerificationReason({ group_ref: 'valid' }, [groupField]), '');
 
   // 2) N10: 跨 5 页（每页 50 项共 250 项）翻页时 known 始终收缩为仅保留当前已选项
@@ -3342,38 +3259,11 @@ async function runChoiceAndOutsourcingContracts() {
   }).known;
   assert.equal(multiAfter[op1.ref].deleted, false);
   assert.equal(multiAfter[op2.ref].deleted, true);
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: opTypeField,
-      selectedRefs: [op1.ref, op2.ref],
-      known: multiAfter,
-      catalogOverlay: {},
-      responseItems: [op1],
-      responseSelected: [op1],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [],
-    }),
-    'deleted',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: opTypeField,
-      selectedRefs: [op1.ref],
-      known: multiAfter,
-      catalogOverlay: {},
-      responseItems: [op1],
-      responseSelected: [op1],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [],
-    }),
-    'valid',
-  );
+  const multiResponse = {
+    known: multiAfter, responseItems: [op1], responseSelected: [op1], responseRefreshGen: 1, refreshVersion: 1,
+  };
+  assert.equal(verify(opTypeField, [op1.ref, op2.ref], multiResponse), 'deleted');
+  assert.equal(verify(opTypeField, [op1.ref], multiResponse), 'valid');
 
   // 4) 请求在途新选入 / 更新目录回执 / 旧代次响应晚到均不误标删除或覆盖新代次
   const op3 = { ref: ref(603), business_code: 'OP-3', label: '磨削', status: null, fields: { category: 'internal' } };
@@ -3436,162 +3326,33 @@ async function runChoiceAndOutsourcingContracts() {
   const externalOp = { ref: ref(704), business_code: 'OP-EXT', label: '电镀', status: null, fields: { category: 'external' } };
   const bothOp = { ref: ref(705), business_code: 'OP-BOTH', label: '通用', status: null, fields: { category: 'both' } };
 
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [inactiveGrp.ref],
-      known: { [inactiveGrp.ref]: { item: inactiveGrp, seq: 1, deleted: false, verifiedGen: 1 } },
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [inactiveGrp],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveGrp.ref],
-      allowOriginalUnavailable: true,
-    }),
-    'valid',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [inactiveGrp.ref],
-      known: { [inactiveGrp.ref]: { item: inactiveGrp, seq: 1, deleted: false, verifiedGen: 1 } },
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [inactiveGrp],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [grpA.ref],
-      allowOriginalUnavailable: true,
-    }),
-    'unavailable',
-  );
-  // R2-A02: 人员保持非在岗时原停用班次连续三态：① 仅展示资料无响应 -> pending；② 首包 refreshVersion=0 确认存在 -> valid；③ 转在岗 -> unavailable
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: shiftField,
-      selectedRefs: [inactiveShift.ref],
-      known: {},
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveShift.ref],
-      fallbackItems: [inactiveShift],
-      allowOriginalUnavailable: true,
-    }),
-    'pending',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: shiftField,
-      selectedRefs: [inactiveShift.ref],
-      known: {},
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [inactiveShift],
-      responseRefreshGen: 0,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveShift.ref],
-      fallbackItems: [inactiveShift],
-      allowOriginalUnavailable: true,
-    }),
-    'valid',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: shiftField,
-      selectedRefs: [inactiveShift.ref],
-      known: {},
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [inactiveShift],
-      responseRefreshGen: 0,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveShift.ref],
-      fallbackItems: [inactiveShift],
-      allowOriginalUnavailable: false,
-    }),
-    'unavailable',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: shiftField,
-      selectedRefs: [inactiveShift.ref],
-      known: {},
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveShift.ref],
-      fallbackItems: [inactiveShift],
-      allowOriginalUnavailable: false,
-    }),
-    'unavailable',
-  );
-  // 报工历史停用设备豁免，新报工拒停用，已删除设备即使在 originalRefs 中仍拒保存
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: machineField,
-      selectedRefs: [inactiveMach.ref],
-      known: { [inactiveMach.ref]: { item: inactiveMach, seq: 1, deleted: false, verifiedGen: 1 } },
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [inactiveMach],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveMach.ref],
-    }),
-    'valid',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: machineField,
-      selectedRefs: [inactiveMach.ref],
-      known: { [inactiveMach.ref]: { item: inactiveMach, seq: 1, deleted: false, verifiedGen: 1 } },
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [inactiveMach],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [],
-    }),
-    'unavailable',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: machineField,
-      selectedRefs: [inactiveMach.ref],
-      known: { [inactiveMach.ref]: { item: { ...inactiveMach, deleted: true }, seq: 2, deleted: true, verifiedGen: 1 } },
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: 1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [inactiveMach.ref],
-    }),
-    'deleted',
-  );
+  for (const [field, inactive] of [[groupField, inactiveGrp], [machineField, inactiveMach], [shiftField, inactiveShift]]) {
+    const selected = [inactive.ref];
+    const active = { ...inactive, status: 'active' };
+    const current = { responseRefreshGen: 1, refreshVersion: 1 };
+    const verifiedInactive = {
+      ...current, responseSelected: [inactive],
+      known: { [inactive.ref]: { item: inactive, seq: 1, deleted: false, verifiedGen: 1 } },
+    };
+    assert.equal(verify(field, selected, { ...current, responseItems: [active] }), 'valid', field.label + '启用后可选');
+    const previous = field === groupField ? [grpA.ref] : [];
+    assert.equal(verify(field, selected, { ...verifiedInactive, originalRefs: previous }), 'unavailable', field.label + '停用后不可新选');
+    assert.equal(verify(field, selected, { ...verifiedInactive, originalRefs: selected }), 'valid', field.label + '可保留历史关系');
+  }
+  // 仅有历史展示资料时先等确认；转在岗后不再豁免停用班次。
+  const shiftRefs = [inactiveShift.ref];
+  const historical = { originalRefs: shiftRefs, fallbackItems: [inactiveShift] };
+  const confirmed = { ...historical, responseSelected: [inactiveShift], responseRefreshGen: 0 };
+  assert.equal(verify(shiftField, shiftRefs, historical), 'pending');
+  assert.equal(verify(shiftField, shiftRefs, confirmed), 'valid');
+  for (const state of [historical, confirmed]) {
+    assert.equal(verify(shiftField, shiftRefs, { ...state, allowOriginalUnavailable: false }), 'unavailable');
+  }
+  const deletedMachine = { item: { ...inactiveMach, deleted: true }, seq: 2, deleted: true, verifiedGen: 1 };
+  assert.equal(verify(machineField, [inactiveMach.ref], {
+    known: { [inactiveMach.ref]: deletedMachine },
+    responseRefreshGen: 1, refreshVersion: 1, originalRefs: [inactiveMach.ref],
+  }), 'deleted');
   assert.equal(RC.isChoiceUnavailable(opTypeField, externalOp), true);
   assert.equal(RC.isChoiceUnavailable(opTypeField, bothOp), false);
 
@@ -3604,29 +3365,12 @@ async function runChoiceAndOutsourcingContracts() {
   assert.equal(RC.choiceVerificationReason({ op_type_refs: 'deleted', group_ref: 'deleted' }, []), '');
 
   // 7) R2-A01 + R2-A02: 展示资料默认 verifiedGen=-1、目录回执仅主动删除清值且绑定 refreshVersion、选值记忆不越代
-  const displayKnown = RC.updateChoiceKnownDisplay(
-    {},
-    [{ ref: grpA.ref, business_code: grpA.business_code, label: grpA.label, status: 'active', fields: {} }],
-    new Set([grpA.ref]),
-    1,
-  );
+  const displayKnown = RC.updateChoiceKnownDisplay({}, [grpA], new Set([grpA.ref]), 1);
   assert.equal(displayKnown[grpA.ref].verifiedGen, -1);
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpA.ref],
-      known: displayKnown,
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [grpA.ref],
-    }),
-    'pending',
-  );
+  const displayed = { known: displayKnown, originalRefs: [grpA.ref] };
+  assert.equal(verify(groupField, [grpA.ref], displayed), 'pending');
+  assert.equal(verify(groupField, [grpA.ref], { ...displayed, hasError: true }), 'failed');
+  assert.equal(verify(groupField, [grpA.ref], { ...displayed, responseSelected: [grpA], responseRefreshGen: 0 }), 'valid');
 
   // 非删除目录回执（改备注、停用）绝不改选值；仅主动删除当前选中项清空
   const shiftRemarkChange = [{ ...inactiveShift, label: '停用班次（改备注）', deleted: false }];
@@ -3648,72 +3392,8 @@ async function runChoiceAndOutsourcingContracts() {
     refreshVersion: 0,
   });
   assert.equal(catalogApplied.catalogOverlay[grpA.ref].verifiedGen, 0);
-  // 同代 refreshVersion=0 放行，外层刷新推进到 refreshVersion=1 后旧 overlay 不得无条件放行
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpA.ref],
-      known: catalogApplied.known,
-      catalogOverlay: catalogApplied.catalogOverlay,
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [],
-    }),
-    'valid',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpA.ref],
-      known: catalogApplied.known,
-      catalogOverlay: catalogApplied.catalogOverlay,
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 1,
-      loading: false,
-      hasError: false,
-      originalRefs: [],
-    }),
-    'pending',
-  );
-  // 首轮 refreshVersion=0 查询失败（无有效依据）精确进入 failed，重试返回 responseRefreshGen=0 后转为 valid
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpA.ref],
-      known: displayKnown,
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [],
-      responseRefreshGen: -1,
-      refreshVersion: 0,
-      loading: false,
-      hasError: true,
-      originalRefs: [grpA.ref],
-    }),
-    'failed',
-  );
-  assert.equal(
-    RC.evaluateChoiceVerification({
-      field: groupField,
-      selectedRefs: [grpA.ref],
-      known: displayKnown,
-      catalogOverlay: {},
-      responseItems: [],
-      responseSelected: [grpA],
-      responseRefreshGen: 0,
-      refreshVersion: 0,
-      loading: false,
-      hasError: false,
-      originalRefs: [grpA.ref],
-    }),
-    'valid',
-  );
+  assert.equal(verify(groupField, [grpA.ref], catalogApplied), 'valid');
+  assert.equal(verify(groupField, [grpA.ref], { ...catalogApplied, refreshVersion: 1 }), 'pending');
   // rememberChoiceSelection 对页外无依据项记 verifiedGen=-1，不误给 0
   const unverifiedPick = RC.rememberChoiceSelection({
     currentKnown: {},
@@ -3733,9 +3413,10 @@ async function runChoiceAndOutsourcingContracts() {
       return seed / 0x100000000;
     };
     const pick = (arr) => arr[Math.floor(nextRand() * arr.length)];
-    const hitEvents = new Map();
-    const hitStatuses = new Map();
-    const bump = (map, key) => map.set(key, (map.get(key) || 0) + 1);
+    const hitEvents = new Set();
+    const hitStatuses = new Set();
+    // 本组数据仅有停用资源和外协工种两类不可新选项。
+    const unavailable = item => item.status === 'inactive' || item.fields.category === 'external';
 
     const scenarios = [
       { field: shiftField, multiple: false, hasCatalog: true, toggleAllowOrig: true },
@@ -3756,9 +3437,10 @@ async function runChoiceAndOutsourcingContracts() {
         deleted: false,
       }));
       const byRef = new Map(pool.map((item) => [item.ref, item]));
-      const originalRefs = spec.multiple ? [pool[0].ref, pool[3].ref] : [pool[trial % 2 === 0 ? 3 : 0].ref];
+      const round = Math.floor(trial / scenarios.length);
+      const originalRefs = spec.multiple ? [pool[0].ref, pool[3].ref] : [pool[round % 2 === 0 ? 3 : 0].ref];
       let selectedRefs = originalRefs.slice();
-      let allowOriginalUnavailable = spec.toggleAllowOrig ? trial % 2 === 0 : true;
+      let allowOriginalUnavailable = !spec.toggleAllowOrig || round % 4 < 2;
       let refreshVersion = 0;
       let seq = 0;
       let overlayGen = 0;
@@ -3771,49 +3453,32 @@ async function runChoiceAndOutsourcingContracts() {
       let hasError = false;
       let fallbackItems = selectedRefs.map((r) => ({ ...byRef.get(r), deleted: false }));
 
-      const evaluate = () =>
-        RC.evaluateChoiceVerification({
-          field: spec.field,
-          selectedRefs,
-          known,
-          catalogOverlay,
-          responseItems,
-          responseSelected,
-          responseRefreshGen,
-          refreshVersion,
-          loading,
-          hasError,
-          originalRefs,
-          fallbackItems,
-          allowOriginalUnavailable,
-        });
-
       const assertInvariants = (contextTag) => {
-        const status = evaluate();
-        bump(hitStatuses, status);
-        const origSet = new Set(originalRefs);
-        const itemsMap = new Map(responseItems.map((i) => [i.ref, i]));
-        const selMap = new Map(responseSelected.map((i) => [i.ref, i]));
-        const fbMap = new Map(fallbackItems.map((i) => [i.ref, i]));
-
+        const status = verify(spec.field, selectedRefs, {
+          known, catalogOverlay, responseItems, responseSelected, responseRefreshGen, refreshVersion,
+          loading, hasError, originalRefs, fallbackItems, allowOriginalUnavailable,
+        });
+        hitStatuses.add(status);
         if (!selectedRefs.length) {
           assert.equal(status, 'valid', `${contextTag}: empty selection must always be valid`);
           return status;
         }
         if (status === 'valid') {
+          const response = [...responseSelected, ...responseItems];
           for (const r of selectedRefs) {
             const ov = catalogOverlay[r];
             const en = known[r];
             assert.equal(Boolean((ov && ov.deleted) || (!ov && en && en.deleted)), false, `${contextTag}: deleted ref cannot be valid`);
+            const received = response.find(item => item.ref === r);
             const hasProof =
               Boolean(ov && ov.verifiedGen >= refreshVersion) ||
               Boolean(en && en.verifiedGen >= refreshVersion) ||
-              (responseRefreshGen >= refreshVersion && (selMap.has(r) || itemsMap.has(r)));
+              (responseRefreshGen >= refreshVersion && received !== undefined);
             assert.equal(hasProof, true, `${contextTag}: valid requires verification proof for current refreshVersion`);
-            const item = ov || selMap.get(r) || itemsMap.get(r) || (en && en.item) || fbMap.get(r) || null;
-            if (item && RC.isChoiceUnavailable(spec.field, item)) {
+            const item = ov || received || en?.item || fallbackItems.find(item => item.ref === r);
+            if (item && unavailable(item)) {
               assert.equal(
-                allowOriginalUnavailable && origSet.has(r),
+                allowOriginalUnavailable && originalRefs.includes(r),
                 true,
                 `${contextTag}: unavailable ref without original exemption cannot be valid`,
               );
@@ -3825,13 +3490,13 @@ async function runChoiceAndOutsourcingContracts() {
 
       // 首开未收到响应前，非空选择绝不可为 valid
       assert.notEqual(assertInvariants('initial_open'), 'valid');
-      bump(hitEvents, 'initial_open');
+      hitEvents.add('initial_open');
 
+      let retryable = false;
       for (let step = 0; step < 24; step += 1) {
         const eventChoices = [
           'choices_success',
           'choices_failure',
-          'choices_retry_success',
           'refresh_parent',
           'display_meta_update',
           'remount_restore',
@@ -3839,6 +3504,7 @@ async function runChoiceAndOutsourcingContracts() {
           'user_select_valid_in_page',
           'user_clear_or_uncheck',
         ];
+        if (retryable) eventChoices.push('choices_retry_success');
         if (spec.hasCatalog) {
           eventChoices.push(
             'catalog_edit_remark',
@@ -3855,7 +3521,7 @@ async function runChoiceAndOutsourcingContracts() {
           refreshVersion += 1;
           loading = true;
           hasError = false;
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'remount_restore') {
           // 模拟收起卸载后重挂：草稿与原关系保留，核实缓存与响应清空，refreshVersion 保持不归零特判
           known = {};
@@ -3868,7 +3534,7 @@ async function runChoiceAndOutsourcingContracts() {
           if (selectedRefs.length > 0) {
             assert.notEqual(assertInvariants('remount_restore'), 'valid');
           }
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'display_meta_update') {
           const prevKnown = known;
           const updates = selectedRefs.map((r) => {
@@ -3887,7 +3553,7 @@ async function runChoiceAndOutsourcingContracts() {
               assert.equal(known[r].verifiedGen, -1, 'display_meta_update must never grant verifiedGen >= 0');
             }
           }
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'programmatic_fill_out_of_page') {
           const outRef = pool[4].ref;
           selectedRefs = spec.multiple ? Array.from(new Set(selectedRefs.concat(outRef))) : [outRef];
@@ -3895,7 +3561,7 @@ async function runChoiceAndOutsourcingContracts() {
           if (!known[outRef] && !catalogOverlay[outRef] && !responseItems.some((i) => i.ref === outRef) && !responseSelected.some((i) => i.ref === outRef)) {
             assert.notEqual(assertInvariants('programmatic_fill_out_of_page'), 'valid');
           }
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'choices_failure') {
           loading = false;
           hasError = true;
@@ -3911,11 +3577,7 @@ async function runChoiceAndOutsourcingContracts() {
             const ov = catalogOverlay[r];
             const en = known[r];
             const item = ov || (en && en.item) || fallbackItems.find((f) => f.ref === r) || null;
-            return Boolean(
-              item &&
-                RC.isChoiceUnavailable(spec.field, item) &&
-                !(allowOriginalUnavailable && originalRefs.includes(r)),
-            );
+            return item && unavailable(item) && !(allowOriginalUnavailable && originalRefs.includes(r));
           });
           const hasUnverified = selectedRefs.some((r) => {
             const ov = catalogOverlay[r];
@@ -3925,18 +3587,16 @@ async function runChoiceAndOutsourcingContracts() {
           if (selectedRefs.length > 0 && !hasConfirmedDeleted && !hasConfirmedUnavailable && hasUnverified) {
             assert.equal(assertInvariants('choices_failure'), 'failed', 'choices_failure with unverified ref must enter failed');
           }
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'choices_success' || ev === 'choices_retry_success') {
-          // 偶发服务器后台删除 pool[2] 或切换其可用性
+          // 偶发服务器后台删除 pool[2]
           if (ev === 'choices_success' && nextRand() < 0.25) {
             pool[2].deleted = true;
           }
           const reqRefreshGen = ev === 'choices_retry_success' ? refreshVersion : Math.max(0, refreshVersion - (nextRand() < 0.2 ? 1 : 0));
-          const reqOverlayGen = overlayGen;
           // 首页仅放 pool[0..2] 中未删除项，pool[4] 留作页外项由 selected 返回
           const pageItems = pool.slice(0, 3).filter((i) => !i.deleted).map((i) => ({ ...i }));
-          const requestedSelectedRefs = selectedRefs.slice();
-          const selItems = requestedSelectedRefs
+          const selItems = selectedRefs
             .map((r) => byRef.get(r))
             .filter((i) => i && !i.deleted)
             .map((i) => ({ ...i }));
@@ -3944,8 +3604,8 @@ async function runChoiceAndOutsourcingContracts() {
             currentKnown: known,
             currentOverlay: catalogOverlay,
             responseData: { items: pageItems, selected: selItems },
-            requestedSelectedRefs,
-            requestOverlayGen: reqOverlayGen,
+            requestedSelectedRefs: selectedRefs,
+            requestOverlayGen: overlayGen,
             requestRefreshGen: reqRefreshGen,
             currentSelectedRefs: selectedRefs,
             seq: ++seq,
@@ -3957,11 +3617,7 @@ async function runChoiceAndOutsourcingContracts() {
           responseRefreshGen = reqRefreshGen;
           loading = false;
           hasError = false;
-          if (ev === 'choices_retry_success' && selectedRefs.length > 0) {
-            const st = assertInvariants('choices_retry_success');
-            assert.ok(['valid', 'unavailable', 'deleted'].includes(st), 'retry success must resolve pending/failed');
-          }
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'user_select_valid_in_page') {
           const activeInPage = responseItems
             .map((i) => {
@@ -3969,7 +3625,7 @@ async function runChoiceAndOutsourcingContracts() {
               if (ov && ov.deleted) return null;
               return ov ? { ...i, ...ov, deleted: false } : i;
             })
-            .find((i) => i && !i.deleted && !RC.isChoiceUnavailable(spec.field, i));
+            .find((i) => i && !i.deleted && !unavailable(i));
           if (activeInPage) {
             known = RC.rememberChoiceSelection({
               currentKnown: known,
@@ -3983,17 +3639,14 @@ async function runChoiceAndOutsourcingContracts() {
             if (responseRefreshGen >= refreshVersion) {
               assert.equal(assertInvariants('user_select_valid_in_page'), 'valid');
             }
-            bump(hitEvents, ev);
+            hitEvents.add(ev);
           }
         } else if (ev === 'user_clear_or_uncheck') {
           selectedRefs = spec.multiple && selectedRefs.length > 1 ? selectedRefs.slice(0, 1) : [];
-          if (!selectedRefs.length) {
-            assert.equal(assertInvariants('user_clear_empty'), 'valid');
-          }
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (ev === 'toggle_operator_active') {
           allowOriginalUnavailable = !allowOriginalUnavailable;
-          bump(hitEvents, ev);
+          hitEvents.add(ev);
         } else if (
           ev === 'catalog_edit_remark' ||
           ev === 'catalog_deactivate' ||
@@ -4011,21 +3664,11 @@ async function runChoiceAndOutsourcingContracts() {
             target = pool.find((i) => !i.deleted);
           }
           if (target) {
-            let changeItem = { ...target, deleted: false };
-            if (ev === 'catalog_edit_remark') {
-              target.label = target.label + '·改';
-              changeItem = { ...target, deleted: false };
-            } else if (ev === 'catalog_deactivate') {
-              target.status = 'inactive';
-              changeItem = { ...target, deleted: false };
-            } else if (ev === 'catalog_reactivate') {
-              target.status = 'active';
-              changeItem = { ...target, deleted: false };
-            } else if (ev === 'catalog_delete_selected' || ev === 'catalog_delete_other') {
-              target.deleted = true;
-              changeItem = { ...target, deleted: true };
-            }
-            const changes = [changeItem];
+            if (ev === 'catalog_edit_remark') target.label += '·改';
+            else if (ev === 'catalog_deactivate') target.status = 'inactive';
+            else if (ev === 'catalog_reactivate') target.status = 'active';
+            else target.deleted = true;
+            const changes = [{ ...target }];
             const applied = RC.applyChoiceCatalogChanges({
               currentKnown: known,
               currentOverlay: catalogOverlay,
@@ -4044,10 +3687,18 @@ async function runChoiceAndOutsourcingContracts() {
               assert.equal(nextVal, currentVal, `${ev}: non-delete or unrelated catalog change must never clear value`);
             }
             selectedRefs = nextVal ? [nextVal] : [];
-            bump(hitEvents, ev);
+            hitEvents.add(ev);
           }
         }
-        assertInvariants(ev);
+        const status = assertInvariants(ev);
+        retryable = ev === 'choices_failure' && status === 'failed';
+        // 最新响应回齐时，以模拟目录里的真实记录为准，不读被测缓存来算期望。
+        if ((ev === 'choices_success' || ev === 'choices_retry_success') && responseRefreshGen === refreshVersion) {
+          const selected = selectedRefs.map(r => byRef.get(r));
+          const blocked = selected.some(item => unavailable(item) && !(allowOriginalUnavailable && originalRefs.includes(item.ref)));
+          const expected = selected.some(item => item.deleted) ? 'deleted' : blocked ? 'unavailable' : 'valid';
+          assert.equal(status, expected, `${spec.field.label} ${ev}, trial ${trial}, step ${step}`);
+        }
       }
     }
 
@@ -4069,10 +3720,10 @@ async function runChoiceAndOutsourcingContracts() {
       'catalog_delete_other',
       'toggle_operator_active',
     ]) {
-      assert.ok((hitEvents.get(requiredEvent) || 0) > 0, `property test never hit event ${requiredEvent}`);
+      assert.ok(hitEvents.has(requiredEvent), `property test never hit event ${requiredEvent}`);
     }
     for (const requiredStatus of ['valid', 'pending', 'failed', 'unavailable', 'deleted']) {
-      assert.ok((hitStatuses.get(requiredStatus) || 0) > 0, `property test never hit status ${requiredStatus}`);
+      assert.ok(hitStatuses.has(requiredStatus), `property test never hit status ${requiredStatus}`);
     }
   };
   runChoiceStateMachineProperty();

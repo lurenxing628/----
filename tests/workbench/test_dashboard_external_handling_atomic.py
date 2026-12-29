@@ -12,9 +12,13 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from tests.workbench.wb_ledger_support import dashboard_case as _dashboard_case  # noqa: F401
 from tests.workbench.wb_ledger_support import external_case as _external_case  # noqa: F401
 from tests.workbench.wb_ledger_support import external_handling_case as _handling_case  # noqa: F401
-from tests.workbench.wb_ledger_support import follow, ledger_counts, make_isolated_app, mount_route_client
-from web.read_cache import get_read_cache
-from web.routes.workbench import dashboard as dashboard_route
+from tests.workbench.wb_ledger_support import (
+    follow,
+    ledger_counts,
+    make_isolated_app,
+    mount_route_client,
+    observe_board_reads,
+)
 from web.routes.workbench.dashboard import register_dashboard_routes
 from web.routes.workbench.outsourcing import register_outsourcing_routes
 
@@ -173,20 +177,7 @@ def test_external_receipt_flips_overdue_across_planned_second_reusing_l1_slot(ex
 
     client = mount_route_client(app, "workbench_dash_ext", register_both, lambda: get_connection(str(case.path)))
 
-    l1_captures = [0]
-    orig_capture = dashboard_route.capture_dashboard_board_raw
-    orig_fallback = dashboard_route.capture_dashboard_board_raw_from_facts
-
-    def spy_capture(*args, **kwargs):
-        l1_captures[0] += 1
-        return orig_capture(*args, **kwargs)
-
-    def spy_fallback(*args, **kwargs):
-        l1_captures[0] += 1
-        return orig_fallback(*args, **kwargs)
-
-    monkeypatch.setattr(dashboard_route, "capture_dashboard_board_raw", spy_capture)
-    monkeypatch.setattr(dashboard_route, "capture_dashboard_board_raw_from_facts", spy_fallback)
+    read_days = observe_board_reads(monkeypatch)
 
     def assert_receipt_reconciled(expected_as_of: str, *, expected_overdue: bool, expected_awaiting: bool) -> dict:
         dash_list_resp = client.get("/api/workbench/v1/dashboard", query_string={"category": "external"})
@@ -232,23 +223,17 @@ def test_external_receipt_flips_overdue_across_planned_second_reusing_l1_slot(ex
 
     # T1 = planned - 1s（11:59:59）：未超期
     assert_receipt_reconciled("2026-09-09T11:59:59", expected_overdue=False, expected_awaiting=True)
-    assert l1_captures[0] == 1
-
-    cache = get_read_cache(app)
-    board_keys_before = [k for k in cache._snapshots if isinstance(k, tuple) and k and k[0] == "dashboard_board_raw"]
-    assert len(board_keys_before) == 1
+    assert read_days == ["2026-09-09"]
 
     # T2 = planned 整秒（12:00:00）：复用同一 L1 槽且仍未超期（严格 planned < now）
     clock[0] = datetime(2026, 9, 9, 12, 0, 0)
     assert_receipt_reconciled("2026-09-09T12:00:00", expected_overdue=False, expected_awaiting=True)
-    assert l1_captures[0] == 1
+    assert read_days == ["2026-09-09"]
 
     # T3 = planned + 1s（12:00:01）：复用同一 L1 槽、0 次二次 L1 查库，L2 与外协列表/详情同步翻红
     clock[0] = datetime(2026, 9, 9, 12, 0, 1)
     item = assert_receipt_reconciled("2026-09-09T12:00:01", expected_overdue=True, expected_awaiting=True)
-    assert l1_captures[0] == 1
-    board_keys_after = [k for k in cache._snapshots if isinstance(k, tuple) and k and k[0] == "dashboard_board_raw"]
-    assert board_keys_after == board_keys_before
+    assert read_days == ["2026-09-09"]
 
     # 翻红条目带有效 4 元组预期基线，可正常提交处置落库
     submitted = client.post(

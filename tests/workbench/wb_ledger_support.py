@@ -45,6 +45,7 @@ from tests.workbench.wb_catalog_support import (
     publish_official_plan,
     typed_snapshot,
 )
+from web.routes.workbench import dashboard as dashboard_route
 from web.routes.workbench.calibration_adoption import register_calibration_adoption_routes
 from web.routes.workbench.execution import register_execution_routes
 from web.routes.workbench.outsourcing import register_outsourcing_routes
@@ -452,6 +453,25 @@ def outsourcing_api(case, monkeypatch):
     )
     app = make_isolated_app(__name__, clock=lambda: NOW)
     return mount_route_client(app, "workbench", register_outsourcing_routes, lambda: get_connection(str(case.path)))
+
+
+def observe_board_reads(monkeypatch):
+    """记录实际加载看板数据的业务日期，包含版本变化后的重读。"""
+    days = []
+    capture = dashboard_route.capture_dashboard_board_raw
+    fallback = dashboard_route.capture_dashboard_board_raw_from_facts
+
+    def read(conn, chassis, material_day):
+        days.append(material_day)
+        return capture(conn, chassis, material_day)
+
+    def reread(conn, facts, material_day, revisions):
+        days.append(material_day)
+        return fallback(conn, facts, material_day, revisions)
+
+    monkeypatch.setattr(dashboard_route, "capture_dashboard_board_raw", read)
+    monkeypatch.setattr(dashboard_route, "capture_dashboard_board_raw_from_facts", reread)
+    return days
 
 
 class DashboardCase:
