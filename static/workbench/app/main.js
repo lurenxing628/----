@@ -5166,8 +5166,29 @@
   }
   function focusModal(entry, preferred) {
     const items = modalItems(entry);
-    const target5 = [preferred, entry.last].find((node) => modalFocusable(node) && entry.root.contains(node)) || items.find((node) => node.matches("input,select,textarea")) || items[0] || entry.root;
+    const field = items.find((node) => node.matches("input,select,textarea"));
+    const target5 = [preferred, entry.last].find((node) => node !== entry.root && modalFocusable(node) && entry.root.contains(node)) || field || (entry.locked ? entry.root : items[0] || entry.root);
     if (document.activeElement !== target5) target5.focus();
+  }
+  function keepInModalBody(root3, node) {
+    if (!node || node === root3 || !root3.contains(node)) return;
+    const body = node.closest(".modal-body,.modal-b");
+    if (!body || !root3.contains(body)) return;
+    const rect = node.getBoundingClientRect();
+    const bounds2 = body.getBoundingClientRect();
+    if (rect.top < bounds2.top || rect.bottom > bounds2.bottom) node.scrollIntoView({ block: "nearest" });
+  }
+  function inheritOrigin(entry, restores) {
+    const seen = /* @__PURE__ */ new Set();
+    let current2 = entry;
+    while (current2.origin[0]) {
+      const replaced = restores.find((old) => old !== current2 && !seen.has(old) && old.root.contains(current2.origin[0]));
+      if (!replaced) break;
+      seen.add(replaced);
+      entry.origin = replaced.origin;
+      if (entry.parent === replaced) entry.parent = replaced.parent;
+      current2 = replaced;
+    }
   }
   function focusOrigin() {
     const active3 = document.activeElement, start = active3 && active3 !== document.body ? active3 : launcher;
@@ -5192,6 +5213,9 @@
       modalFocusQueued = false;
       const restores = modalRestores.reverse();
       modalRestores = [];
+      if (restores.length) {
+        modalStack.forEach((entry) => inheritOrigin(entry, restores));
+      }
       const top = topModal(), lockModal = hasScrollLockModal();
       if (lockModal && !releaseModalScroll) releaseModalScroll = acquireScrollLock();
       else if (!lockModal && releaseModalScroll) {
@@ -5200,9 +5224,16 @@
         release2();
       }
       if (top) {
+        const unlocked = Boolean(top.justUnlocked);
+        top.justUnlocked = false;
         const previous2 = restoreCandidate(restores, true, (node) => modalFocusable(node) && top.root.contains(node));
-        if (previous2 || !top.root.contains(document.activeElement) || !modalFocusable(document.activeElement))
+        const active3 = document.activeElement;
+        if (previous2 || !top.root.contains(active3) || !modalFocusable(active3) || active3 === top.root) {
           focusModal(top, previous2);
+          keepInModalBody(top.root, document.activeElement);
+        } else if (unlocked) {
+          keepInModalBody(top.root, active3);
+        }
       } else {
         const previous2 = restoreCandidate(
           restores,
@@ -5240,8 +5271,9 @@
   function retainModalFocus(event) {
     const entry = topModal();
     if (!entry) return;
-    if (entry.root.contains(event.target)) entry.last = event.target;
-    else focusModal(entry);
+    if (entry.root.contains(event.target)) {
+      if (event.target !== entry.root) entry.last = event.target;
+    } else focusModal(entry);
   }
   function mountModal(entry) {
     const index = modalStack.findIndex((item) => {
@@ -5282,7 +5314,9 @@
       }
     }
     react_default.useLayoutEffect(() => {
+      const wasLocked = entry.current.locked;
       Object.assign(entry.current, { root: ref.current, close: requestClose, locked, suspended });
+      if (wasLocked && !locked) entry.current.justUnlocked = true;
       syncModalFocus();
     });
     react_default.useLayoutEffect(() => {
@@ -9845,6 +9879,7 @@
     const [restore2, setRestore] = react_default.useState(seed2.persisted ? seed2.persisted.position : null);
     const [chainOpen, setChainOpen] = react_default.useState(false);
     const [locateSeq, setLocateSeq] = react_default.useState(0);
+    const [detailRevealSeq, setDetailRevealSeq] = react_default.useState(0);
     const printing = WorkbenchControls_default.usePrintLayout();
     const printState = react_default.useRef(false), savedPrintTop = react_default.useRef(null), restorePrintTop = react_default.useRef(null);
     if (printing && !printState.current) savedPrintTop.current = position3.top;
@@ -9870,6 +9905,7 @@
     }
     const edit = (change) => {
       userEdit();
+      if (change.details === true && !detailsOpen) setDetailRevealSeq((n) => n + 1);
       patch(change);
     };
     const selectionKey = view2.selected ? view2.selected + ":" + (view2.report || "") : "";
@@ -9970,9 +10006,10 @@
     const selectedFact = taskIndex && taskIndex.get(view2.selected), selected = selectedFact && selectedFact.item;
     const detailsOpen = Boolean(view2.details && selected);
     react_default.useEffect(() => {
-      if (detailsOpen && pageLocate.scrollRestored && !pageLocate.locateBoard && isDetailStacked())
+      if (detailRevealSeq > 0 && detailsOpen && detailsPanel.current && isDetailStacked()) {
         detailsPanel.current.scrollIntoView({ block: "nearest" });
-    }, [detailsOpen]);
+      }
+    }, [detailRevealSeq]);
     const focusTarget = react_default.useMemo(
       () => result && model ? ActualGanttWindow_default.recentFocus(model) : { available: false, label: "定位最近报工" },
       [result, model]
@@ -10402,6 +10439,7 @@
     }
     function select(item, report2, { openDetails = true } = {}) {
       setLocateNotice("");
+      if (openDetails && !detailsOpen) setDetailRevealSeq((n) => n + 1);
       patch({
         selected: item.task.task_ref,
         report: report2 ? report2.report_ref : null,
@@ -11675,7 +11713,7 @@
         (key3) => !own5(context4, key3) || rule2.requires[key3].every((other) => own5(context4, other))
       ) && Object.keys(rule2.excludes).every(
         (key3) => !own5(context4, key3) || !rule2.excludes[key3].some((other) => own5(context4, other))
-      ) && (!own5(context4, "query") || isSearchText(context4.query))
+      ) && (!own5(context4, "query") || isSearchText(context4.query)) && (!own5(context4, "details_open") || typeof context4.details_open === "boolean") && (!own5(context4, "create_dismissed") || typeof context4.create_dismissed === "boolean")
     );
     if (!own5(context4, "return_to")) return;
     const back = context4.return_to;
@@ -12706,15 +12744,22 @@
             },
             /* @__PURE__ */ react_default.createElement("span", { className: "batch-sort-label" }, name)
           ), /* @__PURE__ */ react_default.createElement(
-            Button,
+            "button",
             {
-              className: "linkbtn wb-column-filter",
-              icon: "filter",
+              type: "button",
+              className: "linkbtn wb-column-filter wb-icon-only",
               "aria-label": "筛选" + name,
               "aria-pressed": hasFilter,
-              onClick: () => onFilter(key3),
-              disabled
-            }
+              "aria-disabled": disabled || void 0,
+              title: "筛选" + name,
+              onClick: (event) => {
+                if (disabled) return;
+                if (document.activeElement !== event.currentTarget)
+                  event.currentTarget.focus({ preventScroll: true });
+                onFilter(key3);
+              }
+            },
+            /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "filter" })
           )),
           /* @__PURE__ */ react_default.createElement(
             "span",
@@ -12781,7 +12826,17 @@
           },
           cellLabel(key3, val)
         ));
-      }), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "batch-head" }, /* @__PURE__ */ react_default.createElement(Button, { className: "mini", icon: "chevron-right", onClick: () => onOpen(row.ref), disabled }, "查看/编辑"), onPin && /* @__PURE__ */ react_default.createElement(
+      }), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "batch-head" }, /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          className: "mini",
+          icon: "chevron-right",
+          "data-batch-open": row.ref,
+          onClick: () => onOpen(row.ref),
+          disabled
+        },
+        "查看/编辑"
+      ), onPin && /* @__PURE__ */ react_default.createElement(
         Button,
         {
           className: "mini",
@@ -15211,6 +15266,31 @@
   }
   var BatchWithdrawDialog_default = BatchWithdrawDialog;
 
+  // frontend/workbench/app/shared/ui/user-interrupt.js
+  var INTERRUPT_EVENTS = ["keydown", "pointerdown", "wheel", "touchstart"];
+  function watchUserInterrupt(onCancel, keepFocus) {
+    let active3 = true;
+    function dispose() {
+      if (!active3) return;
+      active3 = false;
+      for (const type of INTERRUPT_EVENTS) window.removeEventListener(type, cancel, true);
+      window.removeEventListener("focusin", onFocusIn, true);
+    }
+    function cancel() {
+      dispose();
+      onCancel();
+    }
+    function onFocusIn(event) {
+      const target5 = event.target;
+      if (!target5 || target5 === document.body) return;
+      if (keepFocus && keepFocus(target5)) return;
+      cancel();
+    }
+    for (const type of INTERRUPT_EVENTS) window.addEventListener(type, cancel, true);
+    window.addEventListener("focusin", onFocusIn, true);
+    return dispose;
+  }
+
   // frontend/workbench/app/BatchWorkspace.jsx
   var defaults = { query: "", page: 1, size: 20, sort: "business_code", direction: "asc", column_filters: {} };
   var emptyBulk = { priority: "", due_date: "", remark: "" };
@@ -15332,7 +15412,7 @@
     const [bulk, setBulk] = react_default.useState(emptyBulk);
     const previewError = previewSession.error;
     const pageError = initError || actionError || (!dialog ? previewError : null);
-    const pageRef = react_default.useRef(null), pageErrorRef = react_default.useRef(null), bulkFormRef = react_default.useRef(null), bulkErrorRef = react_default.useRef(null);
+    const pageRef = react_default.useRef(null), pageErrorRef = react_default.useRef(null), bulkFormRef = react_default.useRef(null), bulkErrorRef = react_default.useRef(null), listOriginRef = react_default.useRef(null), returnFocusRef = react_default.useRef(null);
     useFormErrorReveal({
       error: previewError,
       scopeRef: bulkFormRef,
@@ -15407,6 +15487,7 @@
       !!data && command6.phase === "idle" && !busy && !dialog && (!opened || entityRefs.has(opened))
     );
     function filter2(patch) {
+      listOriginRef.current = null;
       beginAction();
       if (!WorkbenchNavigation_default.same(memoryScope({ ...scope12, ...patch, page: 1 }), rememberedScope)) unlockSidebar();
       setScope((current2) => ({ ...current2, ...patch, page: 1 }));
@@ -15415,6 +15496,7 @@
       list4.reload();
     }
     function refreshFirstPage() {
+      listOriginRef.current = null;
       beginAction();
       if (effectiveScope.page !== 1) unlockSidebar();
       setScope((current2) => ({ ...current2, page: 1 }));
@@ -15425,6 +15507,7 @@
       setSelected(refs2);
     }
     function beginAction() {
+      returnFocusRef.current = null;
       setActionError(null);
       setPreviewRefreshError(null);
       previewSession.clearError();
@@ -15439,7 +15522,47 @@
       unlockSidebar();
       setOpened(ref);
     }
+    function closeDetail() {
+      const returning = listOriginRef.current || opened;
+      listOriginRef.current = null;
+      openBatch(null);
+      returnFocusRef.current = returning;
+    }
+    react_default.useLayoutEffect(() => {
+      if (opened !== null || !returnFocusRef.current) return;
+      if (list4.error || blocked5) {
+        returnFocusRef.current = null;
+        return;
+      }
+      if (list4.loading) return;
+      const targetRef = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (document.activeElement && document.activeElement !== document.body) return;
+      const root3 = pageRef.current;
+      if (!root3) return;
+      const button = Array.from(root3.querySelectorAll("button[data-batch-open]")).find(
+        (node) => node.getAttribute("data-batch-open") === targetRef
+      );
+      if (!button || button.disabled || !button.getClientRects().length) return;
+      button.focus({ preventScroll: true });
+      const rect = button.getBoundingClientRect();
+      const page = button.closest(".page-content");
+      const pageBounds = page ? page.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+      const frame = button.closest(".wb-table-frame");
+      const frameBounds = frame ? frame.getBoundingClientRect() : null;
+      const outside = (bounds2) => rect.top < bounds2.top || rect.bottom > bounds2.bottom;
+      if (outside(pageBounds) || frameBounds && outside(frameBounds)) {
+        button.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }, [opened, data, list4.loading, list4.error, blocked5]);
+    react_default.useEffect(() => {
+      if (opened !== null || !returnFocusRef.current || !list4.loading || list4.error || blocked5) return void 0;
+      return watchUserInterrupt(() => {
+        returnFocusRef.current = null;
+      });
+    }, [opened, list4.loading, list4.error, blocked5]);
     function clearFilters() {
+      listOriginRef.current = null;
       if (initError) {
         setInitError(null);
         setSelected([]);
@@ -15725,7 +15848,7 @@
         onRetry: detail5.reload,
         error: pageReadError(detail5.error, settlement.error),
         result: detailResult,
-        onBack: () => openBatch(null),
+        onBack: closeDetail,
         onEdit: () => openEditor(false),
         onDelete: deletion,
         onPin: togglePin,
@@ -15823,7 +15946,10 @@
         scope: scope12,
         selected,
         setSelected: select,
-        onOpen: openBatch,
+        onOpen: (ref) => {
+          listOriginRef.current = ref;
+          openBatch(ref);
+        },
         onDelete: deletion,
         onPin: togglePin,
         onSort: sortBy,
@@ -16737,7 +16863,7 @@
                   type: "checkbox",
                   "aria-label": option.label === "" ? "（空白）" : option.label,
                   checked: prepared.mode === "include" === selectedKeys.has(option.key),
-                  disabled: blocked5,
+                  disabled: loading || !!readError || !!ruleError,
                   onChange: (event) => {
                     const checked = event.target.checked;
                     commitChange(() => ResourceTableFilterModel_default.toggle(prepared, option.key, checked));
@@ -17061,7 +17187,20 @@
       }
     );
   }
-  function Table({ rows: rows2, selected, onSelect, onPart, disabled, scope: scope12, onSort, onFilter, widths, onResize, total }) {
+  function Table({
+    rows: rows2,
+    selected,
+    onSelect,
+    onPart,
+    disabled,
+    headerDisabled,
+    scope: scope12,
+    onSort,
+    onFilter,
+    widths,
+    onResize,
+    total
+  }) {
     const columns5 = [
       ["part_no", "图号 / 零件", 190],
       ["operation_label", "工序 / 来源", 160],
@@ -17115,7 +17254,7 @@
               matchingCount: total,
               width: width(key3, value6),
               onResize: (value7) => onResize(key3, Math.min(16384, value7)),
-              disabled,
+              disabled: headerDisabled,
               scopeTransform: CalibrationAPI_default.facetScope
             }
           )
@@ -17136,7 +17275,7 @@
             className: "mini",
             "aria-label": "查看 " + row.part_no + " " + row.sequence + " " + row.operation_label,
             disabled,
-            onClick: () => onSelect(row.suggestion_ref)
+            onClick: (event) => onSelect(row.suggestion_ref, event.currentTarget)
           }
         )))))
       ),
@@ -17588,35 +17727,35 @@
     children,
     detailKey,
     triggerRef,
-    autoFocus = true,
+    autoFocus = false,
+    onFocused,
     className = ""
   }) {
-    const panel = react_default.useRef(null), heading = react_default.useRef(null), trigger = react_default.useRef(document.activeElement);
-    const movedFocus = react_default.useRef(false);
+    const panel = react_default.useRef(null), heading = react_default.useRef(null), trigger = react_default.useRef(null), focused = react_default.useRef(onFocused);
+    focused.current = onFocused;
     const id = react_default.useId();
     const isStacked = useDetailStack(panel, ".wb-detail-layout");
     react_default.useLayoutEffect(() => {
       if (!autoFocus) return;
-      const active3 = triggerRef && triggerRef.current || document.activeElement;
+      const external = triggerRef && triggerRef.current;
+      const active3 = external || document.activeElement;
       if (active3 && !panel.current.contains(active3) && active3 !== document.body) trigger.current = active3;
       heading.current.focus({ preventScroll: true });
-      movedFocus.current = true;
       const rect = heading.current.getBoundingClientRect();
       const bounds2 = panel.current.closest(".page-content").getBoundingClientRect();
       if (isStacked() || rect.top < bounds2.top || rect.bottom > bounds2.bottom)
         panel.current.scrollIntoView({ block: "start", inline: "nearest" });
+      if (focused.current) focused.current();
     }, [detailKey, autoFocus]);
-    react_default.useLayoutEffect(
-      () => () => {
-        if (!movedFocus.current) return;
-        const previous2 = triggerRef && triggerRef.current || trigger.current;
-        queueMicrotask(() => {
-          if (previous2 && previous2.isConnected && !previous2.disabled && previous2.getClientRects().length && !document.querySelector('[role="dialog"][aria-modal="true"]'))
-            previous2.focus({ preventScroll: true });
-        });
-      },
-      []
-    );
+    function handleClose() {
+      if (!onClose) return;
+      const previous2 = triggerRef && triggerRef.current || trigger.current;
+      onClose();
+      queueMicrotask(() => {
+        if (previous2 && previous2.isConnected && !previous2.disabled && previous2.getClientRects().length && !document.querySelector('[role="dialog"][aria-modal="true"]'))
+          previous2.focus({ preventScroll: true });
+      });
+    }
     return /* @__PURE__ */ react_default.createElement(
       "aside",
       {
@@ -17630,11 +17769,11 @@
           if (onClose) {
             event.preventDefault();
             event.stopPropagation();
-            onClose();
+            handleClose();
           }
         }
       },
-      /* @__PURE__ */ react_default.createElement("header", { className: "wb-detail-header" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-detail-heading" }, /* @__PURE__ */ react_default.createElement("h2", { id, ref: heading, tabIndex: -1 }, title6), subtitle && /* @__PURE__ */ react_default.createElement("p", null, subtitle)), onClose && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "x", "aria-label": "关闭" + title6, onClick: onClose })),
+      /* @__PURE__ */ react_default.createElement("header", { className: "wb-detail-header" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-detail-heading" }, /* @__PURE__ */ react_default.createElement("h2", { id, ref: heading, tabIndex: -1 }, title6), subtitle && /* @__PURE__ */ react_default.createElement("p", null, subtitle)), onClose && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "x", "aria-label": "关闭" + title6, onClick: handleClose })),
       actions3 && /* @__PURE__ */ react_default.createElement("div", { className: "wb-detail-actions" }, actions3),
       /* @__PURE__ */ react_default.createElement("div", { className: "wb-detail-body" }, children)
     );
@@ -17820,7 +17959,10 @@
     routeReadError,
     onClose,
     onRefresh,
-    stale: stale2
+    stale: stale2,
+    triggerRef,
+    autoFocus = false,
+    onFocused
   }) {
     const data = result && result.data, row = data && data.suggestion, samplePages = data && data.sample_pages;
     const { groups: groups3, byRef } = react_default.useMemo(() => {
@@ -17856,7 +17998,10 @@
         detailKey: selected,
         title: row ? row.part_no + " · " + row.sequence + " " + row.operation_label : "已选校准记录",
         subtitle: "校准详情",
-        onClose
+        onClose,
+        triggerRef,
+        autoFocus,
+        onFocused
       },
       !row && /* @__PURE__ */ react_default.createElement(
         Refs,
@@ -21968,7 +22113,8 @@
     const [detailState, setDetailState] = react_default.useState({ loading: false, result: null, error: null });
     const downloadAbort = react_default.useRef(null), listAbortRef = react_default.useRef(null), detailAbortRef = react_default.useRef(null);
     const mountedRef = react_default.useRef(true), listGenRef = react_default.useRef(0), detailGenRef = react_default.useRef(0);
-    const selectedRef = react_default.useRef(selected), sampleRefRef = react_default.useRef(sampleRef), samplePagingRef = react_default.useRef(samplePaging), inputRef = react_default.useRef(input12), listResultRef = react_default.useRef(null), staleRef = react_default.useRef(false);
+    const selectedRef = react_default.useRef(selected), sampleRefRef = react_default.useRef(sampleRef), samplePagingRef = react_default.useRef(samplePaging), inputRef = react_default.useRef(input12), listResultRef = react_default.useRef(null), staleRef = react_default.useRef(false), listPaneRef = react_default.useRef(null), openerRef = react_default.useRef(null);
+    const [detailFocus, setDetailFocus] = react_default.useState(false);
     selectedRef.current = selected;
     sampleRefRef.current = sampleRef;
     samplePagingRef.current = samplePaging;
@@ -22088,7 +22234,16 @@
         sample_ref: sampleRefRef.current
       });
     }
+    react_default.useLayoutEffect(() => {
+      if (!selected) {
+        openerRef.current = null;
+        return;
+      }
+      if (openerRef.current && openerRef.current.isConnected) return;
+      openerRef.current = listPaneRef.current && listPaneRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button') || null;
+    }, [selected, data]);
     function selectTemplate(value6) {
+      if (!value6) setDetailFocus(false);
       if (value6 === selectedRef.current) {
         sampleRefRef.current = null;
         setSample(null);
@@ -22209,6 +22364,7 @@
       const { as_of: _asOf, source_stamp: _stamp, ...baseInput } = inputRef.current;
       const nextInput = A.input({ ...baseInput, ...patch, page: 1 });
       selectedRef.current = null;
+      setDetailFocus(false);
       setSelected(null);
       setSample(null);
       setError(null);
@@ -22223,8 +22379,14 @@
       setNotice("");
       loadWorkspace(nextInput, false);
     }
-    function pickTemplate(value6) {
+    function pickTemplate(value6, trigger = null) {
       unlockSidebar();
+      if (value6 !== null) {
+        openerRef.current = trigger;
+        setDetailFocus(true);
+      } else {
+        setDetailFocus(false);
+      }
       selectTemplate(value6);
     }
     function pickSample(value6) {
@@ -22373,7 +22535,7 @@
       /* @__PURE__ */ react_default.createElement(ErrorBox8, { ref: staleFeedback, error: pageStale }),
       (stale2 || listState.error) && /* @__PURE__ */ react_default.createElement(Button3, { icon: "refresh-cw", disabled: downloading, onClick: reload }, "刷新"),
       notice && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, notice),
-      /* @__PURE__ */ react_default.createElement("div", { className: selected ? "wb-detail-layout" : "" }, /* @__PURE__ */ react_default.createElement("div", { className: "ca-list-pane" }, /* @__PURE__ */ react_default.createElement("div", { className: "ca-tools" }, /* @__PURE__ */ react_default.createElement("h3", null, "校准明细", data ? "（" + data.page.total + " 项）" : ""), /* @__PURE__ */ react_default.createElement("div", { className: "ca-actions ca-actions-end" }, /* @__PURE__ */ react_default.createElement("label", null, "格式", /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { className: selected ? "wb-detail-layout" : "" }, /* @__PURE__ */ react_default.createElement("div", { className: "ca-list-pane", ref: listPaneRef }, /* @__PURE__ */ react_default.createElement("div", { className: "ca-tools" }, /* @__PURE__ */ react_default.createElement("h3", null, "校准明细", data ? "（" + data.page.total + " 项）" : ""), /* @__PURE__ */ react_default.createElement("div", { className: "ca-actions ca-actions-end" }, /* @__PURE__ */ react_default.createElement("label", null, "格式", /* @__PURE__ */ react_default.createElement(
         "select",
         {
           "aria-label": "导出格式",
@@ -22400,6 +22562,7 @@
           rows: data ? data.items : [],
           selected,
           disabled,
+          headerDisabled: downloading || stale2,
           onPart: setPart,
           onSelect: pickTemplate,
           scope: bound,
@@ -22435,7 +22598,10 @@
           onSamplePage: pageSamples,
           routeReadError,
           onClose: () => pickTemplate(null),
-          onRefresh: reload
+          onRefresh: reload,
+          triggerRef: openerRef,
+          autoFocus: detailFocus,
+          onFocused: () => setDetailFocus(false)
         }
       )),
       part2 && /* @__PURE__ */ react_default.createElement(
@@ -24046,7 +24212,7 @@
           icon: "chevron-right",
           "aria-label": "查看 " + row.subject + " " + DashboardContract_default.categories[row.category],
           disabled: busy,
-          onClick: () => onSelect(row.item_ref)
+          onClick: (event) => onSelect(row.item_ref, event.currentTarget)
         },
         "详情"
       ))
@@ -24226,16 +24392,33 @@
   function Evidence2({ source: source4 }) {
     return /* @__PURE__ */ react_default.createElement(DashboardEvidence_default.Evidence, { source: source4 });
   }
-  function Detail3({ item, busy, onHandle, onHistory, navigate: navigate2, onClose }) {
+  function Detail3({
+    itemRef: itemRef2,
+    item,
+    loading = false,
+    error = null,
+    busy,
+    onHandle,
+    onHistory,
+    navigate: navigate2,
+    onClose,
+    triggerRef,
+    autoFocus = false,
+    onFocused
+  }) {
+    const detailKey = item ? item.item_ref : itemRef2;
     return /* @__PURE__ */ react_default.createElement(
       WorkbenchDetailPanel_default,
       {
         title: "风险条目详情",
-        subtitle: item.subject + " · " + DashboardContract_default.categories[item.category],
-        detailKey: item.item_ref,
-        onClose
+        subtitle: item ? item.subject + " · " + DashboardContract_default.categories[item.category] : error ? "详情读取失败" : "正在读取条目详情",
+        detailKey,
+        onClose,
+        triggerRef,
+        autoFocus,
+        onFocused
       },
-      /* @__PURE__ */ react_default.createElement("section", { className: "dy-detail", "aria-label": "条目详情", "data-detail-ref": item.item_ref, "aria-busy": busy }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(Risk, { risk: item.risk }), /* @__PURE__ */ react_default.createElement(Status2, { handling: item.handling }))), /* @__PURE__ */ react_default.createElement("p", null, item.risk.message), /* @__PURE__ */ react_default.createElement(Facts4, { handling: item.handling }), item.category === "delivery" && item.delay_diagnosis && /* @__PURE__ */ react_default.createElement(
+      !item ? /* @__PURE__ */ react_default.createElement("div", { className: "dy-detail", "data-detail-ref": detailKey, "aria-busy": loading }, /* @__PURE__ */ react_default.createElement(ErrorBox, { error }), loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取这条记录的详情" })) : /* @__PURE__ */ react_default.createElement("section", { className: "dy-detail", "aria-label": "条目详情", "data-detail-ref": item.item_ref, "aria-busy": busy }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(Risk, { risk: item.risk }), /* @__PURE__ */ react_default.createElement(Status2, { handling: item.handling }))), /* @__PURE__ */ react_default.createElement("p", null, item.risk.message), /* @__PURE__ */ react_default.createElement(Facts4, { handling: item.handling }), item.category === "delivery" && item.delay_diagnosis && /* @__PURE__ */ react_default.createElement(
         DelayDiagnosisPanel,
         {
           diagnosis: item.delay_diagnosis,
@@ -26062,7 +26245,8 @@
       []
     );
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
-    const selectedRef = react_default.useRef(selected), analysisBatchRef = react_default.useRef(analysisBatch);
+    const selectedRef = react_default.useRef(selected), analysisBatchRef = react_default.useRef(analysisBatch), itemsPaneRef = react_default.useRef(null), openerRef = react_default.useRef(null);
+    const [detailFocus, setDetailFocus] = react_default.useState(false);
     selectedRef.current = selected;
     analysisBatchRef.current = analysisBatch;
     const historyHandover = react_default.useRef(false);
@@ -26140,17 +26324,36 @@
       lastItem.current = null;
     const shownItem = item || lastItem.current;
     const itemBusy = listBusy || !item;
+    const hasDetail = Boolean(verifiedSelected || shownItem);
+    react_default.useLayoutEffect(() => {
+      if (activeTab !== "items" || !verifiedSelected) {
+        if (!verifiedSelected) openerRef.current = null;
+        return;
+      }
+      if (openerRef.current && openerRef.current.isConnected) return;
+      openerRef.current = itemsPaneRef.current && itemsPaneRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button') || null;
+    }, [activeTab, verifiedSelected, displayData]);
     function choose(ref) {
+      if (!ref) setDetailFocus(false);
       setSelected(ref);
       setHistoryPage(1);
       if (ref) setCandidateBatch(void 0);
     }
-    function select(ref) {
+    function select(ref, trigger = null) {
       unlockSidebar();
+      if (ref !== null && activeTab === "items") {
+        openerRef.current = trigger;
+        setDetailFocus(true);
+      } else {
+        setDetailFocus(false);
+      }
       choose(ref);
     }
     function selectTab(key3) {
-      if (key3 !== activeTab) unlockSidebar();
+      if (key3 !== activeTab) {
+        unlockSidebar();
+        setDetailFocus(false);
+      }
       setTab(key3);
     }
     function turnHistory(page) {
@@ -26338,7 +26541,7 @@
           analysis: showingAnalysis ? analysisData : null,
           busy: listBusy
         }
-      ), external && /* @__PURE__ */ react_default.createElement(DashboardPanels_default.ExternalHandlingState, { summary: currentSummary })), activeTab === "items" && /* @__PURE__ */ react_default.createElement("div", { className: shownItem ? "wb-detail-layout dy-detail-layout" : "" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(DashboardPanels_default.Filters, { query: effectiveQuery, busy: list4.loading, onChange: change }), displayData && /* @__PURE__ */ react_default.createElement(
+      ), external && /* @__PURE__ */ react_default.createElement(DashboardPanels_default.ExternalHandlingState, { summary: currentSummary })), activeTab === "items" && /* @__PURE__ */ react_default.createElement("div", { className: hasDetail ? "wb-detail-layout dy-detail-layout" : "" }, /* @__PURE__ */ react_default.createElement("div", { ref: itemsPaneRef }, /* @__PURE__ */ react_default.createElement(DashboardPanels_default.Filters, { query: effectiveQuery, busy: list4.loading, onChange: change }), displayData && /* @__PURE__ */ react_default.createElement(
         DashboardPanels_default.List,
         {
           data: displayData,
@@ -26356,15 +26559,21 @@
           onPage: (page) => change({ page }, true),
           onSize: (size) => change({ size })
         }
-      ), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: detail5.error }), detail5.loading && !shownItem && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取这条记录的详情" })), shownItem && /* @__PURE__ */ react_default.createElement(
+      )), hasDetail && /* @__PURE__ */ react_default.createElement(
         DashboardPanels_default.Detail,
         {
+          itemRef: verifiedSelected,
           item: shownItem,
+          loading: detail5.loading,
+          error: detail5.error,
           busy: itemBusy,
           onClose: () => select(null),
           onHandle: openHandling,
           onHistory: () => selectTab("records"),
-          navigate: navigate2
+          navigate: navigate2,
+          triggerRef: openerRef,
+          autoFocus: detailFocus,
+          onFocused: () => setDetailFocus(false)
         }
       )), !external && tab === "analysis" && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, analysisRead.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在加载影响分析…"), analysisRead.error && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: reload }, "刷新分析"), displayData && displayData.analysis && /* @__PURE__ */ react_default.createElement(
         DashboardAnalysisPanels_default.Workspace,
@@ -27741,6 +27950,8 @@
     onRefresh,
     isCurrentOfficial,
     refreshing,
+    revealOnLoad,
+    onRevealConsumed,
     progress
   }) {
     const [historyRef, setHistoryRef] = react_default.useState(null);
@@ -27807,12 +28018,14 @@
       else if (request.error || stampMismatch || listFailed) onContinueReady(null);
     }, [nextDraft, waiting, refreshing, current2, request.error, stampMismatch, listFailed, onContinueReady]);
     react_default.useEffect(() => {
-      if (!current2 || !detail5.current || editor || nextDraft) return;
+      if (!revealOnLoad || !current2 || !detail5.current || editor || nextDraft) return;
+      onRevealConsumed();
       const box = detail5.current.getBoundingClientRect();
-      const bounds2 = detail5.current.closest(".page-content").getBoundingClientRect();
+      const container = detail5.current.closest(".page-content");
+      const bounds2 = container ? container.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
       if (box.top < bounds2.top || box.top > bounds2.bottom - 120)
         detail5.current.scrollIntoView({ block: "start", inline: "nearest" });
-    }, [current2, editor, nextDraft]);
+    }, [revealOnLoad, current2, editor, nextDraft, onRevealConsumed]);
     const keepVoidEditor = Boolean(
       editor && editor.action === "report_void" && !taskDeleted && !taskFilteredOut && !isReportRetired
     );
@@ -28345,6 +28558,17 @@
     }
     return null;
   }
+  function scrollTargetIntoBounds(target5) {
+    const rect = target5.getBoundingClientRect();
+    const page = target5.closest(".page-content");
+    const pageBounds = page ? page.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const frame = target5.closest(".wb-table-frame");
+    const frameBounds = frame ? frame.getBoundingClientRect() : null;
+    const outside = (bounds2) => rect.top < bounds2.top || rect.bottom > bounds2.bottom;
+    if (outside(pageBounds) || frameBounds && outside(frameBounds)) {
+      target5.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
   function focusAfterEditorClose(root3, taskRef) {
     if (!root3) return false;
     let target5 = null;
@@ -28361,6 +28585,7 @@
     if (!target5) target5 = firstEnabledButton(root3.querySelectorAll("button[data-field-refresh]"));
     if (!target5) return false;
     target5.focus({ preventScroll: true });
+    scrollTargetIntoBounds(target5);
     return true;
   }
   function ensureEntry(map, taskRef) {
@@ -28418,13 +28643,19 @@
     const seenListResultRef = react_default.useRef(null);
     const lastSettledRef = react_default.useRef(null);
     const followRequestRef = react_default.useRef(null);
-    const [opened, setOpened] = react_default.useState(initialContext.task_ref || null), [editor, setEditor] = react_default.useState(null), [files, setFiles] = react_default.useState(false);
+    const [opened, setOpened] = react_default.useState(initialContext.task_ref || null), [revealTaskRef, setRevealTaskRef] = react_default.useState(
+      () => !initialContext.table && initialContext.task_ref ? initialContext.task_ref : null
+    ), [editor, setEditor] = react_default.useState(null), [files, setFiles] = react_default.useState(false);
+    const clearRevealTask = react_default.useCallback(() => setRevealTaskRef(null), []);
     const [pinned, setPinned] = react_default.useState(initialContext.plan_pinned === true);
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
     const openedRef = react_default.useRef(opened);
     openedRef.current = opened;
     const pendingOpRef = react_default.useRef(
       !initialContext.task_ref && initialContext.operation_ref ? initialContext.operation_ref : null
+    );
+    const pendingOpRevealRef = react_default.useRef(
+      !initialContext.table && Boolean(!initialContext.task_ref && initialContext.operation_ref)
     );
     const drafts = react_default.useRef(/* @__PURE__ */ new Map());
     const [, renderDrafts] = react_default.useReducer((value6) => value6 + 1, 0);
@@ -28563,6 +28794,8 @@
       return runAfterProgressDraftGuard(() => {
         setScopeNotice(null);
         clearWorkspaceProgressRejections();
+        pendingOpRevealRef.current = false;
+        setRevealTaskRef(null);
         focusReturnTaskRef.current = null;
         const entry = ensureEntry(drafts.current, nextEditor.taskRef);
         const sameTarget = Boolean(
@@ -28580,6 +28813,7 @@
     function resetVersionSession(nextOpened) {
       drafts.current.clear();
       pendingOpRef.current = null;
+      pendingOpRevealRef.current = false;
       focusReturnTaskRef.current = null;
       session.reset();
       setFilterPatch({});
@@ -28587,6 +28821,7 @@
       setScopeNotice(null);
       setProgressDraft(null);
       clearWorkspaceProgressRejections();
+      setRevealTaskRef(null);
       setOpened(nextOpened);
       setEditor(null);
       setNextDraft(null);
@@ -28656,10 +28891,32 @@
       setScope((current2) => current2.page === data.page.number ? current2 : { ...current2, page: data.page.number });
       if (pendingOpRef.current) {
         const matched = data.tasks.find((task) => task.operation_ref === pendingOpRef.current);
+        const shouldReveal = pendingOpRevealRef.current;
         pendingOpRef.current = null;
-        if (matched) setOpened(matched.task_ref);
+        pendingOpRevealRef.current = false;
+        if (matched) {
+          if (shouldReveal) setRevealTaskRef(matched.task_ref);
+          setOpened(matched.task_ref);
+        }
       }
     }, [data, read16.loading, read16.error]);
+    const waitingReveal = revealTaskRef !== null || pendingOpRevealRef.current;
+    react_default.useEffect(() => {
+      if (read16.error) {
+        pendingOpRevealRef.current = false;
+        setRevealTaskRef(null);
+        return void 0;
+      }
+      if (revealTaskRef === null && !pendingOpRevealRef.current) return void 0;
+      const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      return watchUserInterrupt(
+        () => {
+          pendingOpRevealRef.current = false;
+          setRevealTaskRef(null);
+        },
+        (target5) => Boolean(opener && (target5 === opener || opener.contains(target5)))
+      );
+    }, [waitingReveal, revealTaskRef, Boolean(data), Boolean(read16.error)]);
     const captionPlan = !read16.loading && !read16.error && data && data.plan;
     const captionStatus = captionPlan && (captionPlan.is_current_official ? WorkbenchTerms_default.current_official : WorkbenchTerms_default.historical_official);
     WorkbenchCaption_default.useCaption(
@@ -28707,6 +28964,8 @@
       setProgressDraft(null);
       setScopeNotice(null);
       clearWorkspaceProgressRejections();
+      pendingOpRevealRef.current = false;
+      setRevealTaskRef(next && !(saved && saved.editor) ? next : null);
       setOpened(next);
       setEditor(saved ? saved.editor : null);
     }
@@ -28741,6 +29000,8 @@
         setFeedback(null);
         setScopeNotice(null);
         clearWorkspaceProgressRejections();
+        pendingOpRevealRef.current = false;
+        setRevealTaskRef(null);
         applyScope(nextScope);
         setOpened(null);
       });
@@ -28822,6 +29083,8 @@
         if (onAccepted) onAccepted();
         setScopeNotice(null);
         clearWorkspaceProgressRejections();
+        pendingOpRevealRef.current = false;
+        setRevealTaskRef(null);
         if (!read16.error) setFeedback(null);
         reloadScope({ keepPage: true });
       });
@@ -28913,6 +29176,8 @@
       if (!session.reset()) return;
       const closedTaskRef = editor ? editor.taskRef : opened;
       if (editor) drafts.current.delete(editor.taskRef);
+      pendingOpRevealRef.current = false;
+      setRevealTaskRef(null);
       focusReturnTaskRef.current = closedTaskRef;
       setEditor(null);
       if (openedDeleted || openedFilteredOut) setOpened(null);
@@ -29169,6 +29434,8 @@
         onRefresh: refresh2,
         isCurrentOfficial: Boolean(plan && plan.is_current_official),
         refreshing: read16.loading,
+        revealOnLoad: revealTaskRef === detailTaskRef,
+        onRevealConsumed: clearRevealTask,
         progress,
         onEdit: startEditor,
         onCloseEditor: closeEditor,
@@ -29441,7 +29708,8 @@
     loading,
     error,
     triggerRef,
-    autoFocus
+    autoFocus,
+    onFocused
   }) {
     const data = result && result.data, entity2 = data && data.entity;
     if (!selected) return null;
@@ -29453,7 +29721,8 @@
         detailKey: selected.key,
         onClose: onBack,
         triggerRef,
-        autoFocus
+        autoFocus,
+        onFocused
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "mo-detail" }, /* @__PURE__ */ react_default.createElement(ErrorBox, { error }), loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取资料详情…" }), entity2 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "mo-detail-head" }, /* @__PURE__ */ react_default.createElement("p", { className: "mo-muted" }, MasterOverviewContract_default.cell(entity2, "domain"), " ·", " ", /* @__PURE__ */ react_default.createElement("span", { className: "mo-status", "data-status": entity2.status }, MasterOverviewContract_default.statuses[entity2.status]), " ", "· 已填 ", entity2.filled_fields, " / ", entity2.checked_fields, " 个检查项"), /* @__PURE__ */ react_default.createElement(
         Button,
@@ -29632,11 +29901,11 @@
     }));
     const [search, setSearch] = react_default.useState(initial5.scope.query), [column, setColumn] = react_default.useState(null), [columnText, setColumnText] = react_default.useState("");
     const [actionError, setActionError] = react_default.useState(null);
-    const opener = react_default.useRef(null), listRef = react_default.useRef(null);
+    const opener = react_default.useRef(null), listRef = react_default.useRef(null), columnOpenerRef = react_default.useRef(null), columnReturnKeyRef = react_default.useRef(null), clearColumnReturnRef = react_default.useRef(null), clearLocateFocusRef = react_default.useRef(null);
     const exported = useAsyncAction([request]);
     const domainsId = react_default.useId();
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
-    const detailFocus = react_default.useRef(!!(initial5.locate || initial5.selected));
+    const [detailFocus, setDetailFocus] = react_default.useState(!!initial5.locate);
     const read16 = useQuery((signal) => readPage2(request, signal), [request], { keep: "master-overview" });
     const view2 = request.paging ? read16.shown : read16.result, data = view2 && view2.list.data, scope12 = data ? data.scope : request.scope;
     const pending2 = read16.loading, readError = read16.error, latest = read16.shown, overview = latest && latest.list.data.overview, metrics2 = overview && overview.stats;
@@ -29654,6 +29923,75 @@
     const detailPending = Boolean(selected) && !captured && (detailRead.loading || !read16.result && !detailRead.result), currentDetailError = detailRead.error;
     const currentScope = react_default.useRef(scope12);
     currentScope.current = scope12;
+    function columnFilterButton(key3) {
+      if (!key3 || !listRef.current) return null;
+      return listRef.current.querySelector(`th[data-column="${key3}"] button.wb-column-filter`);
+    }
+    function cancelColumnReturn() {
+      columnReturnKeyRef.current = null;
+      if (clearColumnReturnRef.current) {
+        clearColumnReturnRef.current();
+        clearColumnReturnRef.current = null;
+      }
+    }
+    function armColumnReturn(key3) {
+      cancelColumnReturn();
+      if (!key3) return;
+      columnReturnKeyRef.current = key3;
+      clearColumnReturnRef.current = watchUserInterrupt(
+        cancelColumnReturn,
+        (target5) => target5 === columnFilterButton(columnReturnKeyRef.current)
+      );
+    }
+    function cancelLocateFocus() {
+      if (clearLocateFocusRef.current) {
+        clearLocateFocusRef.current();
+        clearLocateFocusRef.current = null;
+      }
+    }
+    react_default.useEffect(() => cancelColumnReturn, []);
+    react_default.useEffect(() => {
+      if (!detailFocus || !request.locate) {
+        cancelLocateFocus();
+        return;
+      }
+      if (readError || !pending2 && !selected) {
+        cancelLocateFocus();
+        setDetailFocus(false);
+        return;
+      }
+      if (!pending2) {
+        cancelLocateFocus();
+        return;
+      }
+      cancelLocateFocus();
+      clearLocateFocusRef.current = watchUserInterrupt(() => {
+        clearLocateFocusRef.current = null;
+        setDetailFocus(false);
+      });
+      return cancelLocateFocus;
+    }, [detailFocus, request.locate, !!readError, pending2, !!selected]);
+    react_default.useLayoutEffect(() => {
+      if (!selected) {
+        opener.current = null;
+        return;
+      }
+      if (opener.current && opener.current.isConnected) return;
+      opener.current = listRef.current && listRef.current.querySelector('tr[aria-selected="true"] button.lnk') || null;
+    }, [selected, data]);
+    react_default.useLayoutEffect(() => {
+      const key3 = columnReturnKeyRef.current;
+      if (!key3) return;
+      if (readError || document.querySelector('[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup')) {
+        cancelColumnReturn();
+        return;
+      }
+      if (pending2) return;
+      const button = columnFilterButton(key3);
+      cancelColumnReturn();
+      if (button && button.isConnected && !button.disabled && button.getClientRects().length)
+        button.focus({ preventScroll: true });
+    }, [pending2, !!readError, scope12.view]);
     async function readPage2(next, signal) {
       if (initial5.error) throw initial5.error;
       const list4 = next.locate ? await api3.locate(next.scope, next.locate, signal) : await api3.list(next.scope, next.page, signal);
@@ -29669,7 +30007,9 @@
     }
     const refresh2 = () => {
       if ((data ? data.page.number : request.page) !== 1 || selected) unlockSidebar();
-      detailFocus.current = false;
+      cancelColumnReturn();
+      cancelLocateFocus();
+      setDetailFocus(false);
       reread({ scope: currentScope.current, page: 1 });
     };
     const shownMessage = exported.notice || (read16.result && read16.result.restoredMissing ? "原查看的资料已变更或不在当前筛选范围内，已自动收起详情。" : "");
@@ -29689,17 +30029,32 @@
       },
       !!data && !pending2 && !detailPending && !currentDetailError && (!selected || !!currentDetail)
     );
-    function filter2(patch) {
+    function filter2(patch, returnColumn = null) {
       unlockSidebar();
-      detailFocus.current = false;
+      cancelLocateFocus();
+      setDetailFocus(false);
+      if (returnColumn) armColumnReturn(returnColumn);
+      else cancelColumnReturn();
       reread({ scope: MasterOverviewContract_default.scope({ ...scope12, ...patch }), page: 1 });
       setColumn(null);
     }
+    function closeColumnFilter() {
+      const target5 = (columnOpenerRef.current && columnOpenerRef.current.isConnected ? columnOpenerRef.current : null) || columnFilterButton(column);
+      cancelColumnReturn();
+      columnOpenerRef.current = null;
+      setColumn(null);
+      queueMicrotask(() => {
+        if (target5 && target5.isConnected && !target5.disabled && target5.getClientRects().length && !document.querySelector('[role="dialog"][aria-modal="true"]'))
+          target5.focus({ preventScroll: true });
+      });
+    }
     function select(row, button) {
       unlockSidebar();
+      cancelColumnReturn();
+      cancelLocateFocus();
       const next = selection3(row), hit2 = capturedDetail(view2, next, "issues", 1);
-      detailFocus.current = true;
       opener.current = button;
+      setDetailFocus(true);
       if (!hit2 && selected && selected.domain === next.domain && selected.entity_ref === next.entity_ref && section === "issues" && detailPage === 1 && currentDetailError)
         detailRead.reload();
       setChosen({ view: view2, selected: next, section: "issues", page: 1, captured: hit2 });
@@ -29723,15 +30078,17 @@
     }
     function closeDetail() {
       unlockSidebar();
-      detailFocus.current = false;
+      cancelLocateFocus();
+      setDetailFocus(false);
       setChosen(closedAt(view2));
-      const target5 = opener.current && opener.current.isConnected ? opener.current : listRef.current;
-      opener.current = target5;
-      if (target5) target5.focus();
+      if (!(opener.current && opener.current.isConnected) && listRef.current)
+        listRef.current.focus({ preventScroll: true });
     }
     function locate3(target5) {
       unlockSidebar();
-      detailFocus.current = true;
+      cancelColumnReturn();
+      cancelLocateFocus();
+      setDetailFocus(true);
       setSearch("");
       setColumn(null);
       reread({ scope: data.scope, locate: target5, page: 1 });
@@ -29883,7 +30240,7 @@
           const filters2 = { ...scope12.column_filters };
           if (columnText) filters2[column] = columnText;
           else delete filters2[column];
-          filter2({ column_filters: filters2 });
+          filter2({ column_filters: filters2 }, column);
         }
       },
       /* @__PURE__ */ react_default.createElement("label", null, MasterOverviewContract_default.columns[scope12.view].find((row) => row[0] === column)[1], /* @__PURE__ */ react_default.createElement(
@@ -29897,7 +30254,7 @@
         }
       )),
       /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search" }, "应用列筛选"),
-      /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭列筛选", onClick: () => setColumn(null) })
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭列筛选", onClick: closeColumnFilter })
     ), Object.keys(scope12.column_filters).length > 0 && /* @__PURE__ */ react_default.createElement("p", { className: "mo-muted" }, "已启用 ", Object.keys(scope12.column_filters).length, " 项列筛选")), /* @__PURE__ */ react_default.createElement("div", { className: selected ? "mo-workspace wb-detail-layout" : "mo-workspace" }, /* @__PURE__ */ react_default.createElement("div", { className: "mo-list", ref: listRef, tabIndex: -1 }, /* @__PURE__ */ react_default.createElement(
       Table2,
       {
@@ -29910,6 +30267,8 @@
         loading: pending2,
         error: readError,
         onFilter: (key3) => {
+          cancelColumnReturn();
+          columnOpenerRef.current = columnFilterButton(key3);
           setColumn(key3);
           setColumnText(scope12.column_filters[key3] === void 0 ? "" : scope12.column_filters[key3]);
         }
@@ -29922,6 +30281,8 @@
         onSize: (size) => filter2({ size }),
         onPage: (page) => {
           unlockSidebar();
+          cancelLocateFocus();
+          setDetailFocus(false);
           reread({
             scope: read16.result.list.data.scope,
             page,
@@ -29944,7 +30305,11 @@
         loading: detailPending,
         error: currentDetailError,
         triggerRef: opener,
-        autoFocus: detailFocus.current
+        autoFocus: detailFocus,
+        onFocused: () => {
+          cancelLocateFocus();
+          setDetailFocus(false);
+        }
       }
     )));
   }
@@ -29991,6 +30356,8 @@
     const memory = WorkbenchHandlerMemory_default.useFormMemory();
     const [q, setQuery] = react_default.useState(() => ({ page: 1, size: 10, status: "all" }));
     const [selected, setSelected] = react_default.useState(outsourcingRef || null);
+    const workspaceRef = react_default.useRef(null);
+    const returnFocusRef = react_default.useRef(null);
     const [dialog, setDialog] = react_default.useState(
       () => batchRef && operationRef ? { item: null, initialTarget: { batch_ref: batchRef, operation_ref: operationRef } } : null
     );
@@ -30051,134 +30418,177 @@
       onSettled: finish
     });
     function open(ref) {
+      returnFocusRef.current = null;
       command6.clearRejection({ includeStale: true });
       setSelected(ref);
       setDialog(null);
     }
+    function closeRecords() {
+      returnFocusRef.current = selected;
+      setSelected(null);
+    }
+    react_default.useLayoutEffect(() => {
+      if (selected !== null || !returnFocusRef.current) return;
+      const targetRef = returnFocusRef.current;
+      returnFocusRef.current = null;
+      const root3 = workspaceRef.current;
+      if (!root3) return;
+      const row = Array.from(root3.querySelectorAll("tr[data-outsourcing-ref]")).find(
+        (node) => node.getAttribute("data-outsourcing-ref") === targetRef
+      );
+      const button = row && row.querySelector(".wb-col-actions button");
+      if (!button || button.disabled || !button.getClientRects().length) return;
+      button.focus({ preventScroll: true });
+      const rect = button.getBoundingClientRect();
+      const page = button.closest(".page-content");
+      const pageBounds = page ? page.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+      const frame = button.closest(".wb-table-frame");
+      const frameBounds = frame ? frame.getBoundingClientRect() : null;
+      const outside = (bounds2) => rect.top < bounds2.top || rect.bottom > bounds2.bottom;
+      if (outside(pageBounds) || frameBounds && outside(frameBounds)) {
+        button.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }, [selected]);
     function edit(item) {
       command6.clearRejection({ includeStale: true });
       setNotice(null);
       setDialog({ item, initialTarget: null });
     }
-    return /* @__PURE__ */ react_default.createElement("section", { className: "outsourcing-live", "aria-label": "外协登记", "data-outsourcing-workspace": true, "data-ready": !!data }, /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, backAction, /* @__PURE__ */ react_default.createElement("h3", null, "外协发出与回厂登记"), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement("label", { className: "os-search" }, "查找登记", /* @__PURE__ */ react_default.createElement(
-      "input",
+    return /* @__PURE__ */ react_default.createElement(
+      "section",
       {
-        type: "search",
-        "aria-label": "查找外协登记",
-        maxLength: 200,
-        placeholder: "批次号、图号、工序、外协供应商或经办人",
-        ...search.inputProps
-      }
-    )), /* @__PURE__ */ react_default.createElement("label", null, "登记筛选", /* @__PURE__ */ react_default.createElement(
-      "select",
-      {
-        "aria-label": "外协登记筛选",
-        value: q.status,
-        disabled: read16.loading,
-        onChange: (e) => change({ status: e.target.value })
+        ref: workspaceRef,
+        className: "outsourcing-live",
+        "aria-label": "外协登记",
+        "data-outsourcing-workspace": true,
+        "data-ready": !!data
       },
-      [
-        ["all", "全部登记"],
-        ["awaiting", "待回厂"],
-        ["overdue", "超期未回"],
-        ["returned", "已回厂"]
-      ].map(([k, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: k, value: k }, label3))
-    )), hasFilter && /* @__PURE__ */ react_default.createElement(Button, { disabled: read16.loading, onClick: clearFilters }, "清除筛选"), /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        icon: "refresh-cw",
-        "aria-label": "刷新外协登记",
-        disabled: command6.busy || read16.loading,
-        onClick: reload
-      }
-    ), /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "plus", disabled: blocked5, onClick: () => edit(null) }, "新增外协登记"))), notice && /* @__PURE__ */ react_default.createElement(SavedNotice, { notice, onClose: () => setNotice(null) }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: pageReadError(read16.error, settlement.error) }), read16.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取外协登记" }), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "os-muted", role: "status" }, read16.loading ? "正在刷新外协登记…" : WorkbenchTerms_default.data_as_of(OutsourcingControls_default.when(shown.meta.as_of))), /* @__PURE__ */ react_default.createElement(
-      "div",
-      {
-        className: "os-scroll os-register-scroll wb-table-shell wb-table-frame",
-        "data-sticky-head": true,
-        "data-sticky-actions": true,
-        "aria-busy": read16.loading
-      },
-      /* @__PURE__ */ react_default.createElement("table", { className: "os-table wb-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "外协发出与回厂登记"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "批次 / 成员"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "外协供应商 / 状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "实际发出"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "计划 / 实际回厂"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((r) => {
-        const codes = r.target.operations.map((o) => o.business_code).join("、");
-        return /* @__PURE__ */ react_default.createElement(
-          "tr",
-          {
-            key: r.outsourcing_ref,
-            "data-outsourcing-ref": r.outsourcing_ref,
-            "data-selected": selected === r.outsourcing_ref,
-            "aria-selected": selected === r.outsourcing_ref
-          },
-          /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("b", null, r.target.batch.business_code, " · ", OutsourcingControls_default.value(r.target.batch.label)), /* @__PURE__ */ react_default.createElement("div", { className: "os-muted" }, r.target.kind === "merged" ? "合并发出" : "单工序", " · ", codes)),
-          /* @__PURE__ */ react_default.createElement("td", null, r.target.supplier.label, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(
-            "span",
-            {
-              className: "os-state " + (r.overdue ? "danger" : !r.awaiting_return ? "success" : r.confirmedState === "awaiting_confirmation" ? "warning" : "")
-            },
-            r.overdue ? "超期未回 · " : "",
-            OutsourcingContract_default.states[r.confirmedState]
-          ), r.confirmedState === "partially_returned" && /* @__PURE__ */ react_default.createElement("div", { className: "os-muted" }, OutsourcingControls_default.pieces(r.returned_quantity, r.target_quantity)))),
-          /* @__PURE__ */ react_default.createElement("td", null, OutsourcingControls_default.when(r.sent)),
-          /* @__PURE__ */ react_default.createElement("td", null, OutsourcingControls_default.when(r.planned), /* @__PURE__ */ react_default.createElement("div", { className: "os-muted" }, r.returned !== null ? OutsourcingControls_default.when(r.returned) : r.last_arrival_at === null ? "未回厂" : "最近到货 " + OutsourcingControls_default.when(r.last_arrival_at))),
-          /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
-            Button,
-            {
-              className: "mini",
-              icon: "chevron-right",
-              "aria-label": "查看外协登记 " + codes,
-              disabled: listBusy,
-              onClick: () => open(r.outsourcing_ref)
-            },
-            "详情"
-          ))
-        );
-      })))
-    ), !data.items.length && /* @__PURE__ */ react_default.createElement(
-      EmptyState,
-      {
-        kind: hasFilter ? "filtered" : "empty",
-        title: data.page.total ? "当前页没有登记" : !hasFilter ? "还没有外协登记" : activeQuery ? "没有匹配的外协登记" : "没有" + filterNames[q.status] + "的登记",
-        hint: !hasFilter ? "有可登记的外协工序时，点「新增外协登记」开始登记。" : "可以修改查找条件或切换筛选查看其他登记。",
-        action: hasFilter ? /* @__PURE__ */ react_default.createElement(Button, { disabled: read16.loading, onClick: clearFilters }, activeQuery ? "清除筛选" : "查看全部登记") : void 0
-      }
-    ), /* @__PURE__ */ react_default.createElement(
-      OutsourcingControls_default.Pager,
-      {
-        page: data.page,
-        label: "外协登记",
-        busy: listBusy,
-        onPage: (page) => change({ page }, true),
-        onSize: (size) => change({ size })
-      }
-    )), selected && /* @__PURE__ */ react_default.createElement(
-      Records,
-      {
-        key: selected,
-        selected,
-        revision,
-        onEdit: edit,
-        onClose: () => setSelected(null),
-        blocked: blocked5
-      }
-    ), dialog && /* @__PURE__ */ react_default.createElement(
-      OutsourcingControls_default.Editor,
-      {
-        key: dialog.item ? dialog.item.latest_fact_ref : dialog.initialTarget ? "create:" + dialog.initialTarget.operation_ref : "create",
-        item: dialog.item,
-        initialTarget: dialog.initialTarget,
-        command: command6,
-        memory,
-        settlement,
-        onClose: () => {
-          if (savedReceipt) settlement.dismiss(finish);
-          else {
-            command6.clearRejection({ includeStale: true });
-            setDialog(null);
-          }
+      /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, backAction, /* @__PURE__ */ react_default.createElement("h3", null, "外协发出与回厂登记"), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement("label", { className: "os-search" }, "查找登记", /* @__PURE__ */ react_default.createElement(
+        "input",
+        {
+          type: "search",
+          "aria-label": "查找外协登记",
+          maxLength: 200,
+          placeholder: "批次号、图号、工序、外协供应商或经办人",
+          ...search.inputProps
+        }
+      )), /* @__PURE__ */ react_default.createElement("label", null, "登记筛选", /* @__PURE__ */ react_default.createElement(
+        "select",
+        {
+          "aria-label": "外协登记筛选",
+          value: q.status,
+          disabled: read16.loading,
+          onChange: (e) => change({ status: e.target.value })
         },
-        onOpen: open
-      }
-    ));
+        [
+          ["all", "全部登记"],
+          ["awaiting", "待回厂"],
+          ["overdue", "超期未回"],
+          ["returned", "已回厂"]
+        ].map(([k, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: k, value: k }, label3))
+      )), hasFilter && /* @__PURE__ */ react_default.createElement(Button, { disabled: read16.loading, onClick: clearFilters }, "清除筛选"), /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          icon: "refresh-cw",
+          "aria-label": "刷新外协登记",
+          disabled: command6.busy || read16.loading,
+          onClick: reload
+        }
+      ), /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "plus", disabled: blocked5, onClick: () => edit(null) }, "新增外协登记"))),
+      notice && /* @__PURE__ */ react_default.createElement(SavedNotice, { notice, onClose: () => setNotice(null) }),
+      /* @__PURE__ */ react_default.createElement(ErrorBox, { error: pageReadError(read16.error, settlement.error) }),
+      read16.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取外协登记" }),
+      data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "os-muted", role: "status" }, read16.loading ? "正在刷新外协登记…" : WorkbenchTerms_default.data_as_of(OutsourcingControls_default.when(shown.meta.as_of))), /* @__PURE__ */ react_default.createElement(
+        "div",
+        {
+          className: "os-scroll os-register-scroll wb-table-shell wb-table-frame",
+          "data-sticky-head": true,
+          "data-sticky-actions": true,
+          "aria-busy": read16.loading
+        },
+        /* @__PURE__ */ react_default.createElement("table", { className: "os-table wb-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "外协发出与回厂登记"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "批次 / 成员"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "外协供应商 / 状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "实际发出"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "计划 / 实际回厂"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((r) => {
+          const codes = r.target.operations.map((o) => o.business_code).join("、");
+          return /* @__PURE__ */ react_default.createElement(
+            "tr",
+            {
+              key: r.outsourcing_ref,
+              "data-outsourcing-ref": r.outsourcing_ref,
+              "data-selected": selected === r.outsourcing_ref,
+              "aria-selected": selected === r.outsourcing_ref
+            },
+            /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("b", null, r.target.batch.business_code, " · ", OutsourcingControls_default.value(r.target.batch.label)), /* @__PURE__ */ react_default.createElement("div", { className: "os-muted" }, r.target.kind === "merged" ? "合并发出" : "单工序", " · ", codes)),
+            /* @__PURE__ */ react_default.createElement("td", null, r.target.supplier.label, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(
+              "span",
+              {
+                className: "os-state " + (r.overdue ? "danger" : !r.awaiting_return ? "success" : r.confirmedState === "awaiting_confirmation" ? "warning" : "")
+              },
+              r.overdue ? "超期未回 · " : "",
+              OutsourcingContract_default.states[r.confirmedState]
+            ), r.confirmedState === "partially_returned" && /* @__PURE__ */ react_default.createElement("div", { className: "os-muted" }, OutsourcingControls_default.pieces(r.returned_quantity, r.target_quantity)))),
+            /* @__PURE__ */ react_default.createElement("td", null, OutsourcingControls_default.when(r.sent)),
+            /* @__PURE__ */ react_default.createElement("td", null, OutsourcingControls_default.when(r.planned), /* @__PURE__ */ react_default.createElement("div", { className: "os-muted" }, r.returned !== null ? OutsourcingControls_default.when(r.returned) : r.last_arrival_at === null ? "未回厂" : "最近到货 " + OutsourcingControls_default.when(r.last_arrival_at))),
+            /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
+              Button,
+              {
+                className: "mini",
+                icon: "chevron-right",
+                "aria-label": "查看外协登记 " + codes,
+                disabled: listBusy,
+                onClick: () => open(r.outsourcing_ref)
+              },
+              "详情"
+            ))
+          );
+        })))
+      ), !data.items.length && /* @__PURE__ */ react_default.createElement(
+        EmptyState,
+        {
+          kind: hasFilter ? "filtered" : "empty",
+          title: data.page.total ? "当前页没有登记" : !hasFilter ? "还没有外协登记" : activeQuery ? "没有匹配的外协登记" : "没有" + filterNames[q.status] + "的登记",
+          hint: !hasFilter ? "有可登记的外协工序时，点「新增外协登记」开始登记。" : "可以修改查找条件或切换筛选查看其他登记。",
+          action: hasFilter ? /* @__PURE__ */ react_default.createElement(Button, { disabled: read16.loading, onClick: clearFilters }, activeQuery ? "清除筛选" : "查看全部登记") : void 0
+        }
+      ), /* @__PURE__ */ react_default.createElement(
+        OutsourcingControls_default.Pager,
+        {
+          page: data.page,
+          label: "外协登记",
+          busy: listBusy,
+          onPage: (page) => change({ page }, true),
+          onSize: (size) => change({ size })
+        }
+      )),
+      selected && /* @__PURE__ */ react_default.createElement(
+        Records,
+        {
+          key: selected,
+          selected,
+          revision,
+          onEdit: edit,
+          onClose: closeRecords,
+          blocked: blocked5
+        }
+      ),
+      dialog && /* @__PURE__ */ react_default.createElement(
+        OutsourcingControls_default.Editor,
+        {
+          key: dialog.item ? dialog.item.latest_fact_ref : dialog.initialTarget ? "create:" + dialog.initialTarget.operation_ref : "create",
+          item: dialog.item,
+          initialTarget: dialog.initialTarget,
+          command: command6,
+          memory,
+          settlement,
+          onClose: () => {
+            if (savedReceipt) settlement.dismiss(finish);
+            else {
+              command6.clearRejection({ includeStale: true });
+              setDialog(null);
+            }
+          },
+          onOpen: open
+        }
+      )
+    );
   }
   function OutsourcingWorkspace({ outsourcingRef, batchRef, operationRef, returnTo, backAction }) {
     const hasCreateTarget = batchRef !== void 0 || operationRef !== void 0;
@@ -31125,13 +31535,17 @@
   }
   function ReportDetail({
     operationRef,
+    detailKey,
     input: input12,
     busy,
     onClose,
     onOutOfScope,
     onOpenOperation,
     view: view2,
-    onView
+    onView,
+    triggerRef,
+    autoFocus = false,
+    onFocused
   }) {
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
     const request = useQuery(
@@ -31159,11 +31573,14 @@
       WorkbenchDetailPanel_default,
       {
         className: "rw-detail",
-        detailKey: operationRef,
+        detailKey,
         title: row ? row.batch_label + " · " + row.operation_label : "工序详情",
         subtitle: "工序报表详情",
         actions: actions3,
-        onClose
+        onClose,
+        triggerRef,
+        autoFocus,
+        onFocused
       },
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error }),
       request.loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取工序记录" }),
@@ -31404,6 +31821,8 @@
     const [detailView, setDetailView] = react_default.useState(initialDetailView);
     const [detailNotice, setDetailNotice] = react_default.useState(null);
     const [lastChoices, setLastChoices] = react_default.useState({});
+    const [detailFocus, setDetailFocus] = react_default.useState(false);
+    const listPaneRef = react_default.useRef(null), openerRef = react_default.useRef(null), clearViewFocusRef = react_default.useRef(null);
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
     const input12 = { ...scope12, ...state };
     const inputKey = JSON.stringify(input12);
@@ -31454,8 +31873,17 @@
     react_default.useEffect(() => {
       if (data) setLastChoices(data.choices);
     }, [response]);
+    react_default.useLayoutEffect(() => {
+      if (!selected) {
+        openerRef.current = null;
+        return;
+      }
+      if (openerRef.current && openerRef.current.isConnected) return;
+      openerRef.current = listPaneRef.current && listPaneRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button') || null;
+    }, [selected, selectedRow]);
     const changeScope = (next) => {
       unlockSidebar();
+      setDetailFocus(false);
       setScope(next);
       setState((old) => ({ ...settledTable || old, page: 1 }));
       setSelection(EMPTY_SELECTION);
@@ -31465,17 +31893,26 @@
     };
     const changePage = (patch) => {
       unlockSidebar();
+      setDetailFocus(false);
       setState((old) => ({ ...settledTable || old, ...patch }));
       setSelection(EMPTY_SELECTION);
       setDetailNotice(null);
     };
-    const selectOperation = (selected2, selectedReport2 = null) => {
+    const selectOperation = (nextSelected, nextReport = null) => {
       unlockSidebar();
-      setSelection(normalizeSelection(selected2, selectedReport2));
+      if (nextSelected !== null) {
+        const active3 = document.activeElement;
+        openerRef.current = active3 && listPaneRef.current && listPaneRef.current.contains(active3) ? active3 : null;
+        setDetailFocus(true);
+      } else {
+        setDetailFocus(false);
+      }
+      setSelection(normalizeSelection(nextSelected, nextReport));
       setDetailNotice(null);
-      if (selected2 !== null) setDetailView({ page: 1, size: 10 });
+      if (nextSelected !== null) setDetailView({ page: 1, size: 10 });
     };
     const handleDetailOutOfScope = react_default.useCallback((message) => {
+      setDetailFocus(false);
       setSelection(EMPTY_SELECTION);
       setDetailNotice(message || "这道工序不在当前筛选结果里，请刷新列表或调整筛选条件后重新选择。");
     }, []);
@@ -31521,13 +31958,35 @@
     const review = mode === "review";
     const title6 = review ? "执行复盘" : "报表中心";
     react_default.useLayoutEffect(() => {
-      if (pendingViewFocus !== mode) return;
-      const tab = document.getElementById("analytics-view-" + mode);
-      if (tab && !tab.disabled) {
-        tab.focus();
-        pendingViewFocus = null;
+      const claimed = pendingViewFocus === mode;
+      pendingViewFocus = null;
+      if (!claimed) {
+        clearViewFocusRef.current = null;
+        return;
       }
-    }, [mode, !!data]);
+      const stop = () => {
+        if (clearViewFocusRef.current === stop) clearViewFocusRef.current = null;
+        dispose();
+      };
+      const dispose = watchUserInterrupt(
+        stop,
+        (target5) => target5 instanceof Element && Boolean(target5.closest(".wb-view-tabs"))
+      );
+      clearViewFocusRef.current = stop;
+      return stop;
+    }, [mode]);
+    react_default.useLayoutEffect(() => {
+      const stop = clearViewFocusRef.current;
+      if (!stop) return;
+      if (request.error || document.querySelector('[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup')) {
+        stop();
+        return;
+      }
+      if (!data) return;
+      const tab = document.getElementById("analytics-view-" + mode);
+      if (tab && !tab.disabled) tab.focus({ preventScroll: true });
+      stop();
+    }, [mode, !!data, !!request.error]);
     const go = (target5, resume = false) => {
       if (!resume && initialContext.return_to && initialContext.return_to.view === target5)
         return onNav(target5, initialContext.return_to.context);
@@ -31654,7 +32113,7 @@
             onClick: () => download7(review ? "xlsx" : format)
           },
           review ? "导出 XLSX" : "导出范围"
-        ))), /* @__PURE__ */ react_default.createElement("div", { className: "rw-result-content" + (selected ? " wb-detail-layout" : "") }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-list-pane" }, /* @__PURE__ */ react_default.createElement(
+        ))), /* @__PURE__ */ react_default.createElement("div", { className: "rw-result-content" + (selected ? " wb-detail-layout" : "") }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-list-pane", ref: listPaneRef }, /* @__PURE__ */ react_default.createElement(
           Table3,
           {
             data: view2,
@@ -31668,6 +32127,7 @@
           ReportDetail,
           {
             operationRef: selected,
+            detailKey: selectedReport ? selected + ":" + selectedReport : selected,
             input: {
               ...ReportAPI_default.requestScope(view2.scope),
               topic: view2.topic,
@@ -31679,7 +32139,10 @@
             onOutOfScope: handleDetailOutOfScope,
             view: detailView,
             onView: setDetailView,
-            onOpenOperation: navigateOperation
+            onOpenOperation: navigateOperation,
+            triggerRef: openerRef,
+            autoFocus: detailFocus,
+            onFocused: () => setDetailFocus(false)
           }
         )))
       )), !review && charts, /* @__PURE__ */ react_default.createElement("div", { className: "rw-support" }, /* @__PURE__ */ react_default.createElement("details", { className: "rw-limitations" }, /* @__PURE__ */ react_default.createElement("summary", null, "统计说明与待补资料"), view2 ? /* @__PURE__ */ react_default.createElement("ul", null, view2.data_gaps.map((text7) => /* @__PURE__ */ react_default.createElement("li", { key: text7 }, text7))) : /* @__PURE__ */ react_default.createElement("p", { className: "rw-muted" }, request.loading ? "正在读取统计说明与待补资料。" : "报表读取失败，统计说明与待补资料暂无法显示。")), /* @__PURE__ */ react_default.createElement("details", { className: "rw-catalog", open: catalog5, onToggle: toggleCatalog }, /* @__PURE__ */ react_default.createElement("summary", null, "其他报表"), catalog5 && (catalogBasis ? /* @__PURE__ */ react_default.createElement(
@@ -31708,6 +32171,7 @@
       initialResourceView = admitResourceView(initialContext.resourceView);
       initialDetailView = admitDetailView(initialContext.detailView);
     } catch (error) {
+      pendingViewFocus = null;
       return /* @__PURE__ */ react_default.createElement("section", { className: "rw-workbench" }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, props.mode === "review" ? "执行复盘" : "报表中心"), /* @__PURE__ */ react_default.createElement(ErrorBox, { error }));
     }
     return /* @__PURE__ */ react_default.createElement(
@@ -39555,8 +40019,8 @@
     task,
     segmentIndex,
     baselineItem = null,
-    reveal = 0,
-    revealOnMount = true,
+    reveal,
+    onRevealed,
     isStacked,
     onClose,
     onRelated,
@@ -39566,13 +40030,18 @@
     const seg = task && segmentIndex != null && task.occupied_segments[segmentIndex];
     const compact = !!onCollapse, execution = task && task.execution_at_generation;
     const routineUnreported = execution && execution.execution_state === "unreported" && ["complete", "incomplete"].includes(execution.data_quality);
-    const recordsCollapsible = compact || routineUnreported, RecordSection = recordsCollapsible ? "details" : "section", RecordHeading = recordsCollapsible ? "summary" : "h4", panel = react_default.useRef(null), bodyRef = react_default.useRef(null);
+    const recordsCollapsible = compact || routineUnreported, RecordSection = recordsCollapsible ? "details" : "section", RecordHeading = recordsCollapsible ? "summary" : "h4", panel = react_default.useRef(null), heading = react_default.useRef(null), bodyRef = react_default.useRef(null);
     const selectionKey = task ? "task:" + (task.row_ref || task.operation_ref) + ":" + (segmentIndex == null ? "" : segmentIndex) : baselineItem ? "base:" + baselineItem.comparison.operation_ref + ":" + (baselineItem.segIndex == null ? "" : baselineItem.segIndex) : "";
     react_default.useEffect(() => {
-      if (panel.current && (reveal > 0 || compact && revealOnMount && isStacked())) {
+      if (!reveal || !panel.current) return;
+      if (reveal.focusHeading) {
+        if (heading.current) heading.current.focus({ preventScroll: true });
+        panel.current.scrollIntoView({ block: "start", inline: "nearest" });
+      } else if (compact && isStacked()) {
         panel.current.scrollIntoView({ block: "nearest" });
       }
-    }, [compact, reveal, revealOnMount]);
+      onRevealed();
+    }, [compact, reveal]);
     const shownSelection = react_default.useRef("");
     react_default.useEffect(() => {
       const previous2 = shownSelection.current;
@@ -39661,7 +40130,7 @@
         id: compact ? "candidate-gantt-detail" : void 0,
         "aria-label": data.reference ? "正式归档工序详情" : "候选工序详情"
       },
-      /* @__PURE__ */ react_default.createElement("header", { className: compact ? "wb-gantt-detail-header" : "rc-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, baseRow ? "原安排详情（只读）" : "工序详情"), compact ? /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: onCollapse }) : (task || baseRow) && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭工序详情", onClick: onClose })),
+      /* @__PURE__ */ react_default.createElement("header", { className: compact ? "wb-gantt-detail-header" : "rc-heading" }, /* @__PURE__ */ react_default.createElement("h3", { ref: heading, tabIndex: -1 }, baseRow ? "原安排详情（只读）" : "工序详情"), compact ? /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: onCollapse }) : (task || baseRow) && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭工序详情", onClick: onClose })),
       /* @__PURE__ */ react_default.createElement(
         "div",
         {
@@ -46715,6 +47184,7 @@
     delete value6.operation_ref;
     delete value6.selected_row_ref;
     delete value6.selected_segment_index;
+    delete value6.details_open;
     ["reference_candidate_ref", "range_start", "range_end"].forEach((key3) => delete value6[key3]);
     if (data.scope.comparison_mode === "candidates" && data.scope.reference_state === "available")
       value6.reference_candidate_ref = data.scope.reference.candidate_ref;
@@ -47776,7 +48246,14 @@
       const operationRef = ref48(initialContext.operation_ref) ? initialContext.operation_ref : null;
       if (!rowRef && !operationRef) return null;
       const segment = rowRef && Number.isSafeInteger(initialContext.selected_segment_index) && initialContext.selected_segment_index >= 0 ? initialContext.selected_segment_index : null;
-      return { rowRef, segment, operationRef, revealPage: pageLocate.locateBoard, crossPage: pageLocate.locateBoard };
+      return {
+        rowRef,
+        segment,
+        operationRef,
+        revealPage: pageLocate.locateBoard,
+        crossPage: pageLocate.locateBoard,
+        fromInitial: true
+      };
     });
     const detailTabs = view2 === "delay" || isReference ? taskTabs : candidateTabs;
     const [tab, setTab] = react_default.useState(
@@ -47784,16 +48261,22 @@
     ), [revision, refresh2] = react_default.useReducer((v) => v + 1, 0);
     const [analysisPaused, setAnalysisPaused] = react_default.useState(false), [historyPaused, setHistoryPaused] = react_default.useState(false);
     const [detailsOpen, setDetailsOpen] = react_default.useState(
-      view2 === "gantt" && (ref48(initialContext.operation_ref) || ref48(initialContext.selected_row_ref))
+      view2 === "gantt" && (ref48(initialContext.operation_ref) || ref48(initialContext.selected_row_ref)) && initialContext.details_open !== false
     );
-    const [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(() => !pageLocate.locateBoard);
     const [pendingDetailReveal, setPendingDetailReveal] = react_default.useState(false);
-    const [detailReveal, setDetailReveal] = react_default.useState(0), [locateRequest, setLocateRequest] = react_default.useState(null);
+    const [detailReveal, setDetailReveal] = react_default.useState(null), [locateRequest, setLocateRequest] = react_default.useState(null);
     const locateSeqRef = react_default.useRef(0);
+    const workspaceRef = react_default.useRef(null);
+    const detailOpenerRef = react_default.useRef(null);
+    const pendingReturnFocusRef = react_default.useRef(null);
     const detailsToggle = react_default.useRef(null);
     const candidateMain = react_default.useRef(null), isDetailStacked = useDetailStack(candidateMain, ".wb-gantt-detail-layout");
     function resetScope() {
       if (Object.keys(scope12).length) pageLocate.unlockSidebar();
+      detailOpenerRef.current = null;
+      pendingReturnFocusRef.current = null;
+      setPendingDetailReveal(false);
+      setDetailReveal(null);
       setScope({});
       setRange({ start: "", end: "" });
       setRangeError(null);
@@ -47928,6 +48411,7 @@
     }
     function search(value6) {
       if (value6 !== query2) pageLocate.unlockSidebar();
+      if (pendingTarget && !pendingTarget.fromInitial) setPendingTarget(null);
       setQuery(value6);
     }
     function consumeLocate(seq) {
@@ -47941,7 +48425,7 @@
     react_default.useEffect(() => {
       if (!pendingDetailReveal || !pageLocate.scrollRestored) return;
       setPendingDetailReveal(false);
-      setDetailRevealOnMount(true);
+      setDetailReveal({ focusHeading: false });
     }, [pendingDetailReveal, pageLocate.scrollRestored]);
     function targetInWindow(fact, focus, seg) {
       return Boolean(
@@ -47969,7 +48453,8 @@
         setPendingTarget(null);
         setRangeError(null);
         if (taskVisible) {
-          if (!pendingTarget.revealPage) setDetailsOpen(true);
+          if (!pendingTarget.revealPage && (!pendingTarget.fromInitial || initialContext.details_open !== false))
+            setDetailsOpen(true);
           locateCandidate(taskFact2.task.row_ref, targetSegment, {
             revealPage: pendingTarget.revealPage,
             crossPage: pendingTarget.crossPage,
@@ -47978,13 +48463,13 @@
         } else {
           relaxFiltersForFact(unplannedFact, true, null, pendingFocus);
           setTab("unplanned");
-          setDetailsOpen(true);
+          if (!pendingTarget.fromInitial || initialContext.details_open !== false) setDetailsOpen(true);
           if (pendingTarget.crossPage) {
             pageLocate.consumeLocateBoard();
-            if (pageLocate.scrollRestored) setDetailRevealOnMount(true);
+            if (pageLocate.scrollRestored) setDetailReveal({ focusHeading: false });
             else setPendingDetailReveal(true);
-          } else {
-            setDetailRevealOnMount(true);
+          } else if (!pendingTarget.fromInitial) {
+            setDetailReveal({ focusHeading: false });
           }
         }
       } else if (pendingTarget.expandRangeIfOutside && !rangeSide.readsAll && !isReference) {
@@ -48023,7 +48508,8 @@
       "selected_segment_index",
       "operation_ref",
       "resource_kind",
-      "resource_ref"
+      "resource_ref",
+      "details_open"
     ])
       delete remembered[key3];
     Object.assign(
@@ -48035,7 +48521,8 @@
         ...chosen.row_ref ? {
           selected_row_ref: chosen.row_ref,
           ...chosenSegment !== null ? { selected_segment_index: chosenSegment } : {}
-        } : {}
+        } : {},
+        ...view2 === "gantt" && !detailsOpen ? { details_open: false } : {}
       } : {}
     );
     for (const key3 of Object.keys(remembered)) if (remembered[key3] === void 0) delete remembered[key3];
@@ -48044,6 +48531,10 @@
     function choose(candidate) {
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
       pageLocate.unlockSidebar();
+      detailOpenerRef.current = null;
+      pendingReturnFocusRef.current = null;
+      setPendingDetailReveal(false);
+      setDetailReveal(null);
       setCandidateRef(candidate.candidate_ref);
       setResourceFocus(null);
       setScope({});
@@ -48053,7 +48544,6 @@
       setSelected(null);
       setBaselineSelected(null);
       setLocateRequest(null);
-      setPendingDetailReveal(false);
       rawBaseline.toggle(false);
       setChangedOnly(false);
       setPendingTarget(null);
@@ -48061,6 +48551,8 @@
       setHistoryPaused(false);
     }
     function select(task, segment = null, openDetails = true) {
+      detailOpenerRef.current = null;
+      setPendingDetailReveal(false);
       setSelected(task ? { task, result, segment } : null);
       if (task) {
         setBaselineSelected(null);
@@ -48068,11 +48560,15 @@
         setRangeError(null);
       }
       if (task && openDetails) {
-        setDetailRevealOnMount(true);
         setDetailsOpen(true);
+        setDetailReveal({ focusHeading: false });
+      } else {
+        setDetailReveal(null);
       }
     }
     function selectBaseline(item, openDetails = true, { locate: locate3 = false } = {}) {
+      detailOpenerRef.current = null;
+      setPendingDetailReveal(false);
       setBaselineSelected(item ? { item, result, baselineResult: baseline3.result } : null);
       if (item) {
         setSelected(null);
@@ -48080,8 +48576,10 @@
         setRangeError(null);
       }
       if (item && openDetails) {
-        setDetailRevealOnMount(true);
         setDetailsOpen(true);
+        setDetailReveal({ focusHeading: false });
+      } else {
+        setDetailReveal(null);
       }
       if (item && locate3 && item.segment) {
         requestLocate("baseline", item.segment.row_ref, item.segIndex, { revealPage: false });
@@ -48092,9 +48590,41 @@
       setTab(value6);
     }
     function collapseDetails() {
+      pendingReturnFocusRef.current = { opener: detailOpenerRef.current, fallbackToToggle: true };
+      detailOpenerRef.current = null;
+      setPendingDetailReveal(false);
+      setDetailReveal(null);
       setDetailsOpen(false);
-      detailsToggle.current.focus();
     }
+    react_default.useLayoutEffect(() => {
+      const req = pendingReturnFocusRef.current;
+      if (!req) return;
+      pendingReturnFocusRef.current = null;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const opener = req.opener;
+      let target5 = null;
+      if (opener && opener.node && opener.node.isConnected && !opener.node.disabled && opener.node.getClientRects().length > 0) {
+        target5 = opener.node;
+      } else if (opener && workspaceRef.current) {
+        const sel = opener.rowRef ? '[data-candidate-task-list] [data-row-ref="' + opener.rowRef + '"] button:not(:disabled)' : '[data-candidate-task-list] [data-operation-ref="' + opener.operationRef + '"] button:not(:disabled)';
+        const candidate = workspaceRef.current.querySelector(sel);
+        if (candidate && candidate.getClientRects().length > 0) target5 = candidate;
+      }
+      if (!target5 && req.fallbackToToggle && detailsToggle.current && detailsToggle.current.isConnected) {
+        target5 = detailsToggle.current;
+      }
+      if (target5) {
+        target5.focus({ preventScroll: true });
+        const scroller = target5.closest(".page-content");
+        if (scroller) {
+          const rect = target5.getBoundingClientRect();
+          const bounds2 = scroller.getBoundingClientRect();
+          if (rect.top < bounds2.top || rect.bottom > bounds2.bottom) {
+            target5.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
+        }
+      }
+    }, [detailsOpen, chosen, chosenBaseline]);
     function lastOperation(task, nextFocus, segIndex = null) {
       const targetSeg = Number.isInteger(segIndex) && segIndex >= 0 ? segIndex : null;
       const fact = prepared.taskIndex.get(task.row_ref);
@@ -48131,6 +48661,9 @@
         const nextScope = { ...scope12 };
         delete nextScope.batch_ref;
         pageLocate.unlockSidebar();
+        detailOpenerRef.current = null;
+        setPendingDetailReveal(false);
+        setDetailReveal(null);
         setScope(nextScope);
         setRangeError(null);
         setSelected(null);
@@ -48178,6 +48711,10 @@
       onNavigate(target5.view, { ...ctx, return_to: back }, target5.locate_board ? { locateBoard: true } : void 0);
     }
     function reload() {
+      detailOpenerRef.current = null;
+      pendingReturnFocusRef.current = null;
+      setPendingDetailReveal(false);
+      setDetailReveal(null);
       setSelected(null);
       setBaselineSelected(null);
       setLocateRequest(null);
@@ -48193,6 +48730,9 @@
         RunCandidateAPI_default.checkRange({ range_start, range_end });
         if (range_start !== scope12.range_start || range_end !== scope12.range_end) pageLocate.unlockSidebar();
         if (!isReference) setPendingTarget(null);
+        detailOpenerRef.current = null;
+        setPendingDetailReveal(false);
+        setDetailReveal(null);
         setScope({ ...scope12, range_start, range_end });
         setRangeError(null);
         setSelected(null);
@@ -48205,7 +48745,7 @@
     const historyError = tab === "history" && !historyPaused ? historyRead.error : null;
     const scopeRange = timeScope.range_start ? F.rangeWithTitle(timeScope.range_start, timeScope.range_end) : null;
     const rangeLabel = scopeRange ? { text: scopeRange.text, title: scopeRange.title + "（不含结束时刻）" } : rangeSide.unscoped;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana run-candidate-workspace", "data-run-candidate-workspace": true }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, isReference ? "排产时的正式计划甘特" : view2 === "delay" ? "候选交付风险" : view2 === "gantt" ? "候选甘特" : "候选排产结果"), /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading scheduling-page-tools" }, navigation2, /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-nav" }, (comparison || initialContext.reference_candidate_ref || initialContext.comparison_mode) && /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { ref: workspaceRef, className: "plana run-candidate-workspace", "data-run-candidate-workspace": true }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, isReference ? "排产时的正式计划甘特" : view2 === "delay" ? "候选交付风险" : view2 === "gantt" ? "候选甘特" : "候选排产结果"), /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading scheduling-page-tools" }, navigation2, /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-nav" }, (comparison || initialContext.reference_candidate_ref || initialContext.comparison_mode) && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "chevron-left",
@@ -48352,7 +48892,9 @@
                   "aria-expanded": detailsOpen,
                   "aria-controls": detailsOpen ? "candidate-gantt-detail" : void 0,
                   onClick: () => {
-                    if (!detailsOpen) setDetailRevealOnMount(true);
+                    detailOpenerRef.current = null;
+                    setPendingDetailReveal(false);
+                    setDetailReveal(!detailsOpen ? { focusHeading: false } : null);
                     setDetailsOpen(!detailsOpen);
                   }
                 },
@@ -48368,11 +48910,15 @@
               data: shown,
               prepared,
               reveal: detailReveal,
-              revealOnMount: detailRevealOnMount,
+              onRevealed: () => setDetailReveal(null),
               isStacked: isDetailStacked,
               onRelated: (taskRef) => lastOperation({ row_ref: taskRef }),
               onCollapse: view2 === "gantt" ? collapseDetails : void 0,
               onClose: () => {
+                pendingReturnFocusRef.current = { opener: detailOpenerRef.current, fallbackToToggle: false };
+                detailOpenerRef.current = null;
+                setPendingDetailReveal(false);
+                setDetailReveal(null);
                 setSelected(null);
                 setBaselineSelected(null);
               }
@@ -48424,9 +48970,15 @@
         selected: chosen,
         busy: !live,
         onDetails: (task) => {
+          const active3 = document.activeElement;
+          const openerNode = active3 && active3.closest && active3.closest("[data-candidate-task-list]") ? active3 : null;
           select(task, null);
-          setDetailsOpen(true);
-          setDetailReveal((n) => n + 1);
+          detailOpenerRef.current = {
+            node: openerNode,
+            rowRef: task.row_ref || null,
+            operationRef: task.operation_ref
+          };
+          setDetailReveal({ focusHeading: true });
           if (tab === "tasks") locateByUser(task.row_ref, null, { revealPage: false });
         },
         planned: tab === "tasks",
@@ -50214,7 +50766,7 @@
 
   // frontend/workbench/app/PlanNavigation.js
   function accept2(context4) {
-    if (resource_contract_default.own(context4, "follow_latest") && context4.follow_latest !== true || resource_contract_default.own(context4, "plan_pinned") && context4.plan_pinned !== true || resource_contract_default.own(context4, "selected_task_ref") && !ref48(context4.selected_task_ref) || resource_contract_default.own(context4, "selected_batch_ref") && !ref48(context4.selected_batch_ref) || resource_contract_default.own(context4, "selected_task_side") && !["current", "before"].includes(context4.selected_task_side) || resource_contract_default.own(context4, "selected_segment_index") && !(Number.isSafeInteger(context4.selected_segment_index) && context4.selected_segment_index >= 0) || resource_contract_default.own(context4, "gantt_mode") && !["machine", "operator", "batch"].includes(context4.gantt_mode) || resource_contract_default.own(context4, "resource_kind") && !["machine", "operator"].includes(context4.resource_kind) || resource_contract_default.own(context4, "resource_ref") && !ref48(context4.resource_ref))
+    if (resource_contract_default.own(context4, "follow_latest") && context4.follow_latest !== true || resource_contract_default.own(context4, "plan_pinned") && context4.plan_pinned !== true || resource_contract_default.own(context4, "selected_task_ref") && !ref48(context4.selected_task_ref) || resource_contract_default.own(context4, "selected_batch_ref") && !ref48(context4.selected_batch_ref) || resource_contract_default.own(context4, "selected_task_side") && !["current", "before"].includes(context4.selected_task_side) || resource_contract_default.own(context4, "selected_segment_index") && !(Number.isSafeInteger(context4.selected_segment_index) && context4.selected_segment_index >= 0) || resource_contract_default.own(context4, "gantt_mode") && !["machine", "operator", "batch"].includes(context4.gantt_mode) || resource_contract_default.own(context4, "resource_kind") && !["machine", "operator"].includes(context4.resource_kind) || resource_contract_default.own(context4, "resource_ref") && !ref48(context4.resource_ref) || resource_contract_default.own(context4, "details_open") && typeof context4.details_open !== "boolean")
       throw failure("打开计划的定位信息无效，请从来源页面重新打开。");
     return context4;
   }
@@ -50825,6 +51377,7 @@
 
   // frontend/workbench/app/DecisionHistoryWorkspace.jsx
   var clearEventFilters = { date_from: null, date_to: null, state: "all", page: 1 };
+  var OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup';
   function ErrorBox5({ error }) {
     if (!error) return null;
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, error.code === "snapshot_stale" && /* @__PURE__ */ react_default.createElement("strong", null, "历史记录已更新。"), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: "历史记录读取失败，请重试。" }));
@@ -51036,8 +51589,8 @@
       if (next !== null) {
         event.preventDefault();
         const entry = data.entries[next];
-        onSelect(entry, false);
         frame.current.querySelector('[data-dh-row-choice="' + entry.entry_ref + '"]').focus();
+        onSelect(entry, false);
       }
     }
     return /* @__PURE__ */ react_default.createElement(
@@ -51207,7 +51760,24 @@
   function Session2({ start, pageContext: pageContext2, navigation: navigation2, onNavigate, renderTopics }) {
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
     const [query2, setQuery] = react_default.useState(start.query), [metricKey, setMetricKey] = react_default.useState(start.metric_key), [revision, refresh2] = react_default.useReducer((value6) => value6 + 1, 0), [paused, setPaused] = react_default.useState(false), [conditionsOpen, setConditionsOpen] = react_default.useState(false), [missingOpen, setMissingOpen] = react_default.useState(false);
-    const workspace4 = react_default.useRef(null), pendingFocus = react_default.useRef(null), lastDefs = react_default.useRef([]);
+    const workspace4 = react_default.useRef(null), pendingFocus = react_default.useRef(null), pendingFocusCleanup = react_default.useRef(null), lastDefs = react_default.useRef([]);
+    function clearPendingFocus() {
+      pendingFocus.current = null;
+      if (pendingFocusCleanup.current) {
+        pendingFocusCleanup.current();
+        pendingFocusCleanup.current = null;
+      }
+    }
+    function armPendingFocus(intent) {
+      clearPendingFocus();
+      const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      pendingFocus.current = intent;
+      pendingFocusCleanup.current = watchUserInterrupt(
+        clearPendingFocus,
+        (target5) => Boolean(opener && (target5 === opener || opener.contains(target5)))
+      );
+    }
+    react_default.useEffect(() => clearPendingFocus, []);
     const serialized = JSON.stringify(query2);
     const read16 = useQuery((signal) => DecisionHistoryAPI_default.read(query2, signal), [serialized, revision, paused], {
       enabled: !paused,
@@ -51233,8 +51803,16 @@
     if (result !== null) settled.current = historyContext;
     const shownEntryRef = displayData && displayData.selection.entry ? displayData.selection.entry.entry_ref : null;
     react_default.useLayoutEffect(() => {
+      if (read16.error) {
+        clearPendingFocus();
+        return;
+      }
       const intent = pendingFocus.current;
       if (!data || !intent || !workspace4.current) return;
+      if (document.querySelector(OVERLAY_SELECTOR)) {
+        clearPendingFocus();
+        return;
+      }
       if (intent.source === "chart") {
         workspace4.current.querySelectorAll(".dh-chart-series[data-metric-unit]").forEach((series) => {
           const saved = intent.scrolls.find((value6) => value6.unit === series.getAttribute("data-metric-unit"));
@@ -51252,49 +51830,50 @@
       if (target5) {
         target5.focus({ preventScroll: true });
         if (intent.reveal) target5.scrollIntoView({ block: "start" });
-        pendingFocus.current = null;
       }
-    }, [result, read16.loading]);
-    function apply(next) {
+      clearPendingFocus();
+    }, [result, read16.loading, read16.error]);
+    function apply(next, { keepFocus = false } = {}) {
       const value6 = DecisionHistoryAPI_default.scope(next);
+      if (!keepFocus) clearPendingFocus();
       unlockSidebar();
       if (value6.timeline !== query2.timeline || value6.page !== query2.page || value6.size !== query2.size || !value6.metric_keys.includes(metricKey)) {
         setMissingOpen(false);
-        if (pendingFocus.current && pendingFocus.current.source === "chart") pendingFocus.current = null;
       }
       if (value6.selected_entry_ref !== query2.selected_entry_ref || value6.reference_run_ref !== query2.reference_run_ref) {
         setConditionsOpen(false);
-        if (pendingFocus.current && pendingFocus.current.source === "conditions") pendingFocus.current = null;
       }
       setPaused(false);
       setQuery(value6);
       if (!value6.metric_keys.includes(metricKey)) setMetricKey(value6.metric_keys[0]);
       refresh2();
     }
-    function change(patch, paging = false) {
+    function change(patch, paging = false, { keepFocus = false } = {}) {
+      let keep = keepFocus;
       if (paging && ("condition_page" in patch || "condition_size" in patch)) {
         const trigger = document.activeElement;
-        pendingFocus.current = {
+        armPendingFocus({
           source: "conditions",
           label: trigger && trigger.getAttribute("aria-label"),
           reveal: false
-        };
+        });
+        keep = true;
       }
-      apply({ ...query2, ...patch });
+      apply({ ...query2, ...patch }, { keepFocus: keep });
     }
     function chooseMetric(key3) {
       if (key3 === metricKey) return;
       unlockSidebar();
       setMissingOpen(false);
-      if (pendingFocus.current && pendingFocus.current.source === "chart") pendingFocus.current = null;
       setMetricKey(key3);
     }
     function reload() {
+      clearPendingFocus();
       setPaused(false);
       refresh2();
     }
     function select(entry, source4, reveal = false) {
-      pendingFocus.current = {
+      armPendingFocus({
         source: source4,
         entryRef: entry.entry_ref,
         reveal,
@@ -51304,21 +51883,25 @@
             left: series.querySelector(".dh-chart-scroll").scrollLeft
           })) : []
         } : {}
-      };
-      change({ selected_entry_ref: entry.entry_ref, condition_page: 1 });
+      });
+      change({ selected_entry_ref: entry.entry_ref, condition_page: 1 }, false, { keepFocus: true });
     }
     function reference(entry) {
-      pendingFocus.current = { source: "detail", reveal: true };
-      change({
-        reference_run_ref: entry.identity.run_ref,
-        selected_entry_ref: query2.selected_entry_ref === "run:" + entry.identity.run_ref ? null : query2.selected_entry_ref,
-        comparison: "same_conditions",
-        condition_page: 1
-      });
+      armPendingFocus({ source: "detail", reveal: true });
+      change(
+        {
+          reference_run_ref: entry.identity.run_ref,
+          selected_entry_ref: query2.selected_entry_ref === "run:" + entry.identity.run_ref ? null : query2.selected_entry_ref,
+          comparison: "same_conditions",
+          condition_page: 1
+        },
+        false,
+        { keepFocus: true }
+      );
     }
     function endComparison() {
-      pendingFocus.current = { source: "detail", reveal: false };
-      change({ reference_run_ref: null, comparison: "observed" });
+      armPendingFocus({ source: "detail", reveal: false });
+      change({ reference_run_ref: null, comparison: "observed" }, false, { keepFocus: true });
     }
     function open(target5) {
       if (target5.enabled)
@@ -51342,7 +51925,16 @@
           busy: locked,
           onRefresh: reload
         }
-      ), /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "refresh-cw", disabled: read16.loading, "aria-label": "刷新历史走势", onClick: reload }), read16.loading && displayData && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "正在更新历史走势…"), read16.loading && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { onClick: () => setPaused(true) }, "取消读取"))),
+      ), /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "refresh-cw", disabled: read16.loading, "aria-label": "刷新历史走势", onClick: reload }), read16.loading && displayData && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "正在更新历史走势…"), read16.loading && /* @__PURE__ */ react_default.createElement(
+        ResourceControls_default.Button,
+        {
+          onClick: () => {
+            clearPendingFocus();
+            setPaused(true);
+          }
+        },
+        "取消读取"
+      ))),
       renderTopics(settled.current),
       /* @__PURE__ */ react_default.createElement("div", { id: "dh-history-content", role: "tabpanel", "aria-labelledby": "dh-topic-decision_history" }, /* @__PURE__ */ react_default.createElement(Filters4, { query: query2, busy: read16.loading, onApply: apply }), /* @__PURE__ */ react_default.createElement(ErrorBox5, { error: read16.error }), read16.error && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "refresh-cw", onClick: reload }, "刷新当前条件"), paused && /* @__PURE__ */ react_default.createElement("div", { className: "dh-notice", role: "status" }, "读取已取消。", /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { onClick: reload }, "继续读取")), /* @__PURE__ */ react_default.createElement(
         MetricControls,
@@ -51830,6 +52422,7 @@
     onCollapse,
     compact,
     revealOnMount,
+    onRevealed,
     isStacked,
     renderTrial,
     onField,
@@ -51888,10 +52481,12 @@
     const panel = react_default.useRef(null), bodyRef = react_default.useRef(null);
     const selectionKey = task ? task.task_ref + ":" + (selected.before ? "before" : "current") : "";
     react_default.useEffect(() => {
-      if (revealOnMount && isStacked()) {
+      if (!revealOnMount) return;
+      if (isStacked()) {
         panel.current.focus({ preventScroll: true });
         panel.current.scrollIntoView({ block: "nearest" });
       }
+      onRevealed();
     }, [revealOnMount]);
     const shownSelection = react_default.useRef("");
     react_default.useEffect(() => {
@@ -52564,11 +53159,9 @@
     const [projectionPage, setProjectionPage] = react_default.useState(initialContext.projection_page || 0);
     const [relatedTarget, setRelatedTarget] = react_default.useState(null);
     const [detailsOpen, setDetailsOpen] = react_default.useState(
-      initialContext.selected_task_ref !== void 0 || initialContext.selected_batch_ref !== void 0
+      (initialContext.selected_task_ref !== void 0 || initialContext.selected_batch_ref !== void 0) && initialContext.details_open !== false
     );
-    const [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(
-      () => view2 === "gantt" && !pageLocate.locateBoard
-    );
+    const [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(false);
     const detailsToggle = react_default.useRef(null);
     const planMain = react_default.useRef(null), isDetailStacked = useDetailStack(planMain, ".plan-main");
     const initialFocus = react_default.useRef(
@@ -52782,7 +53375,8 @@
       "selected_segment_index",
       "selected_batch_ref",
       "resource_kind",
-      "resource_ref"
+      "resource_ref",
+      "details_open"
     ])
       delete pageState[key3];
     Object.assign(pageState, scope12);
@@ -52790,13 +53384,15 @@
       ...pageState,
       selected_task_ref: chosen.task.task_ref,
       selected_task_side: chosen.before ? "before" : "current",
-      ...chosen.segIndex !== null ? { selected_segment_index: chosen.segIndex } : {}
+      ...chosen.segIndex !== null ? { selected_segment_index: chosen.segIndex } : {},
+      ...!detailsOpen ? { details_open: false } : {}
     } : pendingBaselineFocus ? {
       ...pageState,
       selected_task_ref: initialFocus.current.ref,
       selected_task_side: initialFocus.current.side,
       ...initialFocus.current.segIndex !== void 0 ? { selected_segment_index: initialFocus.current.segIndex } : {},
-      ...initialFocus.current.resource !== void 0 ? { resource_kind: initialFocus.current.resource.kind, resource_ref: initialFocus.current.resource.ref } : {}
+      ...initialFocus.current.resource !== void 0 ? { resource_kind: initialFocus.current.resource.kind, resource_ref: initialFocus.current.resource.ref } : {},
+      ...!detailsOpen ? { details_open: false } : {}
     } : pageState;
     const settled = Boolean(data && !read16.loading && !read16.error && !paused && !capacityStale);
     const hasSettledRef = react_default.useRef(false);
@@ -52828,12 +53424,14 @@
       setPaused(false);
       setSelected(null);
       setRelatedTarget(null);
+      setDetailRevealOnMount(false);
       if (!hasExplicitPlan) catalog5.refresh();
       if (planRef) read16.reload();
     }
     function cancelRead() {
       setPaused(true);
       setRelatedTarget(null);
+      setDetailRevealOnMount(false);
     }
     function userEdit() {
       if (!hasExplicitPlan || pinned) pageLocate.unlockSidebar();
@@ -52845,6 +53443,7 @@
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
       setSelected(task ? { task, before, result: displayResult, segIndex, ...locate3 ? { locate: true } : {} } : null);
       if (task && openDetails) openInspector();
+      else if (!task) setDetailRevealOnMount(false);
     }
     function selectBatch(batchRef, { updateQuery, locate: locate3 }) {
       const risk2 = displayData.projections.delivery_risks.items.find((row) => row.batch_ref === batchRef);
@@ -52950,6 +53549,7 @@
       setDetailsOpen(true);
     }
     function collapseDetails() {
+      setDetailRevealOnMount(false);
       setDetailsOpen(false);
       detailsToggle.current.focus();
     }
@@ -52973,6 +53573,7 @@
       setLocateError(null);
       setPaused(false);
       setSelected(null);
+      setDetailRevealOnMount(false);
       read16.reload();
     }
     function selectRelated(ref) {
@@ -53055,6 +53656,7 @@
         onCollapse: collapseDetails,
         compact: view2 === "gantt",
         revealOnMount: detailRevealOnMount,
+        onRevealed: () => setDetailRevealOnMount(false),
         isStacked: isDetailStacked,
         renderTrial: trial,
         onField: openField,
@@ -53193,6 +53795,7 @@
             query: query2,
             onQuery: (value6) => {
               userEdit();
+              if (relatedTarget) setRelatedTarget(null);
               setQuery(value6);
             },
             onRelaxQuery: () => setQuery(""),
@@ -53250,7 +53853,8 @@
     "selected_segment_index",
     "selected_batch_ref",
     "resource_kind",
-    "resource_ref"
+    "resource_ref",
+    "details_open"
   ];
   function WorkspacePage(props) {
     const { initialContext } = props;
@@ -54338,20 +54942,27 @@
     onDownload,
     downloadBusy,
     downloadDisabled,
-    onClose
+    onClose,
+    autoFocus = false,
+    onFocused
   }) {
-    const ref = react_default.useRef(null);
+    const ref = react_default.useRef(null), focused = react_default.useRef(onFocused);
+    focused.current = onFocused;
     const file = kind2 === "backups" && row.record_kind === "backup_file", event = kind2 === "backups" && !file;
     const rowStale = file && !reason3 ? staleReason(row) : "";
     const restoreReason = file ? reason3 || rowStale || SystemMaintenanceAPI_default.blocked(data, "restore") : "", deleteReason = file ? reason3 || rowStale || SystemMaintenanceAPI_default.blocked(data, "delete") : "";
     const display6 = (value6) => value6 === sharedReason || value6 === rowStale ? "tooltip" : "inline";
-    react_default.useEffect(() => {
-      const previous2 = document.activeElement;
-      ref.current.focus();
-      return () => {
-        if (previous2 && previous2.isConnected) previous2.focus();
-      };
-    }, []);
+    react_default.useLayoutEffect(() => {
+      if (!autoFocus) return;
+      ref.current.focus({ preventScroll: true });
+      const pageContent = ref.current.closest(".page-content");
+      if (pageContent) {
+        const bounds2 = pageContent.getBoundingClientRect();
+        const rect = ref.current.getBoundingClientRect();
+        if (rect.top < bounds2.top || rect.bottom > bounds2.bottom) ref.current.scrollIntoView({ block: "nearest" });
+      }
+      if (focused.current) focused.current();
+    }, [row.key, autoFocus]);
     return /* @__PURE__ */ react_default.createElement(
       "section",
       {
@@ -54361,7 +54972,11 @@
         tabIndex: -1,
         ref,
         onKeyDown: (event2) => {
-          if (event2.key === "Escape") onClose();
+          if (event2.key !== "Escape" || event2.defaultPrevented || event2.target.closest('[data-wb-table-filter],.wb-control-popup,[role="dialog"]'))
+            return;
+          event2.preventDefault();
+          event2.stopPropagation();
+          onClose();
         }
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", { className: "sm-detail-title" }, kind2 === "logs" ? "日志详情" : file ? row.filename : row.summary), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭详情", onClick: onClose })),
@@ -54423,7 +55038,8 @@
     const [page, setPage] = react_default.useState(initialContext.page), [logWindowRef, setLogWindowRef] = react_default.useState(""), [refresh2, reload] = react_default.useReducer((value6) => value6 + 1, 0);
     const [selection4, setSelection] = react_default.useState(initialContext.selection), [confirm, setConfirm] = react_default.useState(null);
     const [filterError, setFilterError] = react_default.useState(null), [transfer, setTransfer] = react_default.useState(null), [importBusy, setImportBusy] = react_default.useState(false), [importError, setImportError] = react_default.useState(null), [importedFile, setImportedFile] = react_default.useState("");
-    const sectionRef = react_default.useRef(null), filterErrorRef = react_default.useRef(null), transferErrorRef = react_default.useRef(null), importInputRef = react_default.useRef(null);
+    const [detailFocus, setDetailFocus] = react_default.useState(false);
+    const sectionRef = react_default.useRef(null), filterErrorRef = react_default.useRef(null), transferErrorRef = react_default.useRef(null), importInputRef = react_default.useRef(null), detailOpenerRef = react_default.useRef(null);
     const transferSeq = react_default.useRef(0), transferController = react_default.useRef(null), importController = react_default.useRef(null), importBusyRef = react_default.useRef(false), alive = react_default.useRef(true);
     const queryParams = kind2 === "logs" ? { ...filters2, page, page_size: pageSize, ...logWindowRef ? { log_window_ref: logWindowRef } : {} } : { ...filters2, page, page_size: pageSize };
     const queryKey = JSON.stringify([kind2, filters2, page, pageSize, logWindowRef, revision, refresh2]);
@@ -54464,6 +55080,7 @@
       if (alive.current) setImportBusy(false);
     }
     function setSelected(row) {
+      if (!row) setDetailFocus(false);
       const nextBackupRef = row && kind2 === "backups" && row.record_kind === "backup_file" ? row.backup_ref : null;
       if (transfer && transfer.busy && transfer.backupRef !== null && transfer.backupRef !== nextBackupRef)
         abortTransfer();
@@ -54593,11 +55210,26 @@
       setImportError(null);
       setImportedFile("");
     }
-    function chooseRecord(row) {
+    function chooseRecord(row, trigger = null) {
       unlockSidebar();
       setImportError(null);
       setImportedFile("");
+      if (row) {
+        detailOpenerRef.current = trigger;
+        setDetailFocus(true);
+      } else {
+        setDetailFocus(false);
+      }
       setSelected(row);
+    }
+    function closeDetail() {
+      const previous2 = (detailOpenerRef.current && detailOpenerRef.current.isConnected ? detailOpenerRef.current : null) || sectionRef.current && sectionRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button');
+      detailOpenerRef.current = null;
+      chooseRecord(null);
+      queueMicrotask(() => {
+        if (previous2 && previous2.isConnected && !previous2.disabled && previous2.getClientRects().length && !document.querySelector('[role="dialog"][aria-modal="true"]'))
+          previous2.focus({ preventScroll: true });
+      });
     }
     function refreshList() {
       if (effectivePage !== 1 || selection4) unlockSidebar();
@@ -54761,9 +55393,9 @@
           className: "sm-record-row",
           "data-selected": row === selected,
           "data-record-kind": row.record_kind,
-          onClick: () => {
+          onClick: (event) => {
             command6.clearOutcome();
-            chooseRecord(row);
+            chooseRecord(row, event.currentTarget.querySelector(".wb-col-actions button"));
           }
         },
         /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("time", { className: "sm-time" }, row.time ? WorkbenchFormat_default.dateTime(row.time) : "时间未识别")),
@@ -54782,7 +55414,7 @@
             onClick: (event) => {
               event.stopPropagation();
               command6.clearOutcome();
-              chooseRecord(row);
+              chooseRecord(row, event.currentTarget);
             }
           }
         ))
@@ -54823,7 +55455,9 @@
           onDownload: downloadBackup2,
           downloadBusy,
           downloadDisabled: importBusy || transferStale,
-          onClose: () => chooseRecord(null)
+          autoFocus: detailFocus,
+          onFocused: () => setDetailFocus(false),
+          onClose: closeDetail
         }
       ),
       confirm && /* @__PURE__ */ react_default.createElement(
@@ -55980,6 +56614,8 @@
     if (v.kind !== void 0) check12(v.kind === (v.draft_ref ? "draft" : v.scenario_ref ? "scenario" : "base"));
     keys2.forEach((k) => k === "base" ? base4(v[k]) : check12(ref48(v[k])));
     if (v.scope !== void 0) scope11(v.scope);
+    if (Object.prototype.hasOwnProperty.call(v, "create_dismissed")) check12(typeof v.create_dismissed === "boolean");
+    if (Object.prototype.hasOwnProperty.call(v, "details_open")) check12(typeof v.details_open === "boolean");
     if (Object.prototype.hasOwnProperty.call(v, "task_origin")) {
       origin2(v.task_origin);
       check12(keys2.length === 1, "原任务定位只能指向原正式计划或指定草稿。");
@@ -58119,7 +58755,7 @@
         panel.current.scrollIntoView({ block: "nearest" });
       };
       inspectFocus.current = focus;
-      if (task && revealOnMount !== false) focus();
+      if (task && revealOnMount) focus();
       return () => {
         inspectFocus.current = null;
       };
@@ -60496,6 +61132,7 @@
       ), "确认放弃当前草稿"), /* @__PURE__ */ react_default.createElement(TrialControls_default.RefreshFeedback, { read: read16 }), /* @__PURE__ */ react_default.createElement(TrialControls_default.ErrorBox, { ref: feedbackRef, error: ownError }))
     );
   }
+  var OVERLAY_SELECTOR2 = '[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup';
   var canonicalTarget = (value6) => value6.scenario_ref ? { scenario_ref: value6.scenario_ref } : value6.draft_ref ? { draft_ref: value6.draft_ref } : {};
   var targetKeyOf = (value6) => value6.scenario_ref ? "scenario:" + value6.scenario_ref : value6.draft_ref ? "draft:" + value6.draft_ref : "";
   function Session5({ initialTarget, onNavigate, onReturn, renderAdoption, onTargetChange }) {
@@ -60525,7 +61162,8 @@
     }, []);
     const [target5, setTarget] = react_default.useState(() => canonicalTarget(initialTarget));
     const initialBase = initialTarget.base || null;
-    const [modal, setModal] = react_default.useState(initialTarget.base ? "create" : null), [revision, refresh2] = react_default.useReducer((n) => n + 1, 0);
+    const [createDismissed, setCreateDismissed] = react_default.useState(Boolean(initialTarget.create_dismissed));
+    const [modal, setModal] = react_default.useState(initialTarget.base && !initialTarget.create_dismissed ? "create" : null), [revision, refresh2] = react_default.useReducer((n) => n + 1, 0);
     const [createScope, setCreateScope] = react_default.useState(initialTarget.scope === void 0 ? {} : initialTarget.scope);
     const [createBase, setCreateBase] = react_default.useState(void 0);
     const [continuing, setContinuing] = react_default.useState(false);
@@ -60540,7 +61178,7 @@
     }
     react_default.useEffect(() => () => cancelContinue(false), []);
     const stored = react_default.useRef(null), [selected, setSelected] = react_default.useState(null), [selectedSide, setSelectedSide] = react_default.useState("current");
-    const [detailsOpen, setDetailsOpen] = react_default.useState(false), [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(true), [adoptions2, noteAdoption] = react_default.useReducer((n) => n + 1, 0);
+    const [detailsOpen, setDetailsOpen] = react_default.useState(false), [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(false), [adoptions2, noteAdoption] = react_default.useReducer((n) => n + 1, 0);
     const [ganttFocus, setGanttFocus] = react_default.useState(null), focusSeqRef = react_default.useRef(0);
     const inspectFocus = react_default.useRef(null), detailsToggle = react_default.useRef(null);
     const trialMain = react_default.useRef(null);
@@ -60548,10 +61186,36 @@
     const [error, setError] = react_default.useState(null), [notice, setNotice] = react_default.useState(""), [lastSavedScenario, setLastSavedScenario] = react_default.useState(null);
     const [directory, setDirectory] = react_default.useState(!initialTarget.draft_ref && !initialTarget.scenario_ref);
     const [origin3, setOrigin] = react_default.useState(initialTarget.task_origin || null), locatedOrigin = react_default.useRef(null);
-    const targetContext = (next, activeOrigin) => ({
+    const [originFocus, setOriginFocus] = react_default.useState(null);
+    const originFocusActiveRef = react_default.useRef(null);
+    const inSessionOpenDraftRef = react_default.useRef(null);
+    function armOriginFocus(draftRef) {
+      const ticket = { draftRef };
+      originFocusActiveRef.current = ticket;
+      inSessionOpenDraftRef.current = draftRef;
+      setOriginFocus(ticket);
+    }
+    function clearOriginFocus() {
+      originFocusActiveRef.current = null;
+      setOriginFocus((prev) => prev === null ? prev : null);
+    }
+    react_default.useEffect(() => {
+      if (!originFocus || originFocusActiveRef.current !== originFocus) return void 0;
+      const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      return watchUserInterrupt(
+        () => {
+          if (originFocusActiveRef.current === originFocus) clearOriginFocus();
+        },
+        (target6) => Boolean(opener && (target6 === opener || opener.contains(target6)))
+      );
+    }, [originFocus]);
+    const targetContext = (next, activeOrigin, { includeDetailsOpen = false } = {}) => ({
       ...next,
       ...initialTarget.return_to ? { return_to: initialTarget.return_to } : {},
-      ...activeOrigin && next.draft_ref ? { task_origin: activeOrigin } : {}
+      ...activeOrigin && next.draft_ref ? {
+        task_origin: activeOrigin,
+        ...includeDetailsOpen && !detailsOpen && (locatedOrigin.current === next.draft_ref || inSessionOpenDraftRef.current !== next.draft_ref && next.draft_ref === initialTarget.draft_ref && initialTarget.details_open === false) ? { details_open: false } : {}
+      } : {}
     });
     function notifyTarget(next, activeOrigin) {
       if (targetKeyOf(next) === targetKey) return;
@@ -60569,11 +61233,15 @@
       { enabled: !!key3 }
     );
     if (read16.result) stored.current = { key: targetKey, result: read16.result };
-    WorkbenchPageContext_default.useSnapshot(
-      key3 ? targetContext(target5, origin3) : initialTarget,
-      key3 ? Boolean(read16.result) : !initialTarget.base
-    );
     const result = read16.result || stored.current && stored.current.key === targetKey && stored.current.result, data = result && result.data;
+    const keepOriginHistoryWhileRefreshing = Boolean(
+      key3 && !isScenario && origin3 && stored.current && stored.current.key === targetKey
+    );
+    const snapshotValue = key3 ? targetContext(target5, origin3, { includeDetailsOpen: true }) : initialTarget.base && createDismissed ? { ...initialTarget, create_dismissed: true } : initialTarget;
+    const snapshotEnabled = key3 ? Boolean(read16.result) || keepOriginHistoryWhileRefreshing : !initialTarget.base || createDismissed;
+    WorkbenchPageContext_default.useSnapshot(snapshotValue, snapshotEnabled, {
+      publishSidebar: key3 ? Boolean(read16.result) : !initialTarget.base
+    });
     const viewPrefs = TrialViewState_default.useView(data);
     const currentBase = key3 ? read16.result && !read16.loading && !read16.error ? read16.result.data.base : null : initialBase;
     const originalTask = react_default.useMemo(() => {
@@ -60585,13 +61253,22 @@
       }
     }, [origin3, read16.result]);
     react_default.useEffect(() => {
+      if (read16.error) clearOriginFocus();
+    }, [read16.error]);
+    react_default.useEffect(() => {
       if (originalTask.task && locatedOrigin.current !== key3) {
+        const activeTicket = originFocusActiveRef.current;
+        const shouldFocus = Boolean(
+          activeTicket && activeTicket.draftRef === key3 && !document.querySelector(OVERLAY_SELECTOR2)
+        );
+        const isInSessionOpen = inSessionOpenDraftRef.current === key3;
+        clearOriginFocus();
         setSelected(originalTask.task.task_ref);
         setSelectedSide("current");
-        setDetailRevealOnMount(true);
-        setDetailsOpen(true);
+        setDetailRevealOnMount(shouldFocus);
+        setDetailsOpen(isInSessionOpen ? true : initialTarget.details_open !== false);
         locatedOrigin.current = key3;
-        requestBarFocus(originalTask.task.task_ref, "current", targetKey, { revealPage: false });
+        if (shouldFocus) requestBarFocus(originalTask.task.task_ref, "current", targetKey, { revealPage: false });
       }
     }, [originalTask.task, key3, targetKey]);
     WorkbenchCaption_default.useCaption(
@@ -60629,8 +61306,11 @@
         setSelected(null);
         setSelectedSide("current");
         setDetailsOpen(false);
+        setDetailRevealOnMount(false);
         setGanttFocus(null);
         locatedOrigin.current = null;
+        if (action === "create" && nextOrigin) armOriginFocus(d.draft_ref);
+        else clearOriginFocus();
         if (!keepOrigin) setOrigin(null);
       }
       refresh2();
@@ -60715,7 +61395,7 @@
     function toggleDetails() {
       if (commands.busy) return;
       if (detailsOpen) detailsToggle.current.focus();
-      setDetailRevealOnMount(true);
+      setDetailRevealOnMount(!detailsOpen);
       setDetailsOpen(!detailsOpen);
     }
     function focusGantt({ mode, groupId }) {
@@ -60747,8 +61427,11 @@
         setSelected(null);
         setSelectedSide("current");
         setDetailsOpen(false);
+        setDetailRevealOnMount(false);
         setGanttFocus(null);
         locatedOrigin.current = null;
+        if (next.draft_ref && nextOrigin) armOriginFocus(next.draft_ref);
+        else clearOriginFocus();
         setCreateBase(void 0);
         setNotice("");
         setLastSavedScenario(null);
@@ -61108,12 +61791,14 @@
           fixedBase: !!origin3 && createBase === void 0,
           onExisting: origin3 && createBase === void 0 ? () => {
             commands.clearRejection();
+            if (!key3 && initialTarget.base) setCreateDismissed(true);
             setModal(null);
             setDirectory(true);
           } : void 0,
           commands,
           onClose: () => {
             commands.clearRejection();
+            if (!key3 && initialTarget.base) setCreateDismissed(true);
             setCreateBase(void 0);
             setModal(null);
           }

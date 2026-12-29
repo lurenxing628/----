@@ -44,7 +44,9 @@ function admit(boot, target, context) {
       Object.keys(rule.excludes).every(
         (key) => !own(context, key) || !rule.excludes[key].some((other) => own(context, other)),
       ) &&
-      (!own(context, 'query') || isSearchText(context.query)),
+      (!own(context, 'query') || isSearchText(context.query)) &&
+      (!own(context, 'details_open') || typeof context.details_open === 'boolean') &&
+      (!own(context, 'create_dismissed') || typeof context.create_dismissed === 'boolean'),
   );
   if (!own(context, 'return_to')) return;
   const back = context.return_to;

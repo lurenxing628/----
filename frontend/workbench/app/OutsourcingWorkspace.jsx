@@ -93,6 +93,8 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction 
   const memory = WorkbenchHandlerMemory.useFormMemory();
   const [q, setQuery] = React.useState(() => ({ page: 1, size: 10, status: 'all' }));
   const [selected, setSelected] = React.useState(outsourcingRef || null);
+  const workspaceRef = React.useRef(null);
+  const returnFocusRef = React.useRef(null);
   const [dialog, setDialog] = React.useState(() =>
     batchRef && operationRef
       ? { item: null, initialTarget: { batch_ref: batchRef, operation_ref: operationRef } }
@@ -167,17 +169,50 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction 
     onSettled: finish,
   });
   function open(ref) {
+    returnFocusRef.current = null;
     command.clearRejection({ includeStale: true });
     setSelected(ref);
     setDialog(null);
   }
+  function closeRecords() {
+    returnFocusRef.current = selected;
+    setSelected(null);
+  }
+  React.useLayoutEffect(() => {
+    if (selected !== null || !returnFocusRef.current) return;
+    const targetRef = returnFocusRef.current;
+    returnFocusRef.current = null;
+    const root = workspaceRef.current;
+    if (!root) return;
+    const row = Array.from(root.querySelectorAll('tr[data-outsourcing-ref]')).find(
+      (node) => node.getAttribute('data-outsourcing-ref') === targetRef,
+    );
+    const button = row && row.querySelector('.wb-col-actions button');
+    if (!button || button.disabled || !button.getClientRects().length) return;
+    button.focus({ preventScroll: true });
+    const rect = button.getBoundingClientRect();
+    const page = button.closest('.page-content');
+    const pageBounds = page ? page.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const frame = button.closest('.wb-table-frame');
+    const frameBounds = frame ? frame.getBoundingClientRect() : null;
+    const outside = (bounds) => rect.top < bounds.top || rect.bottom > bounds.bottom;
+    if (outside(pageBounds) || (frameBounds && outside(frameBounds))) {
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [selected]);
   function edit(item) {
     command.clearRejection({ includeStale: true });
     setNotice(null);
     setDialog({ item, initialTarget: null });
   }
   return (
-    <section className="outsourcing-live" aria-label="外协登记" data-outsourcing-workspace data-ready={!!data}>
+    <section
+      ref={workspaceRef}
+      className="outsourcing-live"
+      aria-label="外协登记"
+      data-outsourcing-workspace
+      data-ready={!!data}
+    >
       <div className="os-heading">
         {backAction}
         <h3>外协发出与回厂登记</h3>
@@ -367,7 +402,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction 
           selected={selected}
           revision={revision}
           onEdit={edit}
-          onClose={() => setSelected(null)}
+          onClose={closeRecords}
           blocked={blocked}
         />
       )}

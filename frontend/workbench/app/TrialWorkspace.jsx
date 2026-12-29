@@ -6,6 +6,7 @@ import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
+import { watchUserInterrupt } from './shared/ui/user-interrupt.js';
 import A from './TrialAPI.js';
 import TrialCatalog from './TrialCatalog.jsx';
 import C from './TrialContract.js';
@@ -172,6 +173,7 @@ function Finish({ data, kind, commands, modalGuardOwner, read, editSession, onCl
     </U.Modal>
   );
 }
+const OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup';
 // 页面持有的打开目标只认草稿或方案身份；返回链与原任务定位由 targetContext 按当前状态拼回页面上下文。
 const canonicalTarget = (value) =>
   value.scenario_ref ? { scenario_ref: value.scenario_ref } : value.draft_ref ? { draft_ref: value.draft_ref } : {};
@@ -206,7 +208,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   }, []);
   const [target, setTarget] = React.useState(() => canonicalTarget(initialTarget));
   const initialBase = initialTarget.base || null;
-  const [modal, setModal] = React.useState(initialTarget.base ? 'create' : null),
+  const [createDismissed, setCreateDismissed] = React.useState(Boolean(initialTarget.create_dismissed));
+  const [modal, setModal] = React.useState(initialTarget.base && !initialTarget.create_dismissed ? 'create' : null),
     [revision, refresh] = React.useReducer((n) => n + 1, 0);
   // 导航带入原来源时，打开页面即弹的新增窗沿用来源页的显示范围；之后手动「新增试调」从空范围开始。
   const [createScope, setCreateScope] = React.useState(initialTarget.scope === undefined ? {} : initialTarget.scope);
@@ -226,7 +229,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     [selected, setSelected] = React.useState(null),
     [selectedSide, setSelectedSide] = React.useState('current');
   const [detailsOpen, setDetailsOpen] = React.useState(false),
-    [detailRevealOnMount, setDetailRevealOnMount] = React.useState(true),
+    [detailRevealOnMount, setDetailRevealOnMount] = React.useState(false),
     [adoptions, noteAdoption] = React.useReducer((n) => n + 1, 0);
   const [ganttFocus, setGanttFocus] = React.useState(null),
     focusSeqRef = React.useRef(0);
@@ -241,11 +244,46 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   const [directory, setDirectory] = React.useState(!initialTarget.draft_ref && !initialTarget.scenario_ref);
   const [origin, setOrigin] = React.useState(initialTarget.task_origin || null),
     locatedOrigin = React.useRef(null);
+  const [originFocus, setOriginFocus] = React.useState(null);
+  const originFocusActiveRef = React.useRef(null);
+  const inSessionOpenDraftRef = React.useRef(null);
+  function armOriginFocus(draftRef) {
+    const ticket = { draftRef };
+    originFocusActiveRef.current = ticket;
+    inSessionOpenDraftRef.current = draftRef;
+    setOriginFocus(ticket);
+  }
+  function clearOriginFocus() {
+    originFocusActiveRef.current = null;
+    setOriginFocus((prev) => (prev === null ? prev : null));
+  }
+  React.useEffect(() => {
+    if (!originFocus || originFocusActiveRef.current !== originFocus) return undefined;
+    const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+    return watchUserInterrupt(
+      () => {
+        if (originFocusActiveRef.current === originFocus) clearOriginFocus();
+      },
+      (target) => Boolean(opener && (target === opener || opener.contains(target))),
+    );
+  }, [originFocus]);
   // 打开目标的页面上下文：切换目标时交给宿主写当前历史条目（onTargetChange），读取落定后发布侧栏的快照也用它，两处同一形状。
-  const targetContext = (next, activeOrigin) => ({
+  const targetContext = (next, activeOrigin, { includeDetailsOpen = false } = {}) => ({
     ...next,
     ...(initialTarget.return_to ? { return_to: initialTarget.return_to } : {}),
-    ...(activeOrigin && next.draft_ref ? { task_origin: activeOrigin } : {}),
+    ...(activeOrigin && next.draft_ref
+      ? {
+          task_origin: activeOrigin,
+          ...(includeDetailsOpen &&
+          !detailsOpen &&
+          (locatedOrigin.current === next.draft_ref ||
+            (inSessionOpenDraftRef.current !== next.draft_ref &&
+              next.draft_ref === initialTarget.draft_ref &&
+              initialTarget.details_open === false))
+            ? { details_open: false }
+            : {}),
+        }
+      : {}),
   });
   // 切换目标时页面地址由宿主同步写入当前历史条目（shell/main.jsx 的 rememberTrialTarget，只写历史、不进侧栏），写不进去时它直接抛错。
   // 只有打开目标的身份（类型与编号）真的换了才通知：同一草稿上的调整、放弃与重复打开同一目标都不算用户改了侧栏记忆键。
@@ -267,15 +305,25 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     { enabled: !!key },
   );
   if (read.result) stored.current = { key: targetKey, result: read.result };
-  // 侧栏记忆只收读取落定的目标：打开的草稿或方案读到当前结果后发布它的页面上下文；读取中或读取失败只留宿主写下的历史条目。
-  // 没有打开目标时，列表页（空目标）直接发布；带新建来源（base）进来、新增窗还没建出草稿时不写，历史条目保留入口来源。
-  WorkbenchPageContext.useSnapshot(
-    key ? targetContext(target, origin) : initialTarget,
-    key ? Boolean(read.result) : !initialTarget.base,
-  );
   // 刷新期间页面沿用同身份上次读到的内容；导出只收当前结果 read.result，保存、放弃、调整和采用由 actions.blocked 限定在读到当前结果之后。
   const result = read.result || (stored.current && stored.current.key === targetKey && stored.current.result),
     data = result && result.data;
+  const keepOriginHistoryWhileRefreshing = Boolean(
+    key && !isScenario && origin && stored.current && stored.current.key === targetKey,
+  );
+  // 侧栏记忆只收读取落定的目标：打开的草稿或方案读到当前结果后发布它的页面上下文；同草稿带 task_origin 刷新在途保留历史条目写入以记录 details_open，侧栏仍只认 read.result。
+  // 没有打开目标时，列表页（空目标）直接发布；带新建来源（base）进来且已取消自动新增窗时只写当前历史条目（不进侧栏）。
+  const snapshotValue = key
+    ? targetContext(target, origin, { includeDetailsOpen: true })
+    : initialTarget.base && createDismissed
+      ? { ...initialTarget, create_dismissed: true }
+      : initialTarget;
+  const snapshotEnabled = key
+    ? Boolean(read.result) || keepOriginHistoryWhileRefreshing
+    : !initialTarget.base || createDismissed;
+  WorkbenchPageContext.useSnapshot(snapshotValue, snapshotEnabled, {
+    publishSidebar: key ? Boolean(read.result) : !initialTarget.base,
+  });
   const viewPrefs = TrialViewState.useView(data);
   const currentBase = key ? (read.result && !read.loading && !read.error ? read.result.data.base : null) : initialBase;
   const originalTask = React.useMemo(() => {
@@ -287,13 +335,22 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     }
   }, [origin, read.result]);
   React.useEffect(() => {
+    if (read.error) clearOriginFocus();
+  }, [read.error]);
+  React.useEffect(() => {
     if (originalTask.task && locatedOrigin.current !== key) {
+      const activeTicket = originFocusActiveRef.current;
+      const shouldFocus = Boolean(
+        activeTicket && activeTicket.draftRef === key && !document.querySelector(OVERLAY_SELECTOR),
+      );
+      const isInSessionOpen = inSessionOpenDraftRef.current === key;
+      clearOriginFocus();
       setSelected(originalTask.task.task_ref);
       setSelectedSide('current');
-      setDetailRevealOnMount(true);
-      setDetailsOpen(true);
+      setDetailRevealOnMount(shouldFocus);
+      setDetailsOpen(isInSessionOpen ? true : initialTarget.details_open !== false);
       locatedOrigin.current = key;
-      requestBarFocus(originalTask.task.task_ref, 'current', targetKey, { revealPage: false });
+      if (shouldFocus) requestBarFocus(originalTask.task.task_ref, 'current', targetKey, { revealPage: false });
     }
   }, [originalTask.task, key, targetKey]);
   WorkbenchCaption.useCaption(
@@ -341,8 +398,11 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       setSelected(null);
       setSelectedSide('current');
       setDetailsOpen(false);
+      setDetailRevealOnMount(false);
       setGanttFocus(null);
       locatedOrigin.current = null;
+      if (action === 'create' && nextOrigin) armOriginFocus(d.draft_ref);
+      else clearOriginFocus();
       if (!keepOrigin) setOrigin(null);
     }
     refresh();
@@ -436,7 +496,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   function toggleDetails() {
     if (commands.busy) return;
     if (detailsOpen) detailsToggle.current.focus();
-    setDetailRevealOnMount(true);
+    setDetailRevealOnMount(!detailsOpen);
     setDetailsOpen(!detailsOpen);
   }
   function focusGantt({ mode, groupId }) {
@@ -468,8 +528,11 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       setSelected(null);
       setSelectedSide('current');
       setDetailsOpen(false);
+      setDetailRevealOnMount(false);
       setGanttFocus(null);
       locatedOrigin.current = null;
+      if (next.draft_ref && nextOrigin) armOriginFocus(next.draft_ref);
+      else clearOriginFocus();
       setCreateBase(undefined);
       setNotice('');
       setLastSavedScenario(null);
@@ -980,6 +1043,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
             origin && createBase === undefined
               ? () => {
                   commands.clearRejection();
+                  if (!key && initialTarget.base) setCreateDismissed(true);
                   setModal(null);
                   setDirectory(true);
                 }
@@ -988,6 +1052,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           commands={commands}
           onClose={() => {
             commands.clearRejection();
+            if (!key && initialTarget.base) setCreateDismissed(true);
             setCreateBase(undefined);
             setModal(null);
           }}

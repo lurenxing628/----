@@ -7,12 +7,14 @@ import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import { useQuery } from './shared/session/query.js';
 import { useAsyncAction } from './shared/session/async-action.js';
+import { watchUserInterrupt } from './shared/ui/user-interrupt.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import DecisionHistoryChart from './DecisionHistoryChart.jsx';
 import DecisionHistoryDetails from './DecisionHistoryDetails.jsx';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
 
 const clearEventFilters = { date_from: null, date_to: null, state: 'all', page: 1 };
+const OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup';
 function ErrorBox({ error }) {
   if (!error) return null;
   return (
@@ -319,8 +321,8 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
     if (next !== null) {
       event.preventDefault();
       const entry = data.entries[next];
-      onSelect(entry, false);
       frame.current.querySelector('[data-dh-row-choice="' + entry.entry_ref + '"]').focus();
+      onSelect(entry, false);
     }
   }
   return (
@@ -571,7 +573,24 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
     [missingOpen, setMissingOpen] = React.useState(false);
   const workspace = React.useRef(null),
     pendingFocus = React.useRef(null),
+    pendingFocusCleanup = React.useRef(null),
     lastDefs = React.useRef([]);
+  function clearPendingFocus() {
+    pendingFocus.current = null;
+    if (pendingFocusCleanup.current) {
+      pendingFocusCleanup.current();
+      pendingFocusCleanup.current = null;
+    }
+  }
+  function armPendingFocus(intent) {
+    clearPendingFocus();
+    const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+    pendingFocus.current = intent;
+    pendingFocusCleanup.current = watchUserInterrupt(clearPendingFocus, (target) =>
+      Boolean(opener && (target === opener || opener.contains(target))),
+    );
+  }
+  React.useEffect(() => clearPendingFocus, []);
   const serialized = JSON.stringify(query);
   // 同一时间线内翻页、筛选、选记录、换对照和刷新的读取进行中，图、表、详情继续显示上一次结果（read.shown，标 aria-busy）；换时间线清空。
   // 选记录、用作对照、翻页、导出等依赖当前快照与行身份的动作只认当前读取的 result，读取进行中或没有结果时一律不可用（locked）。
@@ -607,8 +626,16 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
   // 图、表与空态画屏上展示的这份结果（displayData）：重读期间的高亮记录与时间线随它走，与中间的记录详情同源，不抢先显示还没读回的新选择。
   const shownEntryRef = displayData && displayData.selection.entry ? displayData.selection.entry.entry_ref : null;
   React.useLayoutEffect(() => {
+    if (read.error) {
+      clearPendingFocus();
+      return;
+    }
     const intent = pendingFocus.current;
     if (!data || !intent || !workspace.current) return;
+    if (document.querySelector(OVERLAY_SELECTOR)) {
+      clearPendingFocus();
+      return;
+    }
     if (intent.source === 'chart') {
       workspace.current.querySelectorAll('.dh-chart-series[data-metric-unit]').forEach((series) => {
         const saved = intent.scrolls.find((value) => value.unit === series.getAttribute('data-metric-unit'));
@@ -636,12 +663,13 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
     if (target) {
       target.focus({ preventScroll: true });
       if (intent.reveal) target.scrollIntoView({ block: 'start' });
-      pendingFocus.current = null;
     }
-  }, [result, read.loading]);
+    clearPendingFocus();
+  }, [result, read.loading, read.error]);
   // 改时间线、筛选、指标列、翻页、选记录与换对照都经 apply：用户改了历史条件，解开回看或钻取进入时锁住的侧栏记忆。
-  function apply(next) {
+  function apply(next, { keepFocus = false } = {}) {
     const value = A.scope(next);
+    if (!keepFocus) clearPendingFocus();
     unlockSidebar();
     if (
       value.timeline !== query.timeline ||
@@ -650,41 +678,41 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
       !value.metric_keys.includes(metricKey)
     ) {
       setMissingOpen(false);
-      if (pendingFocus.current && pendingFocus.current.source === 'chart') pendingFocus.current = null;
     }
     if (value.selected_entry_ref !== query.selected_entry_ref || value.reference_run_ref !== query.reference_run_ref) {
       setConditionsOpen(false);
-      if (pendingFocus.current && pendingFocus.current.source === 'conditions') pendingFocus.current = null;
     }
     setPaused(false);
     setQuery(value);
     if (!value.metric_keys.includes(metricKey)) setMetricKey(value.metric_keys[0]);
     refresh();
   }
-  function change(patch, paging = false) {
+  function change(patch, paging = false, { keepFocus = false } = {}) {
+    let keep = keepFocus;
     if (paging && ('condition_page' in patch || 'condition_size' in patch)) {
       const trigger = document.activeElement;
-      pendingFocus.current = {
+      armPendingFocus({
         source: 'conditions',
         label: trigger && trigger.getAttribute('aria-label'),
         reveal: false,
-      };
+      });
+      keep = true;
     }
-    apply({ ...query, ...patch });
+    apply({ ...query, ...patch }, { keepFocus: keep });
   }
   function chooseMetric(key) {
     if (key === metricKey) return;
     unlockSidebar();
     setMissingOpen(false);
-    if (pendingFocus.current && pendingFocus.current.source === 'chart') pendingFocus.current = null;
     setMetricKey(key);
   }
   function reload() {
+    clearPendingFocus();
     setPaused(false);
     refresh();
   }
   function select(entry, source, reveal = false) {
-    pendingFocus.current = {
+    armPendingFocus({
       source,
       entryRef: entry.entry_ref,
       reveal,
@@ -698,22 +726,26 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
               : [],
           }
         : {}),
-    };
-    change({ selected_entry_ref: entry.entry_ref, condition_page: 1 });
+    });
+    change({ selected_entry_ref: entry.entry_ref, condition_page: 1 }, false, { keepFocus: true });
   }
   function reference(entry) {
-    pendingFocus.current = { source: 'detail', reveal: true };
-    change({
-      reference_run_ref: entry.identity.run_ref,
-      selected_entry_ref:
-        query.selected_entry_ref === 'run:' + entry.identity.run_ref ? null : query.selected_entry_ref,
-      comparison: 'same_conditions',
-      condition_page: 1,
-    });
+    armPendingFocus({ source: 'detail', reveal: true });
+    change(
+      {
+        reference_run_ref: entry.identity.run_ref,
+        selected_entry_ref:
+          query.selected_entry_ref === 'run:' + entry.identity.run_ref ? null : query.selected_entry_ref,
+        comparison: 'same_conditions',
+        condition_page: 1,
+      },
+      false,
+      { keepFocus: true },
+    );
   }
   function endComparison() {
-    pendingFocus.current = { source: 'detail', reveal: false };
-    change({ reference_run_ref: null, comparison: 'observed' });
+    armPendingFocus({ source: 'detail', reveal: false });
+    change({ reference_run_ref: null, comparison: 'observed' }, false, { keepFocus: true });
   }
   function open(target) {
     if (target.enabled)
@@ -741,7 +773,16 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
           )}
           <C.Button icon="refresh-cw" disabled={read.loading} aria-label="刷新历史走势" onClick={reload} />
           {read.loading && displayData && <span role="status">正在更新历史走势…</span>}
-          {read.loading && <C.Button onClick={() => setPaused(true)}>取消读取</C.Button>}
+          {read.loading && (
+            <C.Button
+              onClick={() => {
+                clearPendingFocus();
+                setPaused(true);
+              }}
+            >
+              取消读取
+            </C.Button>
+          )}
         </div>
       </header>
       {renderTopics(settled.current)}

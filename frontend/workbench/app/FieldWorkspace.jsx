@@ -11,6 +11,7 @@ import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
+import { watchUserInterrupt } from './shared/ui/user-interrupt.js';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
@@ -22,6 +23,18 @@ function firstEnabledButton(nodes) {
     if (!btn.disabled && btn.getAttribute('aria-disabled') !== 'true') return btn;
   }
   return null;
+}
+
+function scrollTargetIntoBounds(target) {
+  const rect = target.getBoundingClientRect();
+  const page = target.closest('.page-content');
+  const pageBounds = page ? page.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const frame = target.closest('.wb-table-frame');
+  const frameBounds = frame ? frame.getBoundingClientRect() : null;
+  const outside = (bounds) => rect.top < bounds.top || rect.bottom > bounds.bottom;
+  if (outside(pageBounds) || (frameBounds && outside(frameBounds))) {
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
 }
 
 function focusAfterEditorClose(root, taskRef) {
@@ -40,6 +53,7 @@ function focusAfterEditorClose(root, taskRef) {
   if (!target) target = firstEnabledButton(root.querySelectorAll('button[data-field-refresh]'));
   if (!target) return false;
   target.focus({ preventScroll: true });
+  scrollTargetIntoBounds(target);
   return true;
 }
 
@@ -115,8 +129,12 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const lastSettledRef = React.useRef(null);
   const followRequestRef = React.useRef(null);
   const [opened, setOpened] = React.useState(initialContext.task_ref || null),
+    [revealTaskRef, setRevealTaskRef] = React.useState(() =>
+      !initialContext.table && initialContext.task_ref ? initialContext.task_ref : null,
+    ),
     [editor, setEditor] = React.useState(null),
     [files, setFiles] = React.useState(false);
+  const clearRevealTask = React.useCallback(() => setRevealTaskRef(null), []);
   // 所看版本分两种：用户在本页主动固定（查看已结案批次的最后排程）才是固定版本（pin），发布 plan_pinned 进侧栏记忆；
   // 从甘特、值班台、报表钻取带进来的 plan_ref（以及跟随最新时为保住草稿留在原版）只留在当前历史条目，F5、后退照原样恢复，不标“固定版本”。
   const [pinned, setPinned] = React.useState(initialContext.plan_pinned === true);
@@ -127,6 +145,9 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   openedRef.current = opened;
   const pendingOpRef = React.useRef(
     !initialContext.task_ref && initialContext.operation_ref ? initialContext.operation_ref : null,
+  );
+  const pendingOpRevealRef = React.useRef(
+    !initialContext.table && Boolean(!initialContext.task_ref && initialContext.operation_ref),
   );
   const drafts = React.useRef(new Map());
   const [, renderDrafts] = React.useReducer((value) => value + 1, 0);
@@ -289,6 +310,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     return runAfterProgressDraftGuard(() => {
       setScopeNotice(null);
       clearWorkspaceProgressRejections();
+      pendingOpRevealRef.current = false;
+      setRevealTaskRef(null);
       focusReturnTaskRef.current = null;
       const entry = ensureEntry(drafts.current, nextEditor.taskRef);
       const sameTarget = Boolean(
@@ -306,6 +329,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   function resetVersionSession(nextOpened) {
     drafts.current.clear();
     pendingOpRef.current = null;
+    pendingOpRevealRef.current = false;
     focusReturnTaskRef.current = null;
     session.reset();
     setFilterPatch({});
@@ -313,6 +337,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     setScopeNotice(null);
     setProgressDraft(null);
     clearWorkspaceProgressRejections();
+    setRevealTaskRef(null);
     setOpened(nextOpened);
     setEditor(null);
     setNextDraft(null);
@@ -391,10 +416,32 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     setScope((current) => (current.page === data.page.number ? current : { ...current, page: data.page.number }));
     if (pendingOpRef.current) {
       const matched = data.tasks.find((task) => task.operation_ref === pendingOpRef.current);
+      const shouldReveal = pendingOpRevealRef.current;
       pendingOpRef.current = null;
-      if (matched) setOpened(matched.task_ref);
+      pendingOpRevealRef.current = false;
+      if (matched) {
+        if (shouldReveal) setRevealTaskRef(matched.task_ref);
+        setOpened(matched.task_ref);
+      }
     }
   }, [data, read.loading, read.error]);
+  const waitingReveal = revealTaskRef !== null || pendingOpRevealRef.current;
+  React.useEffect(() => {
+    if (read.error) {
+      pendingOpRevealRef.current = false;
+      setRevealTaskRef(null);
+      return undefined;
+    }
+    if (revealTaskRef === null && !pendingOpRevealRef.current) return undefined;
+    const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+    return watchUserInterrupt(
+      () => {
+        pendingOpRevealRef.current = false;
+        setRevealTaskRef(null);
+      },
+      (target) => Boolean(opener && (target === opener || opener.contains(target))),
+    );
+  }, [waitingReveal, revealTaskRef, Boolean(data), Boolean(read.error)]);
   const captionPlan = !read.loading && !read.error && data && data.plan;
   const captionStatus =
     captionPlan &&
@@ -469,6 +516,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     setProgressDraft(null);
     setScopeNotice(null);
     clearWorkspaceProgressRejections();
+    pendingOpRevealRef.current = false;
+    setRevealTaskRef(next && !(saved && saved.editor) ? next : null);
     setOpened(next);
     setEditor(saved ? saved.editor : null);
   }
@@ -504,6 +553,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       setFeedback(null);
       setScopeNotice(null);
       clearWorkspaceProgressRejections();
+      pendingOpRevealRef.current = false;
+      setRevealTaskRef(null);
       applyScope(nextScope);
       setOpened(null);
     });
@@ -585,6 +636,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       if (onAccepted) onAccepted();
       setScopeNotice(null);
       clearWorkspaceProgressRejections();
+      pendingOpRevealRef.current = false;
+      setRevealTaskRef(null);
       if (!read.error) setFeedback(null);
       reloadScope({ keepPage: true });
     });
@@ -683,6 +736,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     if (!session.reset()) return;
     const closedTaskRef = editor ? editor.taskRef : opened;
     if (editor) drafts.current.delete(editor.taskRef);
+    pendingOpRevealRef.current = false;
+    setRevealTaskRef(null);
     focusReturnTaskRef.current = closedTaskRef;
     setEditor(null);
     if (openedDeleted || openedFilteredOut) setOpened(null);
@@ -1044,6 +1099,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           onRefresh={refresh}
           isCurrentOfficial={Boolean(plan && plan.is_current_official)}
           refreshing={read.loading}
+          revealOnLoad={revealTaskRef === detailTaskRef}
+          onRevealConsumed={clearRevealTask}
           progress={progress}
           onEdit={startEditor}
           onCloseEditor={closeEditor}

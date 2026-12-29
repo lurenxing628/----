@@ -299,7 +299,7 @@ function ResourceTableFilter({
                   type="checkbox"
                   aria-label={option.label === '' ? '（空白）' : option.label}
                   checked={(prepared.mode === 'include') === selectedKeys.has(option.key)}
-                  disabled={blocked}
+                  disabled={loading || !!readError || !!ruleError}
                   onChange={(event) => {
                     const checked = event.target.checked;
                     commitChange(() => M.toggle(prepared, option.key, checked));

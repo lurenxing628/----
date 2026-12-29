@@ -10,45 +10,45 @@ function WorkbenchDetailPanel({
   children,
   detailKey,
   triggerRef,
-  autoFocus = true,
+  autoFocus = false,
+  onFocused,
   className = '',
 }) {
   const panel = React.useRef(null),
     heading = React.useRef(null),
-    trigger = React.useRef(document.activeElement);
-  const movedFocus = React.useRef(false);
+    trigger = React.useRef(null),
+    focused = React.useRef(onFocused);
+  focused.current = onFocused;
   const id = React.useId();
   // 抽屉都挂在 .wb-detail-layout 里：并排 / 堆叠由共享并排预算按容器实测决定；这条测量先于下面的聚焦与滚入执行。
   const isStacked = useDetailStack(panel, '.wb-detail-layout');
   React.useLayoutEffect(() => {
     if (!autoFocus) return;
-    const active = (triggerRef && triggerRef.current) || document.activeElement;
+    const external = triggerRef && triggerRef.current;
+    const active = external || document.activeElement;
     if (active && !panel.current.contains(active) && active !== document.body) trigger.current = active;
     heading.current.focus({ preventScroll: true });
-    movedFocus.current = true;
     const rect = heading.current.getBoundingClientRect();
     const bounds = panel.current.closest('.page-content').getBoundingClientRect();
     if (isStacked() || rect.top < bounds.top || rect.bottom > bounds.bottom)
       panel.current.scrollIntoView({ block: 'start', inline: 'nearest' });
+    if (focused.current) focused.current();
   }, [detailKey, autoFocus]);
-  React.useLayoutEffect(
-    () => () => {
-      if (!movedFocus.current) return;
-      const previous = (triggerRef && triggerRef.current) || trigger.current;
-      // Defer until React has removed the panel; never take focus away from another open dialog.
-      queueMicrotask(() => {
-        if (
-          previous &&
-          previous.isConnected &&
-          !previous.disabled &&
-          previous.getClientRects().length &&
-          !document.querySelector('[role="dialog"][aria-modal="true"]')
-        )
-          previous.focus({ preventScroll: true });
-      });
-    },
-    [],
-  );
+  function handleClose() {
+    if (!onClose) return;
+    const previous = (triggerRef && triggerRef.current) || trigger.current;
+    onClose();
+    queueMicrotask(() => {
+      if (
+        previous &&
+        previous.isConnected &&
+        !previous.disabled &&
+        previous.getClientRects().length &&
+        !document.querySelector('[role="dialog"][aria-modal="true"]')
+      )
+        previous.focus({ preventScroll: true });
+    });
+  }
   return (
     <aside
       ref={panel}
@@ -65,7 +65,7 @@ function WorkbenchDetailPanel({
         if (onClose) {
           event.preventDefault();
           event.stopPropagation();
-          onClose();
+          handleClose();
         }
       }}
     >
@@ -76,7 +76,7 @@ function WorkbenchDetailPanel({
           </h2>
           {subtitle && <p>{subtitle}</p>}
         </div>
-        {onClose && <ResourceControls.Button icon="x" aria-label={'关闭' + title} onClick={onClose} />}
+        {onClose && <ResourceControls.Button icon="x" aria-label={'关闭' + title} onClick={handleClose} />}
       </header>
       {actions && <div className="wb-detail-actions">{actions}</div>}
       <div className="wb-detail-body">{children}</div>

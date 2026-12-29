@@ -173,7 +173,14 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       initialContext.selected_segment_index >= 0
         ? initialContext.selected_segment_index
         : null;
-    return { rowRef, segment, operationRef, revealPage: pageLocate.locateBoard, crossPage: pageLocate.locateBoard };
+    return {
+      rowRef,
+      segment,
+      operationRef,
+      revealPage: pageLocate.locateBoard,
+      crossPage: pageLocate.locateBoard,
+      fromInitial: true,
+    };
   });
   const detailTabs = view === 'delay' || isReference ? taskTabs : candidateTabs;
   const [tab, setTab] = React.useState(() =>
@@ -183,13 +190,17 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   const [analysisPaused, setAnalysisPaused] = React.useState(false),
     [historyPaused, setHistoryPaused] = React.useState(false);
   const [detailsOpen, setDetailsOpen] = React.useState(
-    view === 'gantt' && (ref48(initialContext.operation_ref) || ref48(initialContext.selected_row_ref)),
+    view === 'gantt' &&
+      (ref48(initialContext.operation_ref) || ref48(initialContext.selected_row_ref)) &&
+      initialContext.details_open !== false,
   );
-  const [detailRevealOnMount, setDetailRevealOnMount] = React.useState(() => !pageLocate.locateBoard);
   const [pendingDetailReveal, setPendingDetailReveal] = React.useState(false);
-  const [detailReveal, setDetailReveal] = React.useState(0),
+  const [detailReveal, setDetailReveal] = React.useState(null),
     [locateRequest, setLocateRequest] = React.useState(null);
   const locateSeqRef = React.useRef(0);
+  const workspaceRef = React.useRef(null);
+  const detailOpenerRef = React.useRef(null);
+  const pendingReturnFocusRef = React.useRef(null);
   const detailsToggle = React.useRef(null);
   // 甘特 + 工序详情两栏的并排预算由 .rc-main 布局容器实测（data-detail-stacked），详情自动滚入读同一份结果。
   const candidateMain = React.useRef(null),
@@ -198,6 +209,10 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   // 已在完整范围时只是原地重读，保锁。
   function resetScope() {
     if (Object.keys(scope).length) pageLocate.unlockSidebar();
+    detailOpenerRef.current = null;
+    pendingReturnFocusRef.current = null;
+    setPendingDetailReveal(false);
+    setDetailReveal(null);
     setScope({});
     setRange({ start: '', end: '' });
     setRangeError(null);
@@ -372,6 +387,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   }
   function search(value) {
     if (value !== query) pageLocate.unlockSidebar();
+    if (pendingTarget && !pendingTarget.fromInitial) setPendingTarget(null);
     setQuery(value);
   }
   function consumeLocate(seq) {
@@ -385,7 +401,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   React.useEffect(() => {
     if (!pendingDetailReveal || !pageLocate.scrollRestored) return;
     setPendingDetailReveal(false);
-    setDetailRevealOnMount(true);
+    setDetailReveal({ focusHeading: false });
   }, [pendingDetailReveal, pageLocate.scrollRestored]);
   function targetInWindow(fact, focus, seg) {
     return Boolean(
@@ -428,7 +444,8 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       setPendingTarget(null);
       setRangeError(null);
       if (taskVisible) {
-        if (!pendingTarget.revealPage) setDetailsOpen(true);
+        if (!pendingTarget.revealPage && (!pendingTarget.fromInitial || initialContext.details_open !== false))
+          setDetailsOpen(true);
         locateCandidate(taskFact.task.row_ref, targetSegment, {
           revealPage: pendingTarget.revealPage,
           crossPage: pendingTarget.crossPage,
@@ -437,13 +454,13 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       } else {
         relaxFiltersForFact(unplannedFact, true, null, pendingFocus);
         setTab('unplanned');
-        setDetailsOpen(true);
+        if (!pendingTarget.fromInitial || initialContext.details_open !== false) setDetailsOpen(true);
         if (pendingTarget.crossPage) {
           pageLocate.consumeLocateBoard();
-          if (pageLocate.scrollRestored) setDetailRevealOnMount(true);
+          if (pageLocate.scrollRestored) setDetailReveal({ focusHeading: false });
           else setPendingDetailReveal(true);
-        } else {
-          setDetailRevealOnMount(true);
+        } else if (!pendingTarget.fromInitial) {
+          setDetailReveal({ focusHeading: false });
         }
       }
     } else if (pendingTarget.expandRangeIfOutside && !rangeSide.readsAll && !isReference) {
@@ -485,6 +502,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     'operation_ref',
     'resource_kind',
     'resource_ref',
+    'details_open',
   ])
     delete remembered[key];
   Object.assign(
@@ -500,6 +518,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                 ...(chosenSegment !== null ? { selected_segment_index: chosenSegment } : {}),
               }
             : {}),
+          ...(view === 'gantt' && !detailsOpen ? { details_open: false } : {}),
         }
       : {},
   );
@@ -511,6 +530,10 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   function choose(candidate) {
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     pageLocate.unlockSidebar();
+    detailOpenerRef.current = null;
+    pendingReturnFocusRef.current = null;
+    setPendingDetailReveal(false);
+    setDetailReveal(null);
     setCandidateRef(candidate.candidate_ref);
     setResourceFocus(null);
     setScope({});
@@ -520,7 +543,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     setSelected(null);
     setBaselineSelected(null);
     setLocateRequest(null);
-    setPendingDetailReveal(false);
     rawBaseline.toggle(false);
     setChangedOnly(false);
     setPendingTarget(null);
@@ -530,6 +552,8 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   // segment 是实占段序号，null 表示整道工序；在批次视图点整道条或从明细表选中都是整道工序。
   // 鼠标点击或 Enter/Space 激活自动展开详情抽屉（openDetails=true）；方向键步进（openDetails=false）不改变抽屉开关态。
   function select(task, segment = null, openDetails = true) {
+    detailOpenerRef.current = null;
+    setPendingDetailReveal(false);
     setSelected(task ? { task, result, segment } : null);
     if (task) {
       setBaselineSelected(null);
@@ -537,11 +561,15 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       setRangeError(null);
     }
     if (task && openDetails) {
-      setDetailRevealOnMount(true);
       setDetailsOpen(true);
+      setDetailReveal({ focusHeading: false });
+    } else {
+      setDetailReveal(null);
     }
   }
   function selectBaseline(item, openDetails = true, { locate = false } = {}) {
+    detailOpenerRef.current = null;
+    setPendingDetailReveal(false);
     setBaselineSelected(item ? { item, result, baselineResult: baseline.result } : null);
     if (item) {
       setSelected(null);
@@ -549,8 +577,10 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       setRangeError(null);
     }
     if (item && openDetails) {
-      setDetailRevealOnMount(true);
       setDetailsOpen(true);
+      setDetailReveal({ focusHeading: false });
+    } else {
+      setDetailReveal(null);
     }
     if (item && locate && item.segment) {
       requestLocate('baseline', item.segment.row_ref, item.segIndex, { revealPage: false });
@@ -561,9 +591,49 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     setTab(value);
   }
   function collapseDetails() {
+    pendingReturnFocusRef.current = { opener: detailOpenerRef.current, fallbackToToggle: true };
+    detailOpenerRef.current = null;
+    setPendingDetailReveal(false);
+    setDetailReveal(null);
     setDetailsOpen(false);
-    detailsToggle.current.focus();
   }
+  React.useLayoutEffect(() => {
+    const req = pendingReturnFocusRef.current;
+    if (!req) return;
+    pendingReturnFocusRef.current = null;
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+    const opener = req.opener;
+    let target = null;
+    if (
+      opener &&
+      opener.node &&
+      opener.node.isConnected &&
+      !opener.node.disabled &&
+      opener.node.getClientRects().length > 0
+    ) {
+      target = opener.node;
+    } else if (opener && workspaceRef.current) {
+      const sel = opener.rowRef
+        ? '[data-candidate-task-list] [data-row-ref="' + opener.rowRef + '"] button:not(:disabled)'
+        : '[data-candidate-task-list] [data-operation-ref="' + opener.operationRef + '"] button:not(:disabled)';
+      const candidate = workspaceRef.current.querySelector(sel);
+      if (candidate && candidate.getClientRects().length > 0) target = candidate;
+    }
+    if (!target && req.fallbackToToggle && detailsToggle.current && detailsToggle.current.isConnected) {
+      target = detailsToggle.current;
+    }
+    if (target) {
+      target.focus({ preventScroll: true });
+      const scroller = target.closest('.page-content');
+      if (scroller) {
+        const rect = target.getBoundingClientRect();
+        const bounds = scroller.getBoundingClientRect();
+        if (rect.top < bounds.top || rect.bottom > bounds.bottom) {
+          target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+    }
+  }, [detailsOpen, chosen, chosenBaseline]);
   function lastOperation(task, nextFocus, segIndex = null) {
     const targetSeg = Number.isInteger(segIndex) && segIndex >= 0 ? segIndex : null;
     const fact = prepared.taskIndex.get(task.row_ref);
@@ -600,6 +670,9 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       const nextScope = { ...scope };
       delete nextScope.batch_ref;
       pageLocate.unlockSidebar();
+      detailOpenerRef.current = null;
+      setPendingDetailReveal(false);
+      setDetailReveal(null);
       setScope(nextScope);
       setRangeError(null);
       setSelected(null);
@@ -654,6 +727,10 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     onNavigate(target.view, { ...ctx, return_to: back }, target.locate_board ? { locateBoard: true } : undefined);
   }
   function reload() {
+    detailOpenerRef.current = null;
+    pendingReturnFocusRef.current = null;
+    setPendingDetailReveal(false);
+    setDetailReveal(null);
     setSelected(null);
     setBaselineSelected(null);
     setLocateRequest(null);
@@ -670,6 +747,9 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       A.checkRange({ range_start, range_end });
       if (range_start !== scope.range_start || range_end !== scope.range_end) pageLocate.unlockSidebar();
       if (!isReference) setPendingTarget(null);
+      detailOpenerRef.current = null;
+      setPendingDetailReveal(false);
+      setDetailReveal(null);
       setScope({ ...scope, range_start, range_end });
       setRangeError(null);
       setSelected(null);
@@ -685,7 +765,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     ? { text: scopeRange.text, title: scopeRange.title + '（不含结束时刻）' }
     : rangeSide.unscoped;
   return (
-    <div className="plana run-candidate-workspace" data-run-candidate-workspace>
+    <div ref={workspaceRef} className="plana run-candidate-workspace" data-run-candidate-workspace>
       <h2 className="wb-page-title">
         {isReference
           ? '排产时的正式计划甘特'
@@ -964,7 +1044,9 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                               aria-expanded={detailsOpen}
                               aria-controls={detailsOpen ? 'candidate-gantt-detail' : undefined}
                               onClick={() => {
-                                if (!detailsOpen) setDetailRevealOnMount(true);
+                                detailOpenerRef.current = null;
+                                setPendingDetailReveal(false);
+                                setDetailReveal(!detailsOpen ? { focusHeading: false } : null);
                                 setDetailsOpen(!detailsOpen);
                               }}
                             >
@@ -982,11 +1064,15 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                         data={shown}
                         prepared={prepared}
                         reveal={detailReveal}
-                        revealOnMount={detailRevealOnMount}
+                        onRevealed={() => setDetailReveal(null)}
                         isStacked={isDetailStacked}
                         onRelated={(taskRef) => lastOperation({ row_ref: taskRef })}
                         onCollapse={view === 'gantt' ? collapseDetails : undefined}
                         onClose={() => {
+                          pendingReturnFocusRef.current = { opener: detailOpenerRef.current, fallbackToToggle: false };
+                          detailOpenerRef.current = null;
+                          setPendingDetailReveal(false);
+                          setDetailReveal(null);
                           setSelected(null);
                           setBaselineSelected(null);
                         }}
@@ -1047,9 +1133,16 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                   selected={chosen}
                   busy={!live}
                   onDetails={(task) => {
+                    const active = document.activeElement;
+                    const openerNode =
+                      active && active.closest && active.closest('[data-candidate-task-list]') ? active : null;
                     select(task, null);
-                    setDetailsOpen(true);
-                    setDetailReveal((n) => n + 1);
+                    detailOpenerRef.current = {
+                      node: openerNode,
+                      rowRef: task.row_ref || null,
+                      operationRef: task.operation_ref,
+                    };
+                    setDetailReveal({ focusHeading: true });
                     if (tab === 'tasks') locateByUser(task.row_ref, null, { revealPage: false });
                   }}
                   planned={tab === 'tasks'}

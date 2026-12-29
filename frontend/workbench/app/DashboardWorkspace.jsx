@@ -44,7 +44,10 @@ function Content({ start, entryContext, onNavigate }) {
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   // 用 ref 跟踪最新选中项与定位批次但不进入列表读取依赖：点选不重拉列表，自然列表刷新时附带 check_item_ref / check_batch_ref 由后端权威结算。
   const selectedRef = React.useRef(selected),
-    analysisBatchRef = React.useRef(analysisBatch);
+    analysisBatchRef = React.useRef(analysisBatch),
+    itemsPaneRef = React.useRef(null),
+    openerRef = React.useRef(null);
+  const [detailFocus, setDetailFocus] = React.useState(false);
   selectedRef.current = selected;
   analysisBatchRef.current = analysisBatch;
   // 刷新与处置写后重读要把处置历史交接回第 1 页：由下一次读回的列表在接纳时一并改页码，与新结果同一次渲染生效。
@@ -151,17 +154,38 @@ function Content({ start, entryContext, onNavigate }) {
     lastItem.current = null;
   const shownItem = item || lastItem.current;
   const itemBusy = listBusy || !item;
+  const hasDetail = Boolean(verifiedSelected || shownItem);
+  React.useLayoutEffect(() => {
+    if (activeTab !== 'items' || !verifiedSelected) {
+      if (!verifiedSelected) openerRef.current = null;
+      return;
+    }
+    if (openerRef.current && openerRef.current.isConnected) return;
+    openerRef.current =
+      (itemsPaneRef.current && itemsPaneRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button')) ||
+      null;
+  }, [activeTab, verifiedSelected, displayData]);
   function choose(ref) {
+    if (!ref) setDetailFocus(false);
     setSelected(ref);
     setHistoryPage(1);
     if (ref) setCandidateBatch(undefined);
   }
-  function select(ref) {
+  function select(ref, trigger = null) {
     unlockSidebar();
+    if (ref !== null && activeTab === 'items') {
+      openerRef.current = trigger;
+      setDetailFocus(true);
+    } else {
+      setDetailFocus(false);
+    }
     choose(ref);
   }
   function selectTab(key) {
-    if (key !== activeTab) unlockSidebar();
+    if (key !== activeTab) {
+      unlockSidebar();
+      setDetailFocus(false);
+    }
     setTab(key);
   }
   function turnHistory(page) {
@@ -438,8 +462,8 @@ function Content({ start, entryContext, onNavigate }) {
               </>
             )}
             {activeTab === 'items' && (
-              <div className={shownItem ? 'wb-detail-layout dy-detail-layout' : ''}>
-                <div>
+              <div className={hasDetail ? 'wb-detail-layout dy-detail-layout' : ''}>
+                <div ref={itemsPaneRef}>
                   <P.Filters query={effectiveQuery} busy={list.loading} onChange={change} />
                   {displayData && (
                     <P.List
@@ -457,17 +481,21 @@ function Content({ start, entryContext, onNavigate }) {
                     onPage={(page) => change({ page }, true)}
                     onSize={(size) => change({ size })}
                   />
-                  <ErrorBox error={detail.error} />
-                  {detail.loading && !shownItem && <EmptyState kind="loading" title="正在读取这条记录的详情" />}
                 </div>
-                {shownItem && (
+                {hasDetail && (
                   <P.Detail
+                    itemRef={verifiedSelected}
                     item={shownItem}
+                    loading={detail.loading}
+                    error={detail.error}
                     busy={itemBusy}
                     onClose={() => select(null)}
                     onHandle={openHandling}
                     onHistory={() => selectTab('records')}
                     navigate={navigate}
+                    triggerRef={openerRef}
+                    autoFocus={detailFocus}
+                    onFocused={() => setDetailFocus(false)}
                   />
                 )}
               </div>

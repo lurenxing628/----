@@ -55,7 +55,10 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     samplePagingRef = React.useRef(samplePaging),
     inputRef = React.useRef(input),
     listResultRef = React.useRef(null),
-    staleRef = React.useRef(false);
+    staleRef = React.useRef(false),
+    listPaneRef = React.useRef(null),
+    openerRef = React.useRef(null);
+  const [detailFocus, setDetailFocus] = React.useState(false);
   selectedRef.current = selected;
   sampleRefRef.current = sampleRef;
   samplePagingRef.current = samplePaging;
@@ -191,7 +194,18 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       sample_ref: sampleRefRef.current,
     });
   }
+  React.useLayoutEffect(() => {
+    if (!selected) {
+      openerRef.current = null;
+      return;
+    }
+    if (openerRef.current && openerRef.current.isConnected) return;
+    openerRef.current =
+      (listPaneRef.current && listPaneRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button')) ||
+      null;
+  }, [selected, data]);
   function selectTemplate(value) {
+    if (!value) setDetailFocus(false);
     if (value === selectedRef.current) {
       sampleRefRef.current = null;
       setSample(null);
@@ -321,6 +335,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     const { as_of: _asOf, source_stamp: _stamp, ...baseInput } = inputRef.current;
     const nextInput = A.input({ ...baseInput, ...patch, page: 1 });
     selectedRef.current = null;
+    setDetailFocus(false);
     setSelected(null);
     setSample(null);
     setError(null);
@@ -335,8 +350,14 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     setNotice('');
     loadWorkspace(nextInput, false);
   }
-  function pickTemplate(value) {
+  function pickTemplate(value, trigger = null) {
     unlockSidebar();
+    if (value !== null) {
+      openerRef.current = trigger;
+      setDetailFocus(true);
+    } else {
+      setDetailFocus(false);
+    }
     selectTemplate(value);
   }
   function pickSample(value) {
@@ -508,7 +529,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       )}
       {notice && <p role="status">{notice}</p>}
       <div className={selected ? 'wb-detail-layout' : ''}>
-        <div className="ca-list-pane">
+        <div className="ca-list-pane" ref={listPaneRef}>
           <div className="ca-tools">
             <h3>校准明细{data ? '（' + data.page.total + ' 项）' : ''}</h3>
             <div className="ca-actions ca-actions-end">
@@ -541,6 +562,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
             rows={data ? data.items : []}
             selected={selected}
             disabled={disabled}
+            headerDisabled={downloading || stale}
             onPart={setPart}
             onSelect={pickTemplate}
             scope={bound}
@@ -575,6 +597,9 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
             routeReadError={routeReadError}
             onClose={() => pickTemplate(null)}
             onRefresh={reload}
+            triggerRef={openerRef}
+            autoFocus={detailFocus}
+            onFocused={() => setDetailFocus(false)}
           />
         )}
       </div>

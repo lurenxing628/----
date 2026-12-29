@@ -589,6 +589,8 @@ function FieldDetail({
   onRefresh,
   isCurrentOfficial,
   refreshing,
+  revealOnLoad,
+  onRevealConsumed,
   progress,
 }) {
   const [historyRef, setHistoryRef] = React.useState(null);
@@ -660,13 +662,14 @@ function FieldDetail({
     else if (request.error || stampMismatch || listFailed) onContinueReady(null);
   }, [nextDraft, waiting, refreshing, current, request.error, stampMismatch, listFailed, onContinueReady]);
   React.useEffect(() => {
-    if (!current || !detail.current || editor || nextDraft) return;
-    // Only bring the detail into view when it is off screen; scrolling an already visible detail pushed the toolbar away.
+    if (!revealOnLoad || !current || !detail.current || editor || nextDraft) return;
+    onRevealConsumed();
     const box = detail.current.getBoundingClientRect();
-    const bounds = detail.current.closest('.page-content').getBoundingClientRect();
+    const container = detail.current.closest('.page-content');
+    const bounds = container ? container.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
     if (box.top < bounds.top || box.top > bounds.bottom - 120)
       detail.current.scrollIntoView({ block: 'start', inline: 'nearest' });
-  }, [current, editor, nextDraft]);
+  }, [revealOnLoad, current, editor, nextDraft, onRevealConsumed]);
   const keepVoidEditor = Boolean(
     editor && editor.action === 'report_void' && !taskDeleted && !taskFilteredOut && !isReportRetired,
   );

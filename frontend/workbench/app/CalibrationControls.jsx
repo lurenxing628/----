@@ -106,7 +106,20 @@ function Page({ page, onChange, disabled, label = '' }) {
   );
 }
 
-function Table({ rows, selected, onSelect, onPart, disabled, scope, onSort, onFilter, widths, onResize, total }) {
+function Table({
+  rows,
+  selected,
+  onSelect,
+  onPart,
+  disabled,
+  headerDisabled,
+  scope,
+  onSort,
+  onFilter,
+  widths,
+  onResize,
+  total,
+}) {
   // 偏差列格里写带正负的偏差，排序按绝对偏差：只给这一列传排序名，取同页排序下拉的叫法。
   const columns = [
     ['part_no', '图号 / 零件', 190],
@@ -159,7 +172,7 @@ function Table({ rows, selected, onSelect, onPart, disabled, scope, onSort, onFi
                   matchingCount={total}
                   width={width(key, value)}
                   onResize={(value) => onResize(key, Math.min(16384, value))}
-                  disabled={disabled}
+                  disabled={headerDisabled}
                   scopeTransform={CalibrationAPI.facetScope}
                 />
               </th>
@@ -203,7 +216,7 @@ function Table({ rows, selected, onSelect, onPart, disabled, scope, onSort, onFi
                   className="mini"
                   aria-label={'查看 ' + row.part_no + ' ' + row.sequence + ' ' + row.operation_label}
                   disabled={disabled}
-                  onClick={() => onSelect(row.suggestion_ref)}
+                  onClick={(event) => onSelect(row.suggestion_ref, event.currentTarget)}
                 />
               </td>
             </tr>

@@ -18,6 +18,7 @@ function MasterOverviewDetail({
   error,
   triggerRef,
   autoFocus,
+  onFocused,
 }) {
   const data = result && result.data,
     entity = data && data.entity;
@@ -30,6 +31,7 @@ function MasterOverviewDetail({
       onClose={onBack}
       triggerRef={triggerRef}
       autoFocus={autoFocus}
+      onFocused={onFocused}
     >
       <div className="mo-detail">
         <ErrorBox error={error} />

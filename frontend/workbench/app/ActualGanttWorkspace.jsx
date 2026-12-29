@@ -183,6 +183,7 @@ function Content({ onNavigate, initialContext }) {
   const [restore, setRestore] = React.useState(seed.persisted ? seed.persisted.position : null);
   const [chainOpen, setChainOpen] = React.useState(false);
   const [locateSeq, setLocateSeq] = React.useState(0);
+  const [detailRevealSeq, setDetailRevealSeq] = React.useState(0);
   const printing = WorkbenchControls.usePrintLayout();
   const printState = React.useRef(false),
     savedPrintTop = React.useRef(null),
@@ -227,6 +228,7 @@ function Content({ onNavigate, initialContext }) {
   }
   const edit = (change) => {
     userEdit();
+    if (change.details === true && !detailsOpen) setDetailRevealSeq((n) => n + 1);
     patch(change);
   };
   // 只在页内从一道已选工序（或它的一次报工）换到另一项时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的所选）不动，
@@ -347,9 +349,10 @@ function Content({ onNavigate, initialContext }) {
     selected = selectedFact && selectedFact.item;
   const detailsOpen = Boolean(view.details && selected);
   React.useEffect(() => {
-    if (detailsOpen && pageLocate.scrollRestored && !pageLocate.locateBoard && isDetailStacked())
+    if (detailRevealSeq > 0 && detailsOpen && detailsPanel.current && isDetailStacked()) {
       detailsPanel.current.scrollIntoView({ block: 'nearest' });
-  }, [detailsOpen]);
+    }
+  }, [detailRevealSeq]);
   const focusTarget = React.useMemo(
     () => (result && model ? W.recentFocus(model) : { available: false, label: '定位最近报工' }),
     [result, model],
@@ -839,6 +842,7 @@ function Content({ onNavigate, initialContext }) {
   }
   function select(item, report, { openDetails = true } = {}) {
     setLocateNotice('');
+    if (openDetails && !detailsOpen) setDetailRevealSeq((n) => n + 1);
     patch({
       selected: item.task.task_ref,
       report: report ? report.report_ref : null,

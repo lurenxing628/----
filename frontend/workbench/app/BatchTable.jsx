@@ -3,6 +3,7 @@ import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { Button, Modal, ErrorBox, EmptyState } from './ResourceControls.jsx';
+import { WorkbenchIcon as Icon } from './shared/ui/icons.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchScrollShadows from './WorkbenchScrollShadows.js';
 
@@ -229,14 +230,22 @@ function BatchTable({
                         >
                           <span className="batch-sort-label">{name}</span>
                         </Button>
-                        <Button
-                          className="linkbtn wb-column-filter"
-                          icon="filter"
+                        <button
+                          type="button"
+                          className="linkbtn wb-column-filter wb-icon-only"
                           aria-label={'筛选' + name}
                           aria-pressed={hasFilter}
-                          onClick={() => onFilter(key)}
-                          disabled={disabled}
-                        />
+                          aria-disabled={disabled || undefined}
+                          title={'筛选' + name}
+                          onClick={(event) => {
+                            if (disabled) return;
+                            if (document.activeElement !== event.currentTarget)
+                              event.currentTarget.focus({ preventScroll: true });
+                            onFilter(key);
+                          }}
+                        >
+                          <Icon name="filter" />
+                        </button>
                       </div>
                     )}
                     <span
@@ -356,7 +365,13 @@ function BatchTable({
                 })}
                 <td className="wb-col-actions">
                   <div className="batch-head">
-                    <Button className="mini" icon="chevron-right" onClick={() => onOpen(row.ref)} disabled={disabled}>
+                    <Button
+                      className="mini"
+                      icon="chevron-right"
+                      data-batch-open={row.ref}
+                      onClick={() => onOpen(row.ref)}
+                      disabled={disabled}
+                    >
                       查看/编辑
                     </Button>
                     {onPin && (

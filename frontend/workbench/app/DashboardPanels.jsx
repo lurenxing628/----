@@ -407,7 +407,7 @@ function List({ data, selected, busy, onSelect, query, onClear }) {
                   icon="chevron-right"
                   aria-label={'查看 ' + row.subject + ' ' + C.categories[row.category]}
                   disabled={busy}
-                  onClick={() => onSelect(row.item_ref)}
+                  onClick={(event) => onSelect(row.item_ref, event.currentTarget)}
                 >
                   详情
                 </Button>
@@ -706,50 +706,74 @@ function Evidence({ source }) {
 }
 
 // busy：列表正在重读，或这条条目重读还没读回（屏上是上一次读回的条目），处置、看历史与跳转等读回后再做；关闭照常可用。
-function Detail({ item, busy, onHandle, onHistory, navigate, onClose }) {
+function Detail({
+  itemRef,
+  item,
+  loading = false,
+  error = null,
+  busy,
+  onHandle,
+  onHistory,
+  navigate,
+  onClose,
+  triggerRef,
+  autoFocus = false,
+  onFocused,
+}) {
+  const detailKey = item ? item.item_ref : itemRef;
   return (
     <WorkbenchDetailPanel
       title="风险条目详情"
-      subtitle={item.subject + ' · ' + C.categories[item.category]}
-      detailKey={item.item_ref}
+      subtitle={item ? item.subject + ' · ' + C.categories[item.category] : error ? '详情读取失败' : '正在读取条目详情'}
+      detailKey={detailKey}
       onClose={onClose}
+      triggerRef={triggerRef}
+      autoFocus={autoFocus}
+      onFocused={onFocused}
     >
-      <section className="dy-detail" aria-label="条目详情" data-detail-ref={item.item_ref} aria-busy={busy}>
-        <div className="dy-heading">
-          <div className="dy-tools">
-            <Risk risk={item.risk} />
-            <Status handling={item.handling} />
+      {!item ? (
+        <div className="dy-detail" data-detail-ref={detailKey} aria-busy={loading}>
+          <ErrorBox error={error} />
+          {loading && <EmptyState kind="loading" title="正在读取这条记录的详情" />}
+        </div>
+      ) : (
+        <section className="dy-detail" aria-label="条目详情" data-detail-ref={item.item_ref} aria-busy={busy}>
+          <div className="dy-heading">
+            <div className="dy-tools">
+              <Risk risk={item.risk} />
+              <Status handling={item.handling} />
+            </div>
           </div>
-        </div>
-        <p>{item.risk.message}</p>
-        <Facts handling={item.handling} />
-        {item.category === 'delivery' && item.delay_diagnosis && (
-          <DelayDiagnosisPanel
-            diagnosis={item.delay_diagnosis}
-            onNavigateTarget={(target) => navigate(target, item)}
-            disabled={busy}
-          />
-        )}
-        <Evidence source={item.source} />
-        <div className="dy-tools">
-          <Button
-            className="btn primary"
-            icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'}
-            disabled={busy}
-            onClick={onHandle}
-          >
-            {item.handling.status === 'closed' ? '重新打开处置' : '登记处置'}
-          </Button>
-          <Button icon="history" disabled={busy} onClick={onHistory}>
-            查看处置历史
-          </Button>
-          {item.navigation.map((n, i) => (
-            <Button key={i} icon="arrow-right" disabled={busy} onClick={() => navigate(n, item)}>
-              {navigationLabels[n.view]}
+          <p>{item.risk.message}</p>
+          <Facts handling={item.handling} />
+          {item.category === 'delivery' && item.delay_diagnosis && (
+            <DelayDiagnosisPanel
+              diagnosis={item.delay_diagnosis}
+              onNavigateTarget={(target) => navigate(target, item)}
+              disabled={busy}
+            />
+          )}
+          <Evidence source={item.source} />
+          <div className="dy-tools">
+            <Button
+              className="btn primary"
+              icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'}
+              disabled={busy}
+              onClick={onHandle}
+            >
+              {item.handling.status === 'closed' ? '重新打开处置' : '登记处置'}
             </Button>
-          ))}
-        </div>
-      </section>
+            <Button icon="history" disabled={busy} onClick={onHistory}>
+              查看处置历史
+            </Button>
+            {item.navigation.map((n, i) => (
+              <Button key={i} icon="arrow-right" disabled={busy} onClick={() => navigate(n, item)}>
+                {navigationLabels[n.view]}
+              </Button>
+            ))}
+          </div>
+        </section>
+      )}
     </WorkbenchDetailPanel>
   );
 }

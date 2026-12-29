@@ -382,7 +382,7 @@ function Detail({
       panel.current.scrollIntoView({ block: 'nearest' });
     };
     inspectFocus.current = focus;
-    if (task && revealOnMount !== false) focus();
+    if (task && revealOnMount) focus();
     return () => {
       inspectFocus.current = null;
     };

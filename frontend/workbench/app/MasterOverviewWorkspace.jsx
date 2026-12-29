@@ -11,6 +11,7 @@ import MasterOverviewDetail from './MasterOverviewDetail.jsx';
 import { ref48, failure, nonempty } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
 import { useAsyncAction } from './shared/session/async-action.js';
+import { watchUserInterrupt } from './shared/ui/user-interrupt.js';
 
 // 键集、定位与恢复浏览的互斥已由 WorkbenchNavigation.admit 按受控导航声明准入，这里核对取值。
 function readContext(context) {
@@ -214,13 +215,17 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     [columnText, setColumnText] = React.useState('');
   const [actionError, setActionError] = React.useState(null);
   const opener = React.useRef(null),
-    listRef = React.useRef(null);
+    listRef = React.useRef(null),
+    columnOpenerRef = React.useRef(null),
+    columnReturnKeyRef = React.useRef(null),
+    clearColumnReturnRef = React.useRef(null),
+    clearLocateFocusRef = React.useRef(null);
   const exported = useAsyncAction([request]);
   const domainsId = React.useId();
   // 侧栏记住整份浏览位置（read_view：筛选、翻页、选中资料、详情页签与详情页码）：用户主动改这些时解除当前条目的侧栏锁；
   // 「刷新资料」只在它真的挪动了记住的位置时解除。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const detailFocus = React.useRef(!!(initial.locate || initial.selected));
+  const [detailFocus, setDetailFocus] = React.useState(!!initial.locate);
   // 一次读取得到一页清单（显式定位时随页带回该条详情）。统计是整份快照的统计、与筛选无关，接续读取期间一直显示上一次结果（keep 不变）；
   // 清单在同一筛选翻页时继续显示上一次结果（表格标 aria-busy，行内按钮与翻页在读取期间不可用），换筛选、定位与恢复先清空。导出与翻页只读当前结果。
   const read = useQuery((signal) => readPage(request, signal), [request], { keep: 'master-overview' });
@@ -249,6 +254,78 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     currentDetailError = detailRead.error;
   const currentScope = React.useRef(scope);
   currentScope.current = scope;
+  function columnFilterButton(key) {
+    if (!key || !listRef.current) return null;
+    return listRef.current.querySelector(`th[data-column="${key}"] button.wb-column-filter`);
+  }
+  function cancelColumnReturn() {
+    columnReturnKeyRef.current = null;
+    if (clearColumnReturnRef.current) {
+      clearColumnReturnRef.current();
+      clearColumnReturnRef.current = null;
+    }
+  }
+  function armColumnReturn(key) {
+    cancelColumnReturn();
+    if (!key) return;
+    columnReturnKeyRef.current = key;
+    clearColumnReturnRef.current = watchUserInterrupt(
+      cancelColumnReturn,
+      (target) => target === columnFilterButton(columnReturnKeyRef.current),
+    );
+  }
+  function cancelLocateFocus() {
+    if (clearLocateFocusRef.current) {
+      clearLocateFocusRef.current();
+      clearLocateFocusRef.current = null;
+    }
+  }
+  React.useEffect(() => cancelColumnReturn, []);
+  React.useEffect(() => {
+    if (!detailFocus || !request.locate) {
+      cancelLocateFocus();
+      return;
+    }
+    if (readError || (!pending && !selected)) {
+      cancelLocateFocus();
+      setDetailFocus(false);
+      return;
+    }
+    if (!pending) {
+      cancelLocateFocus();
+      return;
+    }
+    cancelLocateFocus();
+    clearLocateFocusRef.current = watchUserInterrupt(() => {
+      clearLocateFocusRef.current = null;
+      setDetailFocus(false);
+    });
+    return cancelLocateFocus;
+  }, [detailFocus, request.locate, !!readError, pending, !!selected]);
+  React.useLayoutEffect(() => {
+    if (!selected) {
+      opener.current = null;
+      return;
+    }
+    if (opener.current && opener.current.isConnected) return;
+    opener.current = (listRef.current && listRef.current.querySelector('tr[aria-selected="true"] button.lnk')) || null;
+  }, [selected, data]);
+  React.useLayoutEffect(() => {
+    const key = columnReturnKeyRef.current;
+    if (!key) return;
+    if (
+      readError ||
+      document.querySelector('[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup')
+    ) {
+      cancelColumnReturn();
+      return;
+    }
+    if (pending) return;
+    const button = columnFilterButton(key);
+    cancelColumnReturn();
+    if (button && button.isConnected && !button.disabled && button.getClientRects().length)
+      button.focus({ preventScroll: true });
+  }, [pending, !!readError, scope.view]);
   async function readPage(next, signal) {
     if (initial.error) throw initial.error;
     const list = next.locate
@@ -271,7 +348,9 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   // （关详情时已把详情页签与页码复位到待维护项第 1 页）；已在第 1 页且没有打开详情时原地刷新，保锁。
   const refresh = () => {
     if ((data ? data.page.number : request.page) !== 1 || selected) unlockSidebar();
-    detailFocus.current = false;
+    cancelColumnReturn();
+    cancelLocateFocus();
+    setDetailFocus(false);
     reread({ scope: currentScope.current, page: 1 });
   };
   const shownMessage =
@@ -295,18 +374,41 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     },
     !!data && !pending && !detailPending && !currentDetailError && (!selected || !!currentDetail),
   );
-  function filter(patch) {
+  function filter(patch, returnColumn = null) {
     unlockSidebar();
-    detailFocus.current = false;
+    cancelLocateFocus();
+    setDetailFocus(false);
+    if (returnColumn) armColumnReturn(returnColumn);
+    else cancelColumnReturn();
     reread({ scope: C.scope({ ...scope, ...patch }), page: 1 });
     setColumn(null);
   }
+  function closeColumnFilter() {
+    const target =
+      (columnOpenerRef.current && columnOpenerRef.current.isConnected ? columnOpenerRef.current : null) ||
+      columnFilterButton(column);
+    cancelColumnReturn();
+    columnOpenerRef.current = null;
+    setColumn(null);
+    queueMicrotask(() => {
+      if (
+        target &&
+        target.isConnected &&
+        !target.disabled &&
+        target.getClientRects().length &&
+        !document.querySelector('[role="dialog"][aria-modal="true"]')
+      )
+        target.focus({ preventScroll: true });
+    });
+  }
   function select(row, button) {
     unlockSidebar();
+    cancelColumnReturn();
+    cancelLocateFocus();
     const next = selection(row),
       hit = capturedDetail(view, next, 'issues', 1);
-    detailFocus.current = true;
     opener.current = button;
+    setDetailFocus(true);
     if (
       !hit &&
       selected &&
@@ -339,15 +441,17 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   }
   function closeDetail() {
     unlockSidebar();
-    detailFocus.current = false;
+    cancelLocateFocus();
+    setDetailFocus(false);
     setChosen(closedAt(view));
-    const target = opener.current && opener.current.isConnected ? opener.current : listRef.current;
-    opener.current = target;
-    if (target) target.focus();
+    if (!(opener.current && opener.current.isConnected) && listRef.current)
+      listRef.current.focus({ preventScroll: true });
   }
   function locate(target) {
     unlockSidebar();
-    detailFocus.current = true;
+    cancelColumnReturn();
+    cancelLocateFocus();
+    setDetailFocus(true);
     setSearch('');
     setColumn(null);
     reread({ scope: data.scope, locate: target, page: 1 });
@@ -529,7 +633,7 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
               const filters = { ...scope.column_filters };
               if (columnText) filters[column] = columnText;
               else delete filters[column];
-              filter({ column_filters: filters });
+              filter({ column_filters: filters }, column);
             }}
           >
             <label>
@@ -545,7 +649,7 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
             <Button type="submit" icon="search">
               应用列筛选
             </Button>
-            <Button icon="x" aria-label="关闭列筛选" onClick={() => setColumn(null)} />
+            <Button icon="x" aria-label="关闭列筛选" onClick={closeColumnFilter} />
           </form>
         )}
         {Object.keys(scope.column_filters).length > 0 && (
@@ -564,6 +668,8 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
             loading={pending}
             error={readError}
             onFilter={(key) => {
+              cancelColumnReturn();
+              columnOpenerRef.current = columnFilterButton(key);
               setColumn(key);
               setColumnText(scope.column_filters[key] === undefined ? '' : scope.column_filters[key]);
             }}
@@ -574,6 +680,8 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
             onSize={(size) => filter({ size })}
             onPage={(page) => {
               unlockSidebar();
+              cancelLocateFocus();
+              setDetailFocus(false);
               reread({
                 scope: read.result.list.data.scope,
                 page,
@@ -595,7 +703,11 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
           loading={detailPending}
           error={currentDetailError}
           triggerRef={opener}
-          autoFocus={detailFocus.current}
+          autoFocus={detailFocus}
+          onFocused={() => {
+            cancelLocateFocus();
+            setDetailFocus(false);
+          }}
         />
       </div>
     </section>

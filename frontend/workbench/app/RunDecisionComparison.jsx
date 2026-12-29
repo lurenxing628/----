@@ -524,6 +524,7 @@ function comparisonContext(data, original = {}) {
   delete value.operation_ref;
   delete value.selected_row_ref;
   delete value.selected_segment_index;
+  delete value.details_open;
   ['reference_candidate_ref', 'range_start', 'range_end'].forEach((key) => delete value[key]);
   if (data.scope.comparison_mode === 'candidates' && data.scope.reference_state === 'available')
     value.reference_candidate_ref = data.scope.reference.candidate_ref;

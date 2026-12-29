@@ -69,11 +69,10 @@ function WorkspaceSession({
   const [projectionPage, setProjectionPage] = React.useState(initialContext.projection_page || 0);
   const [relatedTarget, setRelatedTarget] = React.useState(null);
   const [detailsOpen, setDetailsOpen] = React.useState(
-    initialContext.selected_task_ref !== undefined || initialContext.selected_batch_ref !== undefined,
+    (initialContext.selected_task_ref !== undefined || initialContext.selected_batch_ref !== undefined) &&
+      initialContext.details_open !== false,
   );
-  const [detailRevealOnMount, setDetailRevealOnMount] = React.useState(
-    () => view === 'gantt' && !pageLocate.locateBoard,
-  );
+  const [detailRevealOnMount, setDetailRevealOnMount] = React.useState(false);
   const detailsToggle = React.useRef(null);
   // 甘特与表格两种视图共用 .plan-main 两栏布局：并排预算由容器实测（data-detail-stacked），详情自动滚入读同一份结果。
   const planMain = React.useRef(null),
@@ -358,6 +357,7 @@ function WorkspaceSession({
     'selected_batch_ref',
     'resource_kind',
     'resource_ref',
+    'details_open',
   ])
     delete pageState[key];
   Object.assign(pageState, scope);
@@ -368,6 +368,7 @@ function WorkspaceSession({
         selected_task_ref: chosen.task.task_ref,
         selected_task_side: chosen.before ? 'before' : 'current',
         ...(chosen.segIndex !== null ? { selected_segment_index: chosen.segIndex } : {}),
+        ...(!detailsOpen ? { details_open: false } : {}),
       }
     : pendingBaselineFocus
       ? {
@@ -380,6 +381,7 @@ function WorkspaceSession({
           ...(initialFocus.current.resource !== undefined
             ? { resource_kind: initialFocus.current.resource.kind, resource_ref: initialFocus.current.resource.ref }
             : {}),
+          ...(!detailsOpen ? { details_open: false } : {}),
         }
       : pageState;
   // 本会话尚未落定任何成功主读时，先把已准入的入口意图（含主动换版/跟随最新正式计划与当前子签、分组轴）只写进当前历史条目，
@@ -423,6 +425,7 @@ function WorkspaceSession({
     setPaused(false);
     setSelected(null);
     setRelatedTarget(null);
+    setDetailRevealOnMount(false);
     if (!hasExplicitPlan) catalog.refresh();
     if (planRef) read.reload();
   }
@@ -430,6 +433,7 @@ function WorkspaceSession({
   function cancelRead() {
     setPaused(true);
     setRelatedTarget(null);
+    setDetailRevealOnMount(false);
   }
   // 用户在本页主动改侧栏记忆键（读取范围、搜索、分析子签与分页、甘特分组）时解开侧栏锁，读取落定后的快照照常进侧栏记忆。
   // 正在看跨页带来、还没固定的版本（钻取态）时页内改动不解开；固定这一版或跟随最新正式计划由外层 WorkspacePage 解开。
@@ -447,6 +451,7 @@ function WorkspaceSession({
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     setSelected(task ? { task, before, result: displayResult, segIndex, ...(locate ? { locate: true } : {}) } : null);
     if (task && openDetails) openInspector();
+    else if (!task) setDetailRevealOnMount(false);
   }
   // 选中一个批次：风险表点击与页面恢复的批次焦点都按永久 batch_ref 在这份结果的交付风险里精确找批次，选中它的首道已排工序。
   // 没有已排工序（整批待料）或找不到批次时清掉原来的选中，详情、调整动作与页面记下的工序随之撤下，并写明原因；
@@ -564,6 +569,7 @@ function WorkspaceSession({
     setDetailsOpen(true);
   }
   function collapseDetails() {
+    setDetailRevealOnMount(false);
     setDetailsOpen(false);
     detailsToggle.current.focus();
   }
@@ -592,6 +598,7 @@ function WorkspaceSession({
     setLocateError(null);
     setPaused(false);
     setSelected(null);
+    setDetailRevealOnMount(false);
     read.reload();
   }
   function selectRelated(ref) {
@@ -679,6 +686,7 @@ function WorkspaceSession({
       onCollapse={collapseDetails}
       compact={view === 'gantt'}
       revealOnMount={detailRevealOnMount}
+      onRevealed={() => setDetailRevealOnMount(false)}
       isStacked={isDetailStacked}
       renderTrial={trial}
       onField={openField}
@@ -886,6 +894,7 @@ function WorkspaceSession({
                     query={query}
                     onQuery={(value) => {
                       userEdit();
+                      if (relatedTarget) setRelatedTarget(null);
                       setQuery(value);
                     }}
                     onRelaxQuery={() => setQuery('')}
@@ -959,6 +968,7 @@ const planKeys = [
   'selected_batch_ref',
   'resource_kind',
   'resource_ref',
+  'details_open',
 ];
 // 换计划或切换选版模式按模式与计划身份重建会话：这一层持有跨计划保留的目录状态、分析页签和甘特分组轴；由 context 单一状态表达选版模式：
 // 不带 plan_ref 且显式 follow_latest: true 或未携带 return_to 时跟随目录第一页最新正式计划（不把自动解析的 plan_ref 写死进上下文或页面记忆），

@@ -104,6 +104,7 @@ _CANDIDATE_FIELDS = (
     "detail_queries",
     "detail_query",
     "drill_range_adjusted",
+    "details_open",
     _RETURN,
 )
 # 侧栏回到所看的排产与候选、比较方式、范围、页签和明细条件；所选安排行（工序、实占段）、资源焦点、所选批次、
@@ -165,6 +166,7 @@ _PLAN_CENTER = [
             "gantt_mode",
             "resource_kind",
             "resource_ref",
+            "details_open",
             _RETURN,
         ),
         name="plan",
@@ -174,6 +176,7 @@ _PLAN_CENTER = [
             "selected_segment_index": ["selected_task_ref"],
             "resource_kind": ["resource_ref"],
             "resource_ref": ["selected_task_ref", "resource_kind"],
+            "details_open": ["selected_task_ref"],
         },
         excludes={
             "selected_batch_ref": ["selected_task_ref"],
@@ -372,13 +375,27 @@ NAVIGATION_RULES = {
     "reports": {"restore": _REPORT},
     "calib": {"restore": [_state(_CALIB, sidebar=_CALIB)]},
     "system": {"restore": [_state(_SYSTEM, sidebar=_SYSTEM)]},
-    # 试调侧栏回到所看的草稿、方案或新建来源；从计划甘特带来的原任务定位和返回链是 entry。
+    # 试调侧栏回到所看的草稿、方案或新建来源；从计划甘特带来的原任务定位、已取消新增态、详情开合和返回链是 entry。
     "trial": {
         "restore": [
             _state(
-                ("kind", "draft_ref", "scenario_ref", "base", "scope", "task_origin", _RETURN),
-                requires={"scope": ["base"]},
-                excludes={"draft_ref": ["scenario_ref", "base"], "scenario_ref": ["base", "task_origin"]},
+                (
+                    "kind",
+                    "draft_ref",
+                    "scenario_ref",
+                    "base",
+                    "scope",
+                    "task_origin",
+                    "create_dismissed",
+                    "details_open",
+                    _RETURN,
+                ),
+                requires={"scope": ["base"], "create_dismissed": ["base"]},
+                excludes={
+                    "draft_ref": ["scenario_ref", "base"],
+                    "scenario_ref": ["base", "task_origin"],
+                    "details_open": ["base"],
+                },
                 sidebar=("kind", "draft_ref", "scenario_ref", "base", "scope"),
             )
         ],

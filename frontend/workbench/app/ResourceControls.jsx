@@ -555,12 +555,32 @@ function modalItems(entry) {
 }
 function focusModal(entry, preferred) {
   const items = modalItems(entry);
+  const field = items.find((node) => node.matches('input,select,textarea'));
   const target =
-    [preferred, entry.last].find((node) => modalFocusable(node) && entry.root.contains(node)) ||
-    items.find((node) => node.matches('input,select,textarea')) ||
-    items[0] ||
-    entry.root;
+    [preferred, entry.last].find((node) => node !== entry.root && modalFocusable(node) && entry.root.contains(node)) ||
+    field ||
+    (entry.locked ? entry.root : items[0] || entry.root);
   if (document.activeElement !== target) target.focus();
+}
+function keepInModalBody(root, node) {
+  if (!node || node === root || !root.contains(node)) return;
+  const body = node.closest('.modal-body,.modal-b');
+  if (!body || !root.contains(body)) return;
+  const rect = node.getBoundingClientRect();
+  const bounds = body.getBoundingClientRect();
+  if (rect.top < bounds.top || rect.bottom > bounds.bottom) node.scrollIntoView({ block: 'nearest' });
+}
+function inheritOrigin(entry, restores) {
+  const seen = new Set();
+  let current = entry;
+  while (current.origin[0]) {
+    const replaced = restores.find((old) => old !== current && !seen.has(old) && old.root.contains(current.origin[0]));
+    if (!replaced) break;
+    seen.add(replaced);
+    entry.origin = replaced.origin;
+    if (entry.parent === replaced) entry.parent = replaced.parent;
+    current = replaced;
+  }
 }
 // Where a dialog's focus came from: the launcher (or the last activated Button once focus has already dropped to
 // <body>) followed by its containers, nearest first and stopping before <body>. Captured while the launcher is mounted.
@@ -592,6 +612,9 @@ function syncModalFocus() {
     modalFocusQueued = false;
     const restores = modalRestores.reverse();
     modalRestores = [];
+    if (restores.length) {
+      modalStack.forEach((entry) => inheritOrigin(entry, restores));
+    }
     const top = topModal(),
       lockModal = hasScrollLockModal();
     if (lockModal && !releaseModalScroll) releaseModalScroll = acquireScrollLock();
@@ -601,9 +624,16 @@ function syncModalFocus() {
       release();
     }
     if (top) {
+      const unlocked = Boolean(top.justUnlocked);
+      top.justUnlocked = false;
       const previous = restoreCandidate(restores, true, (node) => modalFocusable(node) && top.root.contains(node));
-      if (previous || !top.root.contains(document.activeElement) || !modalFocusable(document.activeElement))
+      const active = document.activeElement;
+      if (previous || !top.root.contains(active) || !modalFocusable(active) || active === top.root) {
         focusModal(top, previous);
+        keepInModalBody(top.root, document.activeElement);
+      } else if (unlocked) {
+        keepInModalBody(top.root, active);
+      }
     } else {
       const previous = restoreCandidate(
         restores,
@@ -657,8 +687,9 @@ function modalKeydown(event) {
 function retainModalFocus(event) {
   const entry = topModal();
   if (!entry) return;
-  if (entry.root.contains(event.target)) entry.last = event.target;
-  else focusModal(entry);
+  if (entry.root.contains(event.target)) {
+    if (event.target !== entry.root) entry.last = event.target;
+  } else focusModal(entry);
 }
 function mountModal(entry) {
   // Portal descendants retain React ancestry even when their DOM is outside the parent dialog.
@@ -704,7 +735,9 @@ function Modal({ title, icon, children, footer, onClose, locked, labelId, suspen
     }
   }
   React.useLayoutEffect(() => {
+    const wasLocked = entry.current.locked;
     Object.assign(entry.current, { root: ref.current, close: requestClose, locked, suspended });
+    if (wasLocked && !locked) entry.current.justUnlocked = true;
     syncModalFocus();
   });
   React.useLayoutEffect(() => {

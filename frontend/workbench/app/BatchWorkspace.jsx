@@ -22,6 +22,7 @@ import BatchWithdrawDialog from './BatchWithdrawDialog.jsx';
 import { SavedNotice, savedNotice } from './ResourceForms.jsx';
 import { failure, object, ref48 } from './shared/contract/kit.js';
 import { findBadNativeInputs } from './shared/dom/native-input-validity.js';
+import { watchUserInterrupt } from './shared/ui/user-interrupt.js';
 
 const defaults = { query: '', page: 1, size: 20, sort: 'business_code', direction: 'asc', column_filters: {} };
 const emptyBulk = { priority: '', due_date: '', remark: '' };
@@ -192,7 +193,9 @@ function BatchWorkspace({ initialContext, onNav }) {
   const pageRef = React.useRef(null),
     pageErrorRef = React.useRef(null),
     bulkFormRef = React.useRef(null),
-    bulkErrorRef = React.useRef(null);
+    bulkErrorRef = React.useRef(null),
+    listOriginRef = React.useRef(null),
+    returnFocusRef = React.useRef(null);
   useFormErrorReveal({
     error: previewError,
     scopeRef: bulkFormRef,
@@ -281,6 +284,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   // 保存后回到第 1 页、退役批次、钉死后的重读与读取失败后的重试都不是用户改浏览位置，不解除。
   // 筛选、排序、每页条数都回到第 1 页：合并后的浏览位置与记住的位置逐项相同（同词重搜、已清空时再清空）就不是改了位置，不解锁。
   function filter(patch) {
+    listOriginRef.current = null;
     beginAction();
     if (!WorkbenchNavigation.same(memoryScope({ ...scope, ...patch, page: 1 }), rememberedScope)) unlockSidebar();
     setScope((current) => ({ ...current, ...patch, page: 1 }));
@@ -291,6 +295,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   }
   // 「刷新批次列表」回到第 1 页：原先不在第 1 页才改了记住的位置，才解锁；已在第 1 页时原地刷新保锁。
   function refreshFirstPage() {
+    listOriginRef.current = null;
     beginAction();
     if (effectiveScope.page !== 1) unlockSidebar();
     setScope((current) => ({ ...current, page: 1 }));
@@ -301,6 +306,7 @@ function BatchWorkspace({ initialContext, onNav }) {
     setSelected(refs);
   }
   function beginAction() {
+    returnFocusRef.current = null;
     setActionError(null);
     setPreviewRefreshError(null);
     previewSession.clearError();
@@ -315,7 +321,47 @@ function BatchWorkspace({ initialContext, onNav }) {
     unlockSidebar();
     setOpened(ref);
   }
+  function closeDetail() {
+    const returning = listOriginRef.current || opened;
+    listOriginRef.current = null;
+    openBatch(null);
+    returnFocusRef.current = returning;
+  }
+  React.useLayoutEffect(() => {
+    if (opened !== null || !returnFocusRef.current) return;
+    if (list.error || blocked) {
+      returnFocusRef.current = null;
+      return;
+    }
+    if (list.loading) return;
+    const targetRef = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const root = pageRef.current;
+    if (!root) return;
+    const button = Array.from(root.querySelectorAll('button[data-batch-open]')).find(
+      (node) => node.getAttribute('data-batch-open') === targetRef,
+    );
+    if (!button || button.disabled || !button.getClientRects().length) return;
+    button.focus({ preventScroll: true });
+    const rect = button.getBoundingClientRect();
+    const page = button.closest('.page-content');
+    const pageBounds = page ? page.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const frame = button.closest('.wb-table-frame');
+    const frameBounds = frame ? frame.getBoundingClientRect() : null;
+    const outside = (bounds) => rect.top < bounds.top || rect.bottom > bounds.bottom;
+    if (outside(pageBounds) || (frameBounds && outside(frameBounds))) {
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [opened, data, list.loading, list.error, blocked]);
+  React.useEffect(() => {
+    if (opened !== null || !returnFocusRef.current || !list.loading || list.error || blocked) return undefined;
+    return watchUserInterrupt(() => {
+      returnFocusRef.current = null;
+    });
+  }, [opened, list.loading, list.error, blocked]);
   function clearFilters() {
+    listOriginRef.current = null;
     if (initError) {
       setInitError(null);
       setSelected([]);
@@ -648,7 +694,7 @@ function BatchWorkspace({ initialContext, onNav }) {
           onRetry={detail.reload}
           error={pageReadError(detail.error, settlement.error)}
           result={detailResult}
-          onBack={() => openBatch(null)}
+          onBack={closeDetail}
           onEdit={() => openEditor(false)}
           onDelete={deletion}
           onPin={togglePin}
@@ -766,7 +812,10 @@ function BatchWorkspace({ initialContext, onNav }) {
             scope={scope}
             selected={selected}
             setSelected={select}
-            onOpen={openBatch}
+            onOpen={(ref) => {
+              listOriginRef.current = ref;
+              openBatch(ref);
+            }}
             onDelete={deletion}
             onPin={togglePin}
             onSort={sortBy}

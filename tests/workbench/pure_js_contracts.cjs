@@ -4078,11 +4078,101 @@ async function runChoiceAndOutsourcingContracts() {
   runChoiceStateMachineProperty();
 }
 
+async function runNavigationContracts() {
+  const { execFileSync } = require('node:child_process');
+  const rootDir = path.resolve(__dirname, '../..');
+  const python = [path.join(rootDir, '.venv/bin/python'), path.join(rootDir, '.venv/Scripts/python.exe')].find((p) =>
+    fs.existsSync(p),
+  ) || 'python3';
+  const boot = JSON.parse(
+    execFileSync(
+      python,
+      [
+        '-c',
+        'import json; from web.routes.workbench.navigation_metadata import NAVIGATION_RULES, VIEW_TITLES; print(json.dumps({"navigation_rules": NAVIGATION_RULES, "titles": VIEW_TITLES}))',
+      ],
+      { cwd: rootDir, encoding: 'utf8' },
+    ),
+  );
+  const Nav = await loadModule('WorkbenchNavigation.js');
+  const PlanNav = await loadModule('PlanNavigation.js');
+  const Trial = await loadModule('TrialContract.js');
+
+  const taskOrigin = { plan_ref: ref(1), operation_ref: ref(2), task_ref: ref(3) };
+
+  // Candidate variant: details_open allowed without selected_row_ref (unplanned ops only have operation_ref), excluded from sidebar
+  const candCtx = { run_ref: ref(10), candidate_ref: ref(11), operation_ref: ref(12), details_open: false };
+  Nav.admit(boot, 'analysis', candCtx);
+  Nav.admit(boot, 'run', candCtx);
+  const candProj = Nav.sidebarProjection(boot, 'analysis', candCtx);
+  assert.equal(Object.hasOwn(candProj.kept, 'details_open'), false);
+  assert.equal(candProj.entry, true);
+  for (const bad of ['false', 0, null, undefined]) {
+    assert.throws(() => Nav.admit(boot, 'analysis', { ...candCtx, details_open: bad }), /定位信息无效/);
+  }
+
+  // Plan variant: details_open requires selected_task_ref, must be boolean, excluded from sidebar
+  const planCtx = { selected_task_ref: ref(20), details_open: false };
+  Nav.admit(boot, 'analysis', planCtx);
+  Nav.admit(boot, 'gantt', planCtx);
+  assert.equal(Object.hasOwn(Nav.sidebarProjection(boot, 'gantt', planCtx).kept, 'details_open'), false);
+  assert.throws(() => Nav.admit(boot, 'gantt', { details_open: false }), /定位信息无效/);
+  for (const bad of ['false', 0, null, undefined]) {
+    assert.throws(() => Nav.admit(boot, 'gantt', { selected_task_ref: ref(20), details_open: bad }), /定位信息无效/);
+    assert.throws(() => PlanNav.accept({ selected_task_ref: ref(20), details_open: bad }), /定位信息无效/);
+  }
+  assert.deepEqual(PlanNav.accept({ selected_task_ref: ref(20), details_open: false }), planCtx);
+  assert.deepEqual(PlanNav.accept({ selected_task_ref: ref(20), details_open: true }), {
+    selected_task_ref: ref(20),
+    details_open: true,
+  });
+
+  // Trial variant: create_dismissed requires base; details_open excludes base; neither leaks into sidebar; plain draft hasEntry === false
+  const createDismissedCtx = { base: { plan_ref: ref(1) }, create_dismissed: true };
+  Nav.admit(boot, 'trial', createDismissedCtx);
+  const dismissedProj = Nav.sidebarProjection(boot, 'trial', createDismissedCtx);
+  assert.deepEqual(dismissedProj.kept, { base: { plan_ref: ref(1) } });
+  assert.equal(dismissedProj.entry, true);
+  assert.throws(() => Nav.admit(boot, 'trial', { create_dismissed: true }), /定位信息无效/);
+  assert.throws(() => Nav.admit(boot, 'trial', { base: { plan_ref: ref(1) }, details_open: false }), /定位信息无效/);
+
+  const draftWithOriginCtx = { draft_ref: ref(30), task_origin: taskOrigin, details_open: false };
+  Nav.admit(boot, 'trial', draftWithOriginCtx);
+  const draftOriginProj = Nav.sidebarProjection(boot, 'trial', draftWithOriginCtx);
+  assert.deepEqual(draftOriginProj.kept, { draft_ref: ref(30) });
+  assert.equal(draftOriginProj.entry, true);
+
+  const plainDraftCtx = { draft_ref: ref(30) };
+  Nav.admit(boot, 'trial', plainDraftCtx);
+  assert.equal(Nav.hasEntry(boot, 'trial', plainDraftCtx), false);
+  assert.deepEqual(Nav.sidebarProjection(boot, 'trial', plainDraftCtx).kept, plainDraftCtx);
+
+  for (const bad of ['true', 1, null, undefined]) {
+    assert.throws(() => Nav.admit(boot, 'trial', { base: { plan_ref: ref(1) }, create_dismissed: bad }), /定位信息无效/);
+    assert.throws(() => Nav.admit(boot, 'trial', { draft_ref: ref(30), details_open: bad }), /定位信息无效/);
+    assert.throws(() => Trial.target({ base: { plan_ref: ref(1) }, create_dismissed: bad }), /试调数据不完整/);
+    assert.throws(() => Trial.target({ draft_ref: ref(30), details_open: bad }), /试调数据不完整/);
+  }
+  assert.deepEqual(Trial.target(createDismissedCtx), createDismissedCtx);
+  assert.deepEqual(Trial.target(draftWithOriginCtx), draftWithOriginCtx);
+
+  // Recursive return_to admission enforces boolean type on nested context
+  assert.throws(
+    () =>
+      Nav.admit(boot, 'trial', {
+        draft_ref: ref(30),
+        return_to: { view: 'gantt', context: { selected_task_ref: ref(20), details_open: 'false' } },
+      }),
+    /定位信息无效/,
+  );
+}
+
 (async () => {
   const started = process.hrtime.bigint();
   await runFormatAndPickerContracts();
   await runGuardsContracts();
   await runTermsExecutorPreflightAndRouteDraftContracts();
+  await runNavigationContracts();
   await runGanttAlgorithmContracts();
   await runDashboardAndReplayContracts();
   await runChoiceAndOutsourcingContracts();

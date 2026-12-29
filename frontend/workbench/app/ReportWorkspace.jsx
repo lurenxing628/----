@@ -14,6 +14,7 @@ import ReportDetail from './ReportDetail.jsx';
 import ReportCatalog from './ReportCatalog.jsx';
 import { Button, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import { failure, object, ref48 } from './shared/contract/kit.js';
+import { watchUserInterrupt } from './shared/ui/user-interrupt.js';
 
 let pendingViewFocus = null;
 const EMPTY_SELECTION = { selected: null, selectedReport: null };
@@ -68,6 +69,10 @@ function Workspace({
   const [detailView, setDetailView] = React.useState(initialDetailView);
   const [detailNotice, setDetailNotice] = React.useState(null);
   const [lastChoices, setLastChoices] = React.useState({});
+  const [detailFocus, setDetailFocus] = React.useState(false);
+  const listPaneRef = React.useRef(null),
+    openerRef = React.useRef(null),
+    clearViewFocusRef = React.useRef(null);
   // 改变侧栏记忆键（范围、专题、查看状态、所选工序、图表与目录开合、资源工时与详情分页）的用户操作同步解开本条目的侧栏锁。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const input = { ...scope, ...state };
@@ -148,8 +153,19 @@ function Workspace({
   React.useEffect(() => {
     if (data) setLastChoices(data.choices);
   }, [response]);
+  React.useLayoutEffect(() => {
+    if (!selected) {
+      openerRef.current = null;
+      return;
+    }
+    if (openerRef.current && openerRef.current.isConnected) return;
+    openerRef.current =
+      (listPaneRef.current && listPaneRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button')) ||
+      null;
+  }, [selected, selectedRow]);
   const changeScope = (next) => {
     unlockSidebar();
+    setDetailFocus(false);
     setScope(next);
     setState((old) => ({ ...(settledTable || old), page: 1 }));
     setSelection(EMPTY_SELECTION);
@@ -159,17 +175,26 @@ function Workspace({
   };
   const changePage = (patch) => {
     unlockSidebar();
+    setDetailFocus(false);
     setState((old) => ({ ...(settledTable || old), ...patch }));
     setSelection(EMPTY_SELECTION);
     setDetailNotice(null);
   };
-  const selectOperation = (selected, selectedReport = null) => {
+  const selectOperation = (nextSelected, nextReport = null) => {
     unlockSidebar();
-    setSelection(normalizeSelection(selected, selectedReport));
+    if (nextSelected !== null) {
+      const active = document.activeElement;
+      openerRef.current = active && listPaneRef.current && listPaneRef.current.contains(active) ? active : null;
+      setDetailFocus(true);
+    } else {
+      setDetailFocus(false);
+    }
+    setSelection(normalizeSelection(nextSelected, nextReport));
     setDetailNotice(null);
-    if (selected !== null) setDetailView({ page: 1, size: 10 });
+    if (nextSelected !== null) setDetailView({ page: 1, size: 10 });
   };
   const handleDetailOutOfScope = React.useCallback((message) => {
+    setDetailFocus(false);
     setSelection(EMPTY_SELECTION);
     setDetailNotice(message || '这道工序不在当前筛选结果里，请刷新列表或调整筛选条件后重新选择。');
   }, []);
@@ -219,13 +244,38 @@ function Workspace({
   const review = mode === 'review';
   const title = review ? '执行复盘' : '报表中心';
   React.useLayoutEffect(() => {
-    if (pendingViewFocus !== mode) return;
-    const tab = document.getElementById('analytics-view-' + mode);
-    if (tab && !tab.disabled) {
-      tab.focus();
-      pendingViewFocus = null;
+    const claimed = pendingViewFocus === mode;
+    pendingViewFocus = null;
+    if (!claimed) {
+      clearViewFocusRef.current = null;
+      return;
     }
-  }, [mode, !!data]);
+    const stop = () => {
+      if (clearViewFocusRef.current === stop) clearViewFocusRef.current = null;
+      dispose();
+    };
+    const dispose = watchUserInterrupt(
+      stop,
+      (target) => target instanceof Element && Boolean(target.closest('.wb-view-tabs')),
+    );
+    clearViewFocusRef.current = stop;
+    return stop;
+  }, [mode]);
+  React.useLayoutEffect(() => {
+    const stop = clearViewFocusRef.current;
+    if (!stop) return;
+    if (
+      request.error ||
+      document.querySelector('[role="dialog"][aria-modal="true"],[data-wb-table-filter],.wb-control-popup')
+    ) {
+      stop();
+      return;
+    }
+    if (!data) return;
+    const tab = document.getElementById('analytics-view-' + mode);
+    if (tab && !tab.disabled) tab.focus({ preventScroll: true });
+    stop();
+  }, [mode, !!data, !!request.error]);
   const go = (target, resume = false) => {
     if (!resume && initialContext.return_to && initialContext.return_to.view === target)
       return onNav(target, initialContext.return_to.context);
@@ -445,7 +495,7 @@ function Workspace({
                   </div>
                 </div>
                 <div className={'rw-result-content' + (selected ? ' wb-detail-layout' : '')}>
-                  <div className="rw-list-pane">
+                  <div className="rw-list-pane" ref={listPaneRef}>
                     <Table
                       data={view}
                       title={
@@ -461,6 +511,7 @@ function Workspace({
                   {selected && (
                     <ReportDetail
                       operationRef={selected}
+                      detailKey={selectedReport ? selected + ':' + selectedReport : selected}
                       input={{
                         ...ReportAPI.requestScope(view.scope),
                         topic: view.topic,
@@ -473,6 +524,9 @@ function Workspace({
                       view={detailView}
                       onView={setDetailView}
                       onOpenOperation={navigateOperation}
+                      triggerRef={openerRef}
+                      autoFocus={detailFocus}
+                      onFocused={() => setDetailFocus(false)}
                     />
                   )}
                 </div>
@@ -541,6 +595,7 @@ function GuardedWorkspace({ initialContext, ...props }) {
     initialResourceView = admitResourceView(initialContext.resourceView);
     initialDetailView = admitDetailView(initialContext.detailView);
   } catch (error) {
+    pendingViewFocus = null;
     return (
       <section className="rw-workbench">
         <h2 className="wb-page-title">{props.mode === 'review' ? '执行复盘' : '报表中心'}</h2>

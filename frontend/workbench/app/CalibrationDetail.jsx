@@ -272,6 +272,9 @@ function Detail({
   onClose,
   onRefresh,
   stale,
+  triggerRef,
+  autoFocus = false,
+  onFocused,
 }) {
   const data = result && result.data,
     row = data && data.suggestion,
@@ -315,6 +318,9 @@ function Detail({
       title={row ? row.part_no + ' · ' + row.sequence + ' ' + row.operation_label : '已选校准记录'}
       subtitle="校准详情"
       onClose={onClose}
+      triggerRef={triggerRef}
+      autoFocus={autoFocus}
+      onFocused={onFocused}
     >
       {!row && (
         <Refs

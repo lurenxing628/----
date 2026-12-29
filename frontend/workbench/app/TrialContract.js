@@ -39,6 +39,8 @@ function target(v) {
   if (v.kind !== undefined) check(v.kind === (v.draft_ref ? 'draft' : v.scenario_ref ? 'scenario' : 'base'));
   keys.forEach((k) => (k === 'base' ? base(v[k]) : check(ref48(v[k]))));
   if (v.scope !== undefined) scope(v.scope);
+  if (Object.prototype.hasOwnProperty.call(v, 'create_dismissed')) check(typeof v.create_dismissed === 'boolean');
+  if (Object.prototype.hasOwnProperty.call(v, 'details_open')) check(typeof v.details_open === 'boolean');
   if (Object.prototype.hasOwnProperty.call(v, 'task_origin')) {
     origin(v.task_origin);
     check(keys.length === 1, '原任务定位只能指向原正式计划或指定草稿。');

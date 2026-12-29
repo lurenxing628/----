@@ -209,8 +209,12 @@ function Detail({
   downloadBusy,
   downloadDisabled,
   onClose,
+  autoFocus = false,
+  onFocused,
 }) {
-  const ref = React.useRef(null);
+  const ref = React.useRef(null),
+    focused = React.useRef(onFocused);
+  focused.current = onFocused;
   const file = kind === 'backups' && row.record_kind === 'backup_file',
     event = kind === 'backups' && !file;
   // 恢复、删除都用这一行的票：票被判过期时只在这里说一次，两个按钮只留悬停说明。
@@ -218,13 +222,17 @@ function Detail({
   const restoreReason = file ? reason || rowStale || A.blocked(data, 'restore') : '',
     deleteReason = file ? reason || rowStale || A.blocked(data, 'delete') : '';
   const display = (value) => (value === sharedReason || value === rowStale ? 'tooltip' : 'inline');
-  React.useEffect(() => {
-    const previous = document.activeElement;
-    ref.current.focus();
-    return () => {
-      if (previous && previous.isConnected) previous.focus();
-    };
-  }, []);
+  React.useLayoutEffect(() => {
+    if (!autoFocus) return;
+    ref.current.focus({ preventScroll: true });
+    const pageContent = ref.current.closest('.page-content');
+    if (pageContent) {
+      const bounds = pageContent.getBoundingClientRect();
+      const rect = ref.current.getBoundingClientRect();
+      if (rect.top < bounds.top || rect.bottom > bounds.bottom) ref.current.scrollIntoView({ block: 'nearest' });
+    }
+    if (focused.current) focused.current();
+  }, [row.key, autoFocus]);
   return (
     <section
       className="sm-detail"
@@ -233,7 +241,15 @@ function Detail({
       tabIndex={-1}
       ref={ref}
       onKeyDown={(event) => {
-        if (event.key === 'Escape') onClose();
+        if (
+          event.key !== 'Escape' ||
+          event.defaultPrevented ||
+          event.target.closest('[data-wb-table-filter],.wb-control-popup,[role="dialog"]')
+        )
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
       }}
     >
       <div className="sm-section-head">
@@ -335,10 +351,12 @@ function SystemMaintenanceRecords({
     [importBusy, setImportBusy] = React.useState(false),
     [importError, setImportError] = React.useState(null),
     [importedFile, setImportedFile] = React.useState('');
+  const [detailFocus, setDetailFocus] = React.useState(false);
   const sectionRef = React.useRef(null),
     filterErrorRef = React.useRef(null),
     transferErrorRef = React.useRef(null),
-    importInputRef = React.useRef(null);
+    importInputRef = React.useRef(null),
+    detailOpenerRef = React.useRef(null);
   const transferSeq = React.useRef(0),
     transferController = React.useRef(null),
     importController = React.useRef(null),
@@ -396,6 +414,7 @@ function SystemMaintenanceRecords({
     if (alive.current) setImportBusy(false);
   }
   function setSelected(row) {
+    if (!row) setDetailFocus(false);
     const nextBackupRef = row && kind === 'backups' && row.record_kind === 'backup_file' ? row.backup_ref : null;
     if (transfer && transfer.busy && transfer.backupRef !== null && transfer.backupRef !== nextBackupRef)
       abortTransfer();
@@ -550,11 +569,34 @@ function SystemMaintenanceRecords({
     setImportError(null);
     setImportedFile('');
   }
-  function chooseRecord(row) {
+  function chooseRecord(row, trigger = null) {
     unlockSidebar();
     setImportError(null);
     setImportedFile('');
+    if (row) {
+      detailOpenerRef.current = trigger;
+      setDetailFocus(true);
+    } else {
+      setDetailFocus(false);
+    }
     setSelected(row);
+  }
+  function closeDetail() {
+    const previous =
+      (detailOpenerRef.current && detailOpenerRef.current.isConnected ? detailOpenerRef.current : null) ||
+      (sectionRef.current && sectionRef.current.querySelector('tr[data-selected="true"] .wb-col-actions button'));
+    detailOpenerRef.current = null;
+    chooseRecord(null);
+    queueMicrotask(() => {
+      if (
+        previous &&
+        previous.isConnected &&
+        !previous.disabled &&
+        previous.getClientRects().length &&
+        !document.querySelector('[role="dialog"][aria-modal="true"]')
+      )
+        previous.focus({ preventScroll: true });
+    });
   }
   // 刷新清单回到第 1 页、放弃旧日志窗并收起选中记录：已在第 1 页且没有选中记录时记住的位置不变，原地刷新保锁。
   function refreshList() {
@@ -778,9 +820,9 @@ function SystemMaintenanceRecords({
                       className="sm-record-row"
                       data-selected={row === selected}
                       data-record-kind={row.record_kind}
-                      onClick={() => {
+                      onClick={(event) => {
                         command.clearOutcome();
-                        chooseRecord(row);
+                        chooseRecord(row, event.currentTarget.querySelector('.wb-col-actions button'));
                       }}
                     >
                       <td className="wb-col-key">
@@ -825,7 +867,7 @@ function SystemMaintenanceRecords({
                           onClick={(event) => {
                             event.stopPropagation();
                             command.clearOutcome();
-                            chooseRecord(row);
+                            chooseRecord(row, event.currentTarget);
                           }}
                         />
                       </td>
@@ -874,7 +916,9 @@ function SystemMaintenanceRecords({
           onDownload={downloadBackup}
           downloadBusy={downloadBusy}
           downloadDisabled={importBusy || transferStale}
-          onClose={() => chooseRecord(null)}
+          autoFocus={detailFocus}
+          onFocused={() => setDetailFocus(false)}
+          onClose={closeDetail}
         />
       )}
       {confirm && (

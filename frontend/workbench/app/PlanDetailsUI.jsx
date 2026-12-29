@@ -197,6 +197,7 @@ function TaskDetail({
   onCollapse,
   compact,
   revealOnMount,
+  onRevealed,
   isStacked,
   renderTrial,
   onField,
@@ -265,10 +266,12 @@ function TaskDetail({
     bodyRef = React.useRef(null);
   const selectionKey = task ? task.task_ref + ':' + (selected.before ? 'before' : 'current') : '';
   React.useEffect(() => {
-    if (revealOnMount && isStacked()) {
+    if (!revealOnMount) return;
+    if (isStacked()) {
       panel.current.focus({ preventScroll: true });
       panel.current.scrollIntoView({ block: 'nearest' });
     }
+    onRevealed();
   }, [revealOnMount]);
   // 只在页内从一道已选工序换到另一道时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的焦点）不动，
   // 详情的滚动位置归壳层恢复。

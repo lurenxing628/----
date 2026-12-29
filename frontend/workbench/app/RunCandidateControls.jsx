@@ -399,8 +399,8 @@ function Detail({
   task,
   segmentIndex,
   baselineItem = null,
-  reveal = 0,
-  revealOnMount = true,
+  reveal,
+  onRevealed,
   isStacked,
   onClose,
   onRelated,
@@ -419,6 +419,7 @@ function Detail({
     RecordSection = recordsCollapsible ? 'details' : 'section',
     RecordHeading = recordsCollapsible ? 'summary' : 'h4',
     panel = React.useRef(null),
+    heading = React.useRef(null),
     bodyRef = React.useRef(null);
   const selectionKey = task
     ? 'task:' + (task.row_ref || task.operation_ref) + ':' + (segmentIndex == null ? '' : segmentIndex)
@@ -429,10 +430,15 @@ function Detail({
         (baselineItem.segIndex == null ? '' : baselineItem.segIndex)
       : '';
   React.useEffect(() => {
-    if (panel.current && (reveal > 0 || (compact && revealOnMount && isStacked()))) {
+    if (!reveal || !panel.current) return;
+    if (reveal.focusHeading) {
+      if (heading.current) heading.current.focus({ preventScroll: true });
+      panel.current.scrollIntoView({ block: 'start', inline: 'nearest' });
+    } else if (compact && isStacked()) {
       panel.current.scrollIntoView({ block: 'nearest' });
     }
-  }, [compact, reveal, revealOnMount]);
+    onRevealed();
+  }, [compact, reveal]);
   // 只在页内从一道已选工序换到另一道时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的焦点）不动，
   // 详情的滚动位置归壳层恢复（与 PlanDetailsUI 同一规则）。
   const shownSelection = React.useRef('');
@@ -536,7 +542,9 @@ function Detail({
       aria-label={data.reference ? '正式归档工序详情' : '候选工序详情'}
     >
       <header className={compact ? 'wb-gantt-detail-header' : 'rc-heading'}>
-        <h3>{baseRow ? '原安排详情（只读）' : '工序详情'}</h3>
+        <h3 ref={heading} tabIndex={-1}>
+          {baseRow ? '原安排详情（只读）' : '工序详情'}
+        </h3>
         {compact ? (
           <Button icon="x" aria-label="收起工序详情" onClick={onCollapse} />
         ) : (

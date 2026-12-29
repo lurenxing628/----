@@ -15,7 +15,8 @@ function accept(context) {
       !(Number.isSafeInteger(context.selected_segment_index) && context.selected_segment_index >= 0)) ||
     (C.own(context, 'gantt_mode') && !['machine', 'operator', 'batch'].includes(context.gantt_mode)) ||
     (C.own(context, 'resource_kind') && !['machine', 'operator'].includes(context.resource_kind)) ||
-    (C.own(context, 'resource_ref') && !ref48(context.resource_ref))
+    (C.own(context, 'resource_ref') && !ref48(context.resource_ref)) ||
+    (C.own(context, 'details_open') && typeof context.details_open !== 'boolean')
   )
     throw failure('打开计划的定位信息无效，请从来源页面重新打开。');
   return context;

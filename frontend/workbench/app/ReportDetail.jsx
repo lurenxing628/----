@@ -64,6 +64,7 @@ function Record({ record, disabled, onLocate }) {
 // view 是记进页面状态的详情分页：用户翻页、改条数同步解开本条目的侧栏锁；记录变少时就地收回页码只改页面状态，不算用户操作。
 export default function ReportDetail({
   operationRef,
+  detailKey,
   input,
   busy,
   onClose,
@@ -71,6 +72,9 @@ export default function ReportDetail({
   onOpenOperation,
   view,
   onView,
+  triggerRef,
+  autoFocus = false,
+  onFocused,
 }) {
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const request = useQuery(
@@ -108,11 +112,14 @@ export default function ReportDetail({
   return (
     <WorkbenchDetailPanel
       className="rw-detail"
-      detailKey={operationRef}
+      detailKey={detailKey}
       title={row ? row.batch_label + ' · ' + row.operation_label : '工序详情'}
       subtitle="工序报表详情"
       actions={actions}
       onClose={onClose}
+      triggerRef={triggerRef}
+      autoFocus={autoFocus}
+      onFocused={onFocused}
     >
       <ErrorBox error={request.error} />
       {request.loading && <EmptyState kind="loading" title="正在读取工序记录" />}
