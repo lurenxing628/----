@@ -213,6 +213,38 @@ def test_cache_computes_and_encodes_outside_slot_and_serves_hits():
     assert project_states == [(True, False)] * 9
     assert encode_states == [(False, False)] * 9
 
+    # 等槽期间同键（actual_key == probe_key）已被前序请求回填时，进快照核键后直接复用且仍遵守 accept_hit
+    @contextmanager
+    def backfilled_while_waiting():
+        assert cache.put_encoded_bytes(("backfilled", 1), b'{"value":7}')
+        with open_snapshot() as ctx:
+            yield ctx
+
+    reused = cache.get_or_compute(
+        ("backfilled", 1),
+        slot_budget=budget,
+        open_snapshot=backfilled_while_waiting,
+        read_actual_key=lambda _ctx: ("backfilled", 1),
+        load=load,
+        project=project,
+        encode=encode,
+        accept_hit=lambda payload: payload == b'{"value":7}',
+    )
+    assert reused == b'{"value":7}'
+
+    cache.clear()
+    recomputed = cache.get_or_compute(
+        ("backfilled", 1),
+        slot_budget=budget,
+        open_snapshot=backfilled_while_waiting,
+        read_actual_key=lambda _ctx: ("backfilled", 1),
+        load=load,
+        project=project,
+        encode=encode,
+        accept_hit=lambda payload: payload != b'{"value":7}',
+    )
+    assert recomputed == b'{"value":99}'
+
 
 def test_failure_is_not_cached_and_recovers_on_next_request():
     cache = WorkbenchReadCache()

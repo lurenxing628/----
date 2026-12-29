@@ -408,11 +408,10 @@ class WorkbenchReadCache:
         with slot_budget.slot():
             with open_snapshot() as ctx:
                 actual_key = read_actual_key(ctx)
-                if actual_key != probe_key:
-                    with self._lock:
-                        hit = self._get_lru_locked(actual_key, accept_hit=accept_hit)
-                        if hit is not _MISSING:
-                            return hit
+                with self._lock:
+                    hit = self._get_lru_locked(actual_key, accept_hit=accept_hit)
+                    if hit is not _MISSING:
+                        return hit
                 loaded = load(ctx)
             raw_result = project(loaded)
             del loaded
